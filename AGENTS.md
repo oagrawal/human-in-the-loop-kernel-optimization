@@ -1,28 +1,41 @@
 # AGENTS.md
 
-Context for coding agents working in this repo.
+Context for coding agents working in this repo. Read `README.md` first (goal, status, results).
 
-## What this project is
+This is a team project and the direction is open-ended. Teammates may be exploring different angles, so ask the person you're working with what they're focused on before assuming an approach.
 
-A CS395T (UT Austin, Fall 2026) term project on **automating GPU/accelerator kernel optimization with LLM agents**, with humans in the loop. Humans inject domain expertise (compiler and accelerator optimization techniques) as an optimization menu; the agent searches for faster correct kernels; the system reports back what worked and why, so humans can learn from it and steer further.
+## Layout
 
-Read before doing substantial work:
-- `README.md`: the vision and research goals.
-- `initial_project_proposal.txt`: the proposal we submitted (research questions, experiments, evaluation).
+- `autocomp/`: vendored [ucb-bar/autocomp](https://github.com/ucb-bar/autocomp) @ `a56ce81` (BSD-3). LLM kernel optimizer: optimization menu (`autocomp/autocomp/agents/*/`), beam search (`autocomp/autocomp/search/`), eval backends incl. KernelBench (`autocomp/autocomp/backend/kernelbench/`), trace visualizer (`autocomp/visualizer/`). Its docs: `autocomp/README.md`, `autocomp/PARAMETER_GUIDE.md`.
+- `KernelBench/`: vendored [KernelBench](https://github.com/ScalingIntelligence/KernelBench) @ `423217d` (MIT). Commit `e94bb0d` is pristine upstream; the next commit holds all our changes. Every edit is marked `LOCAL PATCH`; keep marking new ones that way.
+- `scripts/`: shared infrastructure.
+  - `setup_kb_env.sh`: builds `envs/kb` from `KernelBench/uv.lock` (Python 3.10, torch 2.14.1+cu130).
+  - `serve_vllm.sh`: serves Qwen3.6-35B-A3B on GPUs 0,1 at `http://127.0.0.1:8000/v1` (pinned vLLM 0.33.0 image).
+  - `kb.sh <gpus> <cmd>`: runs a command from `KernelBench/` inside the pinned CUDA 13.3 container with `envs/kb`.
+- `experiments/NN_name/`: one folder per experiment: `README.md` (question, exact settings, results), `run.sh` (reproduces it end to end), `results/` (committed outputs). Raw outputs of a rerun go to `runs/` (gitignored).
 
-The direction is intentionally open-ended. This is a team project and teammates may be exploring different angles, so don't assume a particular approach. Ask the person you're working with what they're focused on.
+## Our KernelBench changes (all `LOCAL PATCH`)
 
-## Repo layout
-
-- `autocomp/`: vendored copy of [ucb-bar/autocomp](https://github.com/ucb-bar/autocomp) (upstream commit `a56ce81`, BSD 3-Clause). It's our starting codebase, and we modify it directly. Its own docs are in `autocomp/README.md`, `autocomp/PARAMETER_GUIDE.md`, and `autocomp/ADDING_HARDWARE_SUPPORT.md`.
-  - `autocomp/autocomp/search/`: search loop and entry point (`run_search.py`).
-  - `autocomp/autocomp/agents/`: optimization agents, including the optimization menus.
-  - `autocomp/autocomp/backend/`: evaluation backends (compile, check correctness, benchmark) per hardware target.
-  - `autocomp/visualizer/`: VS Code extension for viewing search traces.
+1. `generate_samples.py`: upstream crash on an undefined `problem_number`.
+2. `eval_from_generations.py`: `eval.py` returns `None` for compile errors it misreads as file-lock races, which crashed the whole eval. Now skipped once (retried on the next run), then recorded as a compile failure. Run eval twice.
+3. `benchmark_eval_analysis.py`: skips problems without a baseline instead of crashing.
+4. `utils.py`: LiteLLM request timeout from `KERNELBENCH_LLM_TIMEOUT` (default 1800 s). LiteLLM silently defaults to 600 s.
+5. `utils.py`, `generate_samples.py`: if `KERNELBENCH_GEN_LOG=<file.jsonl>`, one record per LLM request: problem/sample, thinking chain, answer, token counts, finish_reason, seconds, sampling settings. Always set it for new runs.
 
 ## Conventions
 
-- Keep `autocomp/LICENSE` intact.
-- Never commit API keys. Use environment variables (AutoComp also reads `autocomp/autocomp/common/keys.py`, which is gitignored).
-- Python environment lives at `autocomp/.venv` (gitignored). See `README.md` for setup.
-- Keep experiment outputs out of git unless they're small and intentionally saved as results.
+- **Reproducible experiments.** Every experiment's README states its limits (tokens, timeouts, sampling, hardware) and `run.sh` reproduces it. Change a setting, start a new experiment folder.
+- **Fair reruns only.** Rerun a failure only if our harness caused it and the rerun equals having used the new setting everywhere (raising a timeout or token cap: fine; resampling a model failure or changing sampling for some problems: not fine).
+- **Never commit** model weights (`.hf_cache/`), Python envs (`envs/`), build caches, raw run outputs (`runs/`), or API keys.
+- **Commit results** that support a claim: generated kernels, prompts, `eval_results.json`, baselines, generation log, summary.
+- Keep vendored code changes minimal and marked `LOCAL PATCH`; keep `autocomp/LICENSE` and `KernelBench/LICENSE`.
+
+## Gotchas (our server: 4x A100 80GB, shared)
+
+- KernelBench numbers depend on the baseline: we report **fp32** PyTorch eager and `torch.compile` (KernelBench's eval default). Its upstream baseline script times bf16, so we use our own `baseline_times.py`.
+- `95_CrossEntropyLoss` (level 1) is broken upstream: KernelBench casts every input, including integer labels, to float. It is excluded from metrics.
+- KernelBench's static "anti-cheating" check is regex-based (e.g. rejects any `pass` statement) and can reject legitimate kernels.
+- KernelBench's printed percentages divide by all problems in the level, not by those evaluated.
+- vLLM takes 5-15 min to load the model. Stop it (`docker stop qwen36-vllm`) when not generating: it holds ~76 GB on each of GPUs 0,1.
+- Eval is the slow step (compile + 100 timed runs per kernel). It runs one kernel per GPU; give it every free GPU.
+- On our server the root disk is full: keep everything (envs, caches, Docker volumes) under the repo on `/nfs`. Host `nvcc` is too old; compile inside the container (`scripts/kb.sh`).
