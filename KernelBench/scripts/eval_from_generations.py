@@ -691,6 +691,25 @@ def batch_eval(
                     print(result)
 
                     # add all the batch results here to avoid file race condition
+                    if result is None:
+                        # LOCAL PATCH: eval.py returns None for compile errors it classifies as
+                        # lock/missing-file races ("please retry"). Skip once so a later rerun
+                        # retries it; on the second None, record it as a compile failure.
+                        retry_path = os.path.join(run_dir, "none_result_retries.json")
+                        retried = json.load(open(retry_path)) if os.path.exists(retry_path) else []
+                        key = f"{problem_id}_{sample_id}"
+                        if key not in retried:
+                            retried.append(key)
+                            json.dump(retried, open(retry_path, "w"))
+                            print(f"[LOCAL PATCH] None result for problem {problem_id} sample {sample_id}; will retry on next run")
+                            continue
+                        result = KernelExecResult(
+                            compiled=False,
+                            correctness=False,
+                            metadata={"error": "eval returned None twice (classified as lock/missing-file compile error)"},
+                            runtime=-1.0,
+                            runtime_stats={},
+                        )
                     print(
                         f"Adding Eval Result to file for problem {problem_id} sample {sample_id}"
                     )

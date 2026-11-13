@@ -184,6 +184,10 @@ def analyze_greedy_eval(run_name, hardware, baseline, level,
             continue
             
         baseline_entry = baseline_results[f"level{level}"][problem_name]
+        if baseline_entry is None:
+            # LOCAL PATCH: baseline measurement failed for this problem (e.g. 95_CrossEntropyLoss); skip it
+            print(f"Warning: Problem {problem_name} has no baseline timing (measurement failed); skipping")
+            continue
         
         is_correct_list.append(eval_entry["correctness"])
         actual_speed_list.append(eval_entry["runtime"])

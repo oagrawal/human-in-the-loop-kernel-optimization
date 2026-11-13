@@ -28,6 +28,22 @@ from collections import defaultdict
 import time
 import concurrent
 from functools import cache
+import threading
+
+# LOCAL PATCH: per-request generation log (thinking chain, token usage, timing).
+# Enabled by setting KERNELBENCH_GEN_LOG to a .jsonl path. Callers may set
+# GEN_LOG_CONTEXT.info = {...} (e.g. level/problem/sample) in the calling thread.
+GEN_LOG_CONTEXT = threading.local()
+_GEN_LOG_LOCK = threading.Lock()
+
+
+def _log_generation(record: dict):
+    path = os.environ.get("KERNELBENCH_GEN_LOG")
+    if not path:
+        return
+    record = {**getattr(GEN_LOG_CONTEXT, "info", {}), **record}
+    with _GEN_LOG_LOCK, open(path, "a") as f:
+        f.write(json.dumps(record, default=str) + "\n")
 
 
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -166,6 +182,8 @@ def query_server(
             "messages": messages,
             "max_tokens": max_tokens,
             "n": num_completions,
+            # LOCAL PATCH: LiteLLM silently defaults to a 600 s request timeout; long-thinking local models hit it
+            "timeout": float(os.environ.get("KERNELBENCH_LLM_TIMEOUT", 1800)),
         }
         
         # Reasoning models (o1, o3, etc.) don't support standard sampling params
@@ -187,8 +205,29 @@ def query_server(
             if "openai/" not in model_name.lower() and "gpt" not in model_name.lower():
                 completion_kwargs["top_k"] = top_k
         
-        response = completion(**completion_kwargs)
-        
+        t_start = time.time()
+        try:
+            response = completion(**completion_kwargs)
+        except Exception as e:
+            _log_generation({"model": model_name, "max_tokens": max_tokens, "temperature": temperature,
+                             "top_p": top_p, "top_k": top_k, "seconds": round(time.time() - t_start, 2),
+                             "error": f"{type(e).__name__}: {e}"})
+            raise
+        usage = getattr(response, "usage", None)
+        details = getattr(usage, "completion_tokens_details", None)
+        for choice in response.choices:
+            message = choice.message
+            _log_generation({
+                "model": model_name, "max_tokens": max_tokens, "temperature": temperature,
+                "top_p": top_p, "top_k": top_k, "seconds": round(time.time() - t_start, 2),
+                "finish_reason": choice.finish_reason,
+                "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                "completion_tokens": getattr(usage, "completion_tokens", None),
+                "reasoning_tokens": getattr(details, "reasoning_tokens", None),
+                "reasoning": getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None),
+                "content": message.content,
+            })
+
         # output processing
         if num_completions == 1:
             content = response.choices[0].message.content

@@ -10,6 +10,7 @@ from pydra import Config, REQUIRED
 from kernelbench.dataset import construct_kernelbench_dataset
 from kernelbench.eval import eval_kernel_against_ref
 from kernelbench.prompt_constructor_toml import get_prompt_for_backend, get_custom_prompt
+from kernelbench.utils import GEN_LOG_CONTEXT  # LOCAL PATCH: generation log
 from kernelbench.utils import (
     create_inference_server_from_presets,
     extract_first_code,
@@ -139,6 +140,9 @@ def generate_sample_single(
             f.write(custom_prompt)
 
     # Query server with constructed prompt
+    # LOCAL PATCH: tag this thread's generation-log records (see kernelbench.utils.GEN_LOG_CONTEXT)
+    GEN_LOG_CONTEXT.info = {"run_name": config.run_name, "level": config.level,
+                                  "problem_id": work.problem_id, "sample_id": work.sample_id}
     custom_kernel = inference_server(custom_prompt)
     custom_kernel = extract_first_code(custom_kernel, ["python", "cpp"])
     # check LLM is able to generate custom CUDA code
@@ -153,13 +157,13 @@ def generate_sample_single(
             # uses the default set of forbidden and warning patterns, 
             # you could adapt the patterns to your own setting (degree of banning cuda stream, allowing some torch ops)
         )
-        assert static_check_status, f"Static check failed for sample {work.sample_id} for problem {problem_number}: {problem_name}. Error: {error}. Warnings: {warnings}"
+        assert static_check_status, f"Static check failed for sample {work.sample_id} for problem {work.problem_id}: {problem_name}. Error: {error}. Warnings: {warnings}"
         if warnings:
-            print(f"Static check warnings for sample {work.sample_id} for problem {problem_number}: {problem_name}. Warnings: {warnings}")
+            print(f"Static check warnings for sample {work.sample_id} for problem {work.problem_id}: {problem_name}. Warnings: {warnings}")
 
     if config.verbose:
         print(
-            f"Generated sample {work.sample_id} for problem {problem_number}: {problem_name}"
+            f"Generated sample {work.sample_id} for problem {work.problem_id}: {problem_name}"
         )
 
     # Store to local file
