@@ -1,17 +1,19 @@
 #!/bin/bash
 # Run a command from KernelBench/ inside the CUDA container, using the envs/kb Python env.
 # usage: scripts/kb.sh <gpus> <cmd...>      e.g. scripts/kb.sh 2,3 python scripts/eval_from_generations.py ...
-# Forwards KERNELBENCH_GEN_LOG / KERNELBENCH_LLM_TIMEOUT. Set KB_NAME to name the container (so it can be killed).
+# Forwards KERNELBENCH_*, AUTOCOMP_*, KB_PYTHON, KB_EVAL_TIMEOUT, KB_BUILD_DIR, WANDB_MODE env vars. Set KB_NAME to name the container (so it can be killed).
 set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ENVS=${KB_ENVS:-$REPO/envs}
 IMAGE=nvidia/cuda:13.3.1-devel-ubuntu24.04@sha256:4ff859525f99de5782aa73607ce24219b07dddd48d12b97c1c301d7e1cfb0a87
 GPUS=$1; shift
 mkdir -p "$ENVS/home" "$ENVS/tmp"
+PASS=()
+for v in $(compgen -e | grep -E '^(KERNELBENCH_|AUTOCOMP_|KB_PYTHON$|KB_EVAL_TIMEOUT$|KB_BUILD_DIR$|WANDB_MODE$)'); do PASS+=(-e "$v"); done
 exec docker run --rm ${KB_NAME:+--name "$KB_NAME"} --gpus "\"device=$GPUS\"" --ipc=host --network host --log-driver none \
   -u "$(id -u):$(id -g)" -v "$REPO:$REPO" -w "$REPO/KernelBench" \
   -e HOME="$ENVS/home" -e TMPDIR="$ENVS/tmp" -e PATH="$ENVS/kb/bin:/usr/local/cuda/bin:/usr/bin:/bin" -e CUDA_HOME=/usr/local/cuda \
   -e TORCH_EXTENSIONS_DIR="$ENVS/tmp/torch_ext" -e TORCHINDUCTOR_CACHE_DIR="$ENVS/tmp/inductor_cache" \
   -e HOSTED_VLLM_API_BASE=http://127.0.0.1:8000/v1 -e HOSTED_VLLM_API_KEY=EMPTY \
-  ${KERNELBENCH_GEN_LOG:+-e KERNELBENCH_GEN_LOG="$KERNELBENCH_GEN_LOG"} ${KERNELBENCH_LLM_TIMEOUT:+-e KERNELBENCH_LLM_TIMEOUT="$KERNELBENCH_LLM_TIMEOUT"} \
+  "${PASS[@]}" \
   "$IMAGE" "$@"

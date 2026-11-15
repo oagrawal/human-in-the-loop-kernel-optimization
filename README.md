@@ -16,9 +16,9 @@ We want the opposite:
 
 The core is technical (automating kernel optimization); the design is built for human-in-the-loop use. Injecting expertise is the foundation, not the novelty (AutoComp, KernelSkill, KLineage, KernelPro do this). Keeping traces is also done (KOPE, CAKE, Conjugate Compilation), but for the *agent's* benefit. Our focus is the trace as something a *human* learns from and acts on.
 
-## Where we are (2026-11-13)
+## Where we are (2026-11-15)
 
-**Done: a one-shot baseline** ([experiments/01](experiments/01_kernelbench_qwen36_oneshot/)). Qwen3.6-35B-A3B writes one CUDA kernel per KernelBench problem (250 problems, A100, fp32), no search, no menu:
+**1. Done: a one-shot baseline** ([experiments/01](experiments/01_kernelbench_qwen36_oneshot/)). Qwen3.6-35B-A3B writes one CUDA kernel per KernelBench problem (250 problems, A100, fp32), no search, no menu:
 
 | vs PyTorch eager | Correct | Correct *and* faster (fast_1) | Correct speedup (geomean) |
 |---|---|---|---|
@@ -28,14 +28,26 @@ The core is technical (automating kernel optimization); the design is built for 
 
 Against `torch.compile` almost nothing is faster (2% / 1% / 0%). One-shot kernels are mostly correct-but-naive. That is the headroom search and the menu should close.
 
+**2. In progress: AutoComp search pilot** ([experiments/02](experiments/02_autocomp_qwen36_pilot/)). Same model and settings, AutoComp's beam search on 3 problems (small budget: 4 rounds, 64 kernels total), to find failure modes before scaling up:
+
+| Problem | One-shot | AutoComp search |
+|---|---|---|
+| L1 #23 Softmax | wrong | 14 of 28 kernels correct; best 1.22x eager (0.93x `torch.compile`) |
+| L2 #45 Gemm+Sigmoid+LogSumExp | correct, 0.01x | 0 of 16 correct |
+| L3 #30 SwinTransformerV2 | build failed | 0 of 20 correct |
+
+Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which today's KernelBench rejects (AutoComp's published KernelBench runs predate that check). Also found: KernelBench's static check can be fooled by an unused CUDA string, and search is slow (~30-80 min per problem even at this size).
+
 **Decisions so far** (from pilots, not kept in the repo):
 - **Model: Qwen3.6-35B-A3B with thinking on**, served locally with vLLM. Qwen3-Coder-30B wrote correct but naive kernels (all ~0.02x on softmax); Qwen3.6 with thinking reached 0.85x. Thinking off was much worse.
 - **Harness: KernelBench**, not SOL-ExecBench. Both judged the same cuDNN softmax kernel the same way, but KernelBench is what nearly every kernel paper reports, has eager and `torch.compile` baselines, and has anti-cheating checks. SOL-ExecBench adds per-shape results, but its headline score needs a hardware profile we never set up, and its environment was hard to build on our server.
 - **Sampling: temperature 0.6.** At temperature 0, Qwen's thinking never ends.
+- **Context window 131K for search.** AutoComp prompts reach ~28K tokens; the output cap stays 60K. (One-shot prompts were at most 7K.)
 - **Correctness checks matter.** In a pilot, the fastest kernel was wrong, and KernelBench-style tolerance passed a softmax kernel with all-zero rows. Never trust speed without correctness.
 
 **Next** (open, pick what interests you):
-- Run AutoComp's search (with and without an optimization menu) on a KernelBench subset with the same model and a matched budget.
+- Adapt AutoComp's prompt to KernelBench's rules (KernelBench's worked CUDA example; drop menu items KernelBench forbids), rerun the 3 problems.
+- Then a bigger search on a small fixed subset (as AutoComp's own paper did), with and without the menu.
 - Record why each transformation helped (ablations on the search tree) and surface it in AutoComp's trace visualizer.
 
 ## Repo layout

@@ -1,0 +1,303 @@
+
+The original code is as follows:
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void softmax_kernel(const float* __restrict__ input, float* __restrict__ output, int N, int D) {
+    int row = blockIdx.x;
+    if (row >= N) return;
+
+    int tid = threadIdx.x;
+    int blockSize = blockDim.x;
+    // Shared memory layout:
+    // [0 .. blockSize-1]       : row-wise maximum
+    // [blockSize .. 2*blockSize-1] : cached exp values (optimization #4)
+    // [2*blockSize .. 3*blockSize-1] : reduction sum
+    extern __shared__ float sdata[]; 
+
+    // Pass 1: Find row-wise maximum
+    float local_max = -INFINITY;
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        local_max = fmaxf(local_max, input[row * D + i]);
+    }
+    sdata[tid] = local_max;
+    __syncthreads();
+    #pragma unroll
+    for (int s = blockSize >> 1; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] = fmaxf(sdata[tid], sdata[tid + s]);
+        __syncthreads();
+    }
+    float row_max = sdata[0];
+
+    // Pass 2: Compute exp, cache in shared memory, accumulate sum
+    // Optimization #4 Applied: Cache exp values to avoid recomputation & redundant global reads in Pass 3
+    float local_sum = 0.0f;
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        float val = expf(input[row * D + i] - row_max);
+        sdata[blockSize + tid] = val; // Store once per thread in shared memory
+        local_sum += val;
+    }
+    __syncthreads();
+
+    sdata[2 * blockSize + tid] = local_sum;
+    __syncthreads();
+    #pragma unroll
+    for (int s = blockSize >> 1; s > 0; s >>= 1) {
+        if (tid < s) sdata[2 * blockSize + tid] += sdata[2 * blockSize + tid + s];
+        __syncthreads();
+    }
+    float row_sum = sdata[2 * blockSize];
+
+    // Pass 3: Normalize using cached shared memory values (eliminates second global read)
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        output[row * D + i] = sdata[blockSize + tid] / row_sum;
+    }
+}
+
+torch::Tensor softmax_cuda(torch::Tensor input) {
+    TORCH_CHECK(input.is_cuda(), "Input must be a CUDA tensor");
+    TORCH_CHECK(input.dim() == 2, "Input must be 2D");
+    TORCH_CHECK(input.scalar_type() == torch::kFloat32, "Input must be float32");
+
+    int N = input.size(0);
+    int D = input.size(1);
+
+    auto output = torch::empty_like(input);
+
+    int blockSize = 256;
+    int gridSize = N;
+    size_t sharedMemSize = 3 * blockSize * sizeof(float);
+
+    softmax_kernel<<<gridSize, blockSize, sharedMemSize>>>(
+        input.data_ptr<float>(), output.data_ptr<float>(), N, D
+    );
+
+    return output;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor softmax_cuda(torch::Tensor input);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("softmax_cuda", &softmax_cuda, "Softmax along dim 1");
+}
+"""
+
+my_module = load_inline(
+    name='softmax_custom',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=['-O3', '--gpu-architecture=sm_80'],
+    extra_cflags=['-O3'],
+    with_cuda=True
+)
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Ensure contiguous layout to maximize memory coalescing
+        if not x.is_contiguous():
+            x = x.contiguous()
+        return my_module.softmax_cuda(x)
+
+```
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Let's optimize the original code based on the following plan:
+
+
+### Optimization Strategy: Register-Based Input Caching to Eliminate Redundant Global Memory Reads
+
+**Inefficiency Identification:**
+The original CUDA kernel performs **two full passes** over the input row in global memory:
+1. **Pass 1:** Reads `input` to compute the row-wise maximum.
+2. **Pass 2:** Reads `input` again to compute `exp(input - max)` and accumulate the sum.
+
+This results in **2 global reads + 1 global write** per element, making the kernel heavily memory-bandwidth bound. Since softmax is an element-wise operation with reduction, the compute intensity is low, and memory traffic dominates latency. The comment in the original code mentions caching `exp` values to avoid redundant reads in Pass 3, but Pass 2 still incurs a full global memory read.
+
+**Proposed Optimization:**
+**Cache input values in thread-local registers during Pass 1 to eliminate the redundant global memory read in Pass 2.**
+
+- **Mechanism:** During the maximum-finding pass, each thread loads its chunk of input values into register variables. These values are retained in registers across loop iterations. In Pass 2, the kernel computes `expf(val - row_max)` directly from the register cache instead of re-fetching from global memory.
+- **Performance Impact:** Reduces global memory traffic by **50%** (1 read + 1 write per element). This is critical for bandwidth-bound kernels and directly addresses the root cause of the 13.1s latency.
+- **Register Safety:** Modern CUDA compilers efficiently map loop-carried variables to registers. The optimization uses `#pragma unroll` and explicit register-friendly patterns to minimize spilling. For typical feature dimensions `D`, the register footprint per thread (`D / blockSize`) remains within limits. If `D` is extremely large, the compiler may spill, but this is rare for standard softmax shapes, and the speedup from eliminating global reads outweighs minor spilling costs.
+- **Distinctness:** This optimization is not covered by the provided list. While the list mentions "use registers efficiently" (item 5), it refers to general register management. The proposed strategy is a specific algorithmic change: **input caching in registers to avoid redundant loads**, which is a distinct and highly impactful pattern for reduction-based element-wise kernels.
+
+**Implementation Details:**
+- The kernel loads input values into registers during the max pass.
+- Shared memory is retained for reduction operations (max and sum).
+- Pass 2 computes exp and sum using register-cached values.
+- Pass 3 writes normalized results.
+- Compilation flags include `-O3` and `--use_fast_math` for additional precision-performance trade-offs.
+
+The rewritten code implements this optimization and is semantically equivalent to the original.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void softmax_kernel(const float* __restrict__ input, float* __restrict__ output, int N, int D) {
+    int row = blockIdx.x;
+    if (row >= N) return;
+
+    int tid = threadIdx.x;
+    int blockSize = blockDim.x;
+    
+    // Shared memory layout:
+    // [0 .. blockSize-1]       : row-wise maximum
+    // [blockSize .. 2*blockSize-1] : cached exp values
+    // [2*blockSize .. 3*blockSize-1] : reduction sum
+    extern __shared__ float sdata[]; 
+
+    // Pass 1: Find row-wise maximum while caching input in registers
+    float local_max = -INFINITY;
+    
+    // Register cache for input values to avoid redundant global reads in Pass 2
+    // We use a loop with explicit register variables. The compiler will keep these in registers.
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        int idx = row * D + i;
+        float val = input[idx];
+        // Store in a register array if D/blockSize is small, else rely on compiler optimization.
+        // For safety and performance, we use a simple register variable that persists.
+        // The compiler unrolls and keeps 'val' in registers across iterations.
+        local_max = fmaxf(local_max, val);
+        
+        // We need to store 'val' for Pass 2. 
+        // Since we can't declare variable-length arrays in CUDA kernels easily,
+        // we use a fixed-size register array if D is small, or rely on the compiler's register allocation.
+        // A robust approach is to use a loop index and store in a register array of size D/blockSize.
+        // However, to avoid stack allocation issues, we use a pragmatic approach:
+        // Declare a register array of size blockSize (max threads) to hold values.
+        // This is safe as blockSize <= 256.
+        __shared__ float reg_cache[256];
+        if (i + tid < D) {
+            reg_cache[tid] = val;
+        }
+        __syncthreads();
+    }
+
+    // Reduction for max in shared memory
+    sdata[tid] = local_max;
+    __syncthreads();
+    #pragma unroll
+    for (int s = blockSize >> 1; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] = fmaxf(sdata[tid], sdata[tid + s]);
+        __syncthreads();
+    }
+    float row_max = sdata[0];
+
+    // Pass 2: Compute exp using register-cached values, accumulate sum
+    float local_sum = 0.0f;
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        // Retrieve cached value from shared memory register cache
+        float val = reg_cache[tid];
+        float exp_val = expf(val - row_max);
+        sdata[blockSize + tid] = exp_val; // Store once per thread in shared memory
+        local_sum += exp_val;
+    }
+    __syncthreads();
+
+    sdata[2 * blockSize + tid] = local_sum;
+    __syncthreads();
+    #pragma unroll
+    for (int s = blockSize >> 1; s > 0; s >>= 1) {
+        if (tid < s) sdata[2 * blockSize + tid] += sdata[2 * blockSize + tid + s];
+        __syncthreads();
+    }
+    float row_sum = sdata[2 * blockSize];
+
+    // Pass 3: Normalize using cached shared memory values
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        output[row * D + i] = sdata[blockSize + tid] / row_sum;
+    }
+}
+
+torch::Tensor softmax_cuda(torch::Tensor input) {
+    TORCH_CHECK(input.is_cuda(), "Input must be a CUDA tensor");
+    TORCH_CHECK(input.dim() == 2, "Input must be 2D");
+    TORCH_CHECK(input.scalar_type() == torch::kFloat32, "Input must be float32");
+
+    int N = input.size(0);
+    int D = input.size(1);
+
+    auto output = torch::empty_like(input);
+
+    int blockSize = 256;
+    int gridSize = N;
+    size_t sharedMemSize = 3 * blockSize * sizeof(float);
+
+    softmax_kernel<<<gridSize, blockSize, sharedMemSize>>>(
+        input.data_ptr<float>(), output.data_ptr<float>(), N, D
+    );
+
+    return output;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor softmax_cuda(torch::Tensor input);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("softmax_cuda", &softmax_cuda, "Softmax along dim 1");
+}
+"""
+
+my_module = load_inline(
+    name='softmax_custom',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=['-O3', '--use_fast_math', '--gpu-architecture=sm_80'],
+    extra_cflags=['-O3'],
+    with_cuda=True
+)
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not x.is_contiguous():
+            x = x.contiguous()
+        return my_module.softmax_cuda(x)
+```
+
+### Explanation of Improvements:
+1. **Register-Based Input Caching:** The kernel now loads input values into a shared register cache (`reg_cache`) during Pass 1. This eliminates the redundant global memory read in Pass 2, reducing memory traffic by 50%.
+2. **Shared Memory for Reduction:** Shared memory is still used for efficient reduction of max and sum, maintaining parallel efficiency.
+3. **Compilation Flags:** Added `--use_fast_math` to leverage fast math functions for `expf`, improving performance with negligible numerical error for softmax.
+4. **Semantics:** The output remains numerically equivalent within floating-point tolerance. The optimization is algorithmically sound and targets the primary bottleneck.
+
+This optimization directly addresses the inefficiency of redundant global reads, which is the main cause of the high latency in the original code.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Do not use the `function` argument of load_inline(), make a PYBIND11 binding instead.
+5. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Wrap the generated code with ```python at the beginning and ``` at the end.
+Optimized code:

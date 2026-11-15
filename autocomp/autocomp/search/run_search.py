@@ -5,8 +5,10 @@ Usage:
 
 Configure the parameters in the `main()` function below.
 """
+import os  # LOCAL PATCH
 import pathlib
 import random
+import sys  # LOCAL PATCH
 
 from autocomp.common import logger
 from autocomp.search.search import (
@@ -34,28 +36,24 @@ def main():
     # ------------------------------------------------------------------
     # Target & environment
     # ------------------------------------------------------------------
-    backend_name = "trn"           # "gemmini", "trn", "tpu", "jaxbench", "kernelbench", "gpumode", "saturn", "xnnpack", "metal"
-    agent_name = "built:trn1-nki1"    # "gemmini", "trn", "cuda", "saturn", "built:<name>", or path
+    # LOCAL PATCH: our setup (KernelBench on A100, local Qwen3.6 via vLLM). Upstream values in comments.
+    backend_name = "kernelbench"   # upstream "trn"; "gemmini", "trn", "tpu", "jaxbench", "kernelbench", "gpumode", "saturn", "xnnpack", "metal"
+    agent_name = "cuda"            # upstream "built:trn1-nki1"; "gemmini", "trn", "cuda", "saturn", "built:<name>", or path
     simulator = None                # "firesim"/"spike" for gemmini, saturn, and xnnpack; "gpumode-local"/"gpumode-cli" for gpumode
-    hw_config = TrnHardwareConfig("trn1.2xlarge")
+    hw_config = CudaHardwareConfig("NVIDIA A100 80GB PCIe", "2.14.1", "13.0")  # upstream TrnHardwareConfig("trn1.2xlarge")
     # hw_config = GemminiHardwareConfig(pe_dim=16, spad_size_kb=256, acc_size_kb=64)
     # hw_config = CudaHardwareConfig("NVIDIA L40S", "2.5.0", "12.4")
     # hw_config = TpuHardwareConfig("v6e-1")
     # hw_config = MetalHardwareConfig("M2", "4.0", "apple8", 8)
 
-    prob_type = "trn-tutorial-nki1"      # see README.md or sols/ for available problems
-    prob_id = 1
+    # LOCAL PATCH: problem from the command line: python -m autocomp.search.run_search <level> <problem_id>
+    prob_type, prob_id = f"kb-level{sys.argv[1]}", int(sys.argv[2])  # upstream "trn-tutorial-nki1", 1
 
     # ------------------------------------------------------------------
     # Models
     # ------------------------------------------------------------------
     # Format: "provider::model" (openai, anthropic, together, aws, gcp, vllm)
-    models = [
-        "aws::us.anthropic.claude-opus-4-8",
-        "aws::zai.glm-5",
-        "aws::minimax.minimax-m2.5",
-        "aws::moonshotai.kimi-k2.5",
-    ]
+    models = ["vllm::default"]  # LOCAL PATCH; upstream: 4 AWS-hosted models (Claude Opus, GLM-5, MiniMax, Kimi)
     code_models = None  # None = same as planning models
 
     # ------------------------------------------------------------------
@@ -63,10 +61,11 @@ def main():
     # ------------------------------------------------------------------
     search_strategy = "beam"
     metric = "latency"
-    iterations = 8
-    num_plan_candidates = 8
+    # LOCAL PATCH: search size from env (upstream: 8 / 8 / 4)
+    iterations = int(os.environ.get("AUTOCOMP_ITERS", 8))
+    num_plan_candidates = int(os.environ.get("AUTOCOMP_PLANS", 8))
     num_code_candidates = 1
-    beam_size = 4
+    beam_size = int(os.environ.get("AUTOCOMP_BEAM", 4))
     dropout_menu_options = 0.25
     early_stop_iters = 0            # 0 = disabled
     early_stop_threshold = 1.0
@@ -82,10 +81,10 @@ def main():
     # ------------------------------------------------------------------
     # Translation
     # ------------------------------------------------------------------
-    translate_iters = 0
+    translate_iters = int(os.environ.get("AUTOCOMP_TRANSLATE_ITERS", 0))  # LOCAL PATCH (upstream 0; paper used 2 for KernelBench)
     translate_perf_threshold = 15
     translate_drop_original = True
-    translate_score = True
+    translate_score = os.environ.get("AUTOCOMP_TRANSLATE_SCORE", "1") == "1"  # LOCAL PATCH: the CUDA agent does not implement it (NotImplementedError)
 
     # ------------------------------------------------------------------
     # Built-agent options

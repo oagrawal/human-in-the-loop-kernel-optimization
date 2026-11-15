@@ -6,11 +6,11 @@ This is a team project and the direction is open-ended. Teammates may be explori
 
 ## Layout
 
-- `autocomp/`: vendored [ucb-bar/autocomp](https://github.com/ucb-bar/autocomp) @ `a56ce81` (BSD-3). LLM kernel optimizer: optimization menu (`autocomp/autocomp/agents/*/`), beam search (`autocomp/autocomp/search/`), eval backends incl. KernelBench (`autocomp/autocomp/backend/kernelbench/`), trace visualizer (`autocomp/visualizer/`). Its docs: `autocomp/README.md`, `autocomp/PARAMETER_GUIDE.md`.
+- `autocomp/`: vendored [ucb-bar/autocomp](https://github.com/ucb-bar/autocomp) @ `a56ce81` (BSD-3). LLM kernel optimizer: optimization menu (`autocomp/autocomp/agents/*/`), beam search (`autocomp/autocomp/search/`), eval backends incl. KernelBench (`autocomp/autocomp/backend/kernelbench/`), trace visualizer (`autocomp/visualizer/`). Its docs: `autocomp/README.md`, `autocomp/PARAMETER_GUIDE.md`. Our changes are marked `LOCAL PATCH` and listed in `experiments/02_autocomp_qwen36_pilot/README.md`; its Python env is `envs/autocomp`.
 - `KernelBench/`: vendored [KernelBench](https://github.com/ScalingIntelligence/KernelBench) @ `423217d` (MIT). Commit `e94bb0d` is pristine upstream; the next commit holds all our changes. Every edit is marked `LOCAL PATCH`; keep marking new ones that way.
 - `scripts/`: shared infrastructure.
   - `setup_kb_env.sh`: builds `envs/kb` from `KernelBench/uv.lock` (Python 3.10, torch 2.14.1+cu130).
-  - `serve_vllm.sh`: serves Qwen3.6-35B-A3B on GPUs 0,1 at `http://127.0.0.1:8000/v1` (pinned vLLM 0.33.0 image).
+  - `serve_vllm.sh`: serves Qwen3.6-35B-A3B on GPUs 0,1 at `http://127.0.0.1:8000/v1` (pinned vLLM 0.33.0 image). `MAX_MODEL_LEN` sets the context window (exp 01: 65536; AutoComp needs 131072).
   - `kb.sh <gpus> <cmd>`: runs a command from `KernelBench/` inside the pinned CUDA 13.3 container with `envs/kb`.
 - `experiments/NN_name/`: one folder per experiment: `README.md` (question, exact settings, results), `run.sh` (reproduces it end to end), `results/` (committed outputs). Raw outputs of a rerun go to `runs/` (gitignored).
 
@@ -38,4 +38,6 @@ This is a team project and the direction is open-ended. Teammates may be explori
 - KernelBench's printed percentages divide by all problems in the level, not by those evaluated.
 - vLLM takes 5-15 min to load the model. Stop it (`docker stop qwen36-vllm`) when not generating: it holds ~76 GB on each of GPUs 0,1.
 - Eval is the slow step (compile + 100 timed runs per kernel). It runs one kernel per GPU; give it every free GPU.
-- On our server the root disk is full: keep everything (envs, caches, Docker volumes) under the repo on `/nfs`. Host `nvcc` is too old; compile inside the container (`scripts/kb.sh`).
+- Keep everything (envs, caches, weights) under the repo on `/nfs`, which is shared by mew0-3. Docker images live on each machine's root disk (mew3's is full) and others may prune them; the scripts pin image digests, so a re-pull gives the same image. Host `nvcc` is too old; compile inside the container (`scripts/kb.sh`).
+- KernelBench's static check only searches for `__global__`: a kernel can define CUDA in a string, never compile it, and pass with plain PyTorch. Count a kernel as real only if it compiles its CUDA (`experiments/02_autocomp_qwen36_pilot/summarize.py` does this).
+- AutoComp's CUDA menu predates that static check: many items (lower precision, Triton, PyTorch launch tricks) lead to code KernelBench rejects. AutoComp writes outputs to `autocomp/output/` and eval files to `autocomp/autocomp/backend/kernelbench/tmp_files/` (both gitignored); copy what you keep into the experiment's `results/`.

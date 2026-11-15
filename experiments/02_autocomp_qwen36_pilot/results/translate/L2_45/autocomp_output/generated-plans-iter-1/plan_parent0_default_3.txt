@@ -1,0 +1,122 @@
+
+
+### Plan to Apply Optimization
+
+**Target Operation:** `torch.logsumexp(x, dim=1)`
+**Rationale:** The default `logsumexp` implementation in PyTorch involves multiple kernel launches (max reduction, exponentiation, sum reduction, logarithm) and temporary tensor allocations, causing memory bandwidth bottlenecks and launch overhead. By replacing it with a single custom CUDA kernel, we can fuse the computation, avoid intermediate allocations, and leverage the A100's high single-thread throughput for this specific reduction pattern.
+
+**Implementation Strategy:**
+1. **Numerically Stable Formula:** Use `max_val + log(sum(exp(x - max_val)))` to prevent overflow/underflow, matching PyTorch's internal behavior.
+2. **Grid-Stride Loop:** Launch a 1D grid of blocks (up to 1024 blocks). Each block iterates over multiple rows in the batch using a grid-stride loop. This efficiently utilizes the GPU's SMs while keeping launch overhead low.
+3. **Inline CUDA Integration:** Place the kernel in `cuda_sources` and the C++ binding in `cpp_sources`. Use `torch.utils.cpp_extension.load_inline` with a PYBIND11 module to expose the function to Python without using the deprecated `function` argument.
+4. **Integration:** Replace `torch.logsumexp(x, dim=1)` in `ModelNew.forward()` with `custom_logsumexp.logsumexp_custom(x)`. The rest of the model remains unchanged.
+
+---
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# CUDA kernel for numerically stable LogSumExp along dim=1
+cuda_sources = r"""
+__global__ void logsumexp_kernel(const float* x, float* out, int batch, int features) {
+    int idx = blockIdx.x;
+    int stride = gridDim.x;
+    
+    // Grid-stride loop to handle arbitrary batch sizes efficiently
+    for (int b = idx; b < batch; b += stride) {
+        const float* row = x + b * features;
+        
+        // Step 1: Find max value in the row
+        float max_val = -INFINITY;
+        #pragma unroll
+        for (int i = 0; i < features; ++i) {
+            if (row[i] > max_val) max_val = row[i];
+        }
+        
+        // Step 2: Compute sum of exp(x - max)
+        float sum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < features; ++i) {
+            sum += expf(row[i] - max_val);
+        }
+        
+        // Step 3: Write stable logsumexp result
+        out[b] = max_val + logf(sum);
+    }
+}
+"""
+
+# C++ binding and host-side wrapper
+cpp_sources = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+torch::Tensor logsumexp_custom(torch::Tensor x) {
+    int batch = x.size(0);
+    int features = x.size(1);
+    auto out = torch::empty({batch}, x.options());
+    
+    // Launch up to 1024 blocks. Each block handles multiple rows via grid-stride.
+    int blocks = (batch < 1024) ? batch : 1024;
+    logsumexp_kernel<<<blocks, 1>>>(x.data_ptr<float>(), out.data_ptr<float>(), batch, features);
+    
+    return out;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("logsumexp_custom", &logsumexp_custom, "Custom LogSumExp implementation (CUDA)");
+}
+"""
+
+# Compile the inline extension (cached by name for subsequent runs)
+custom_logsumexp = load_inline(
+    name='custom_logsumexp',
+    cpp_sources=cpp_sources,
+    cuda_sources=cuda_sources,
+    extra_cuda_cflags=['-O3', '-arch=sm_80'],  # A100 architecture
+    extra_cxx_flags=['-std=c++17'],
+    with_cuda=True
+)
+
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a matrix multiplication (Gemm), applies Sigmoid,
+    another Gemm, and computes LogSumExp over features using a custom CUDA kernel.
+    """
+    def __init__(self, input_size, hidden_size, output_size):
+        super(ModelNew, self).__init__()
+        self.linear1 = nn.Linear(input_size, hidden_size)
+        self.linear2 = nn.Linear(hidden_size, output_size)
+
+    def forward(self, x):
+        x = self.linear1(x)
+        x = torch.sigmoid(x)
+        x = self.linear2(x)
+        # Replace PyTorch's logsumexp with the optimized inline CUDA kernel
+        x = custom_logsumexp.logsumexp_custom(x)
+        return x
+
+# Original helper functions preserved for compatibility (not used in evaluation)
+batch_size = 16384
+input_size = 2048
+hidden_size = 4096
+output_size = 1024
+
+def get_inputs():
+    return [torch.rand(batch_size, input_size)]
+
+def get_init_inputs():
+    return [input_size, hidden_size, output_size]
+```
+
+### Key Optimization Details
+- **Kernel Fusion:** The custom kernel fuses max-finding, exponentiation, summation, and logarithm into a single pass over each row, eliminating temporary tensor allocations and reducing memory traffic.
+- **Grid-Stride Loop:** Launching ≤1024 blocks with a stride loop ensures optimal occupancy on the A100 without exceeding SM limits, while gracefully handling any batch size.
+- **Numerical Stability:** The `max_val + log(sum(exp(x - max_val)))` formulation matches PyTorch's internal stability guarantees, ensuring results fall within standard floating-point tolerance.
+- **Compilation Flags:** `-O3` and `-arch=sm_80` target the A100's SM architecture, enabling vectorized instructions and optimal register usage. The extension is cached by `load_inline`, so compilation only occurs on the first run.

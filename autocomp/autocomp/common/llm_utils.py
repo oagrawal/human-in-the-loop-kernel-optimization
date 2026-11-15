@@ -5,6 +5,8 @@ import random
 import copy
 import time
 import contextvars
+import datetime  # LOCAL PATCH (gen log)
+import threading  # LOCAL PATCH (gen log)
 
 import boto3
 from openai import OpenAI, AsyncOpenAI
@@ -489,6 +491,59 @@ def _attach_usage(normalized: dict, provider: str, resp, t0: float, model: str) 
         })
 
 
+# LOCAL PATCH: env-controlled vLLM settings and per-call logging.
+#   AUTOCOMP_TEMPERATURE / AUTOCOMP_TOP_P / AUTOCOMP_TOP_K / AUTOCOMP_MAX_TOKENS: override
+#     every vLLM request (AutoComp otherwise hardcodes temperature=1 and sends no max_tokens).
+#   AUTOCOMP_LLM_TIMEOUT: request timeout in seconds (the OpenAI client defaults to 600).
+#   AUTOCOMP_GEN_LOG=<file.jsonl>: one record per request (prompt, thinking, answer, tokens).
+_GEN_LOG_LOCK = threading.Lock()
+
+
+def _apply_vllm_env_overrides(kwargs: dict) -> None:
+    env = os.environ
+    if "AUTOCOMP_TEMPERATURE" in env:
+        kwargs["temperature"] = float(env["AUTOCOMP_TEMPERATURE"])
+    if "AUTOCOMP_TOP_P" in env:
+        kwargs["top_p"] = float(env["AUTOCOMP_TOP_P"])
+    if "AUTOCOMP_TOP_K" in env:
+        kwargs["extra_body"] = {**kwargs.get("extra_body", {}), "top_k": int(env["AUTOCOMP_TOP_K"])}
+    if "AUTOCOMP_MAX_TOKENS" in env:
+        kwargs["max_tokens"] = int(env["AUTOCOMP_MAX_TOKENS"])
+    if "AUTOCOMP_LLM_TIMEOUT" in env:
+        kwargs["timeout"] = float(env["AUTOCOMP_LLM_TIMEOUT"])
+
+
+def _log_vllm_call(kwargs: dict, t0: float, resp=None, error=None) -> None:
+    path = os.environ.get("AUTOCOMP_GEN_LOG")
+    if not path:
+        return
+    rec = {
+        "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        "tag": os.environ.get("AUTOCOMP_RUN_TAG"),
+        "phase": llm_phase.get("unknown"),
+        "seconds": round(time.perf_counter() - t0, 2),
+        "settings": {k: kwargs.get(k) for k in ("model", "temperature", "top_p", "max_tokens", "timeout")}
+        | {"top_k": kwargs.get("extra_body", {}).get("top_k")},
+        "prompt": kwargs["messages"],
+    }
+    if error is not None:
+        rec["error"] = repr(error)
+    else:
+        u = resp.usage
+        details = getattr(u, "completion_tokens_details", None)
+        msg = resp.choices[0].message
+        rec |= {
+            "finish_reason": resp.choices[0].finish_reason,
+            "prompt_tokens": u.prompt_tokens,
+            "completion_tokens": u.completion_tokens,
+            "reasoning_tokens": getattr(details, "reasoning_tokens", None),
+            "reasoning": getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None),
+            "content": msg.content,
+        }
+    with _GEN_LOG_LOCK, open(path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
 # Per-process cache of (provider, model) -> set of kwargs we've learned the
 # API rejects. Populated by the retry handler in fetch_tool_completion when a
 # call fails with "<param> not supported" / "unsupported parameter: <param>" /
@@ -606,7 +661,16 @@ async def fetch_tool_completion(
                         kwargs["temperature"] = temperature
                     if response_format and "response_format" not in skip:
                         kwargs["response_format"] = response_format
-                    resp = await client.chat.completions.create(**kwargs)
+                    # LOCAL PATCH: fixed sampling settings and request timeout from env
+                    # (so runs match our KernelBench experiments), plus a per-call JSONL log.
+                    if provider == "vllm":
+                        _apply_vllm_env_overrides(kwargs)
+                    try:
+                        resp = await client.chat.completions.create(**kwargs)
+                    except Exception as e:
+                        _log_vllm_call(kwargs, t0, error=e)
+                        raise
+                    _log_vllm_call(kwargs, t0, resp=resp)
                     normalized = _normalize_openai_response(resp.choices[0].message)
                     _attach_usage(normalized, provider, resp, t0, model)
                     return normalized

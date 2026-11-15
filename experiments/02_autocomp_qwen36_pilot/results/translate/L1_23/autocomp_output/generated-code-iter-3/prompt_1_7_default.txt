@@ -1,0 +1,234 @@
+
+The original code is as follows:
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void softmax_kernel(const float* __restrict__ input, float* __restrict__ output, int N, int D) {
+    int row = blockIdx.x;
+    if (row >= N) return;
+
+    const float* in_row = input + row * D;
+    float* out_row = output + row * D;
+
+    int tid = threadIdx.x;
+    int num_threads = blockDim.x;
+    int warp_id = tid / 32;
+    int lane_id = tid % 32;
+
+    float local_max = -INFINITY;
+    float local_sum = 0.0f;
+
+    // Shared memory only for inter-warp reduction (max 8 warps for 256 threads)
+    extern __shared__ float sdata[];
+
+    // Pass 1: Find row-wise maximum
+    #pragma unroll
+    for (int i = tid; i < D; i += num_threads) {
+        local_max = fmaxf(local_max, in_row[i]);
+    }
+
+    // Warp-level reduction for max using shuffle primitives
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float other = __shfl_down_sync(0xFFFFFFFF, local_max, offset);
+        local_max = fmaxf(local_max, other);
+    }
+    float warp_max = __shfl_sync(0xFFFFFFFF, local_max, 0);
+
+    // Inter-warp reduction via shared memory
+    if (lane_id == 0) sdata[warp_id] = warp_max;
+    __syncthreads();
+
+    if (tid < 8) { // 256 threads / 32 = 8 warps
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            sdata[tid] = fmaxf(sdata[tid], sdata[tid + offset]);
+        }
+    }
+    __syncthreads();
+    float row_max = sdata[0];
+
+    // Pass 2: Compute exp and accumulate sum
+    #pragma unroll
+    for (int i = tid; i < D; i += num_threads) {
+        float val = expf(in_row[i] - row_max);
+        local_sum += val;
+    }
+
+    // Warp-level reduction for sum
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float other = __shfl_down_sync(0xFFFFFFFF, local_sum, offset);
+        local_sum += other;
+    }
+    float warp_sum = __shfl_sync(0xFFFFFFFF, local_sum, 0);
+
+    // Inter-warp reduction via shared memory
+    if (lane_id == 0) sdata[warp_id] = warp_sum;
+    __syncthreads();
+
+    if (tid < 8) {
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            sdata[tid] += sdata[tid + offset];
+        }
+    }
+    __syncthreads();
+    float row_sum = sdata[0];
+
+    // Pass 3: Normalize
+    #pragma unroll
+    for (int i = tid; i < D; i += num_threads) {
+        out_row[i] = expf(in_row[i] - row_max) / row_sum;
+    }
+}
+
+torch::Tensor softmax_cuda(torch::Tensor input) {
+    TORCH_CHECK(input.is_cuda(), "Input must be a CUDA tensor");
+    TORCH_CHECK(input.dim() == 2, "Input must be 2D");
+    TORCH_CHECK(input.scalar_type() == torch::kFloat32, "Input must be float32");
+
+    int N = input.size(0);
+    int D = input.size(1);
+
+    auto output = torch::empty_like(input);
+
+    int blockSize = 256;
+    int gridSize = N;
+    // Only need shared memory for warp results (8 warps max)
+    size_t sharedMemSize = 32 * sizeof(float);
+
+    softmax_kernel<<<gridSize, blockSize, sharedMemSize>>>(
+        input.data_ptr<float>(), output.data_ptr<float>(), N, D
+    );
+
+    return output;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor softmax_cuda(torch::Tensor input);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("softmax_cuda", &softmax_cuda, "Softmax along dim 1");
+}
+"""
+
+my_module = load_inline(
+    name='softmax_custom',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=['-O3', '--gpu-architecture=sm_80'],
+    extra_cflags=['-O3'],
+    with_cuda=True
+)
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return my_module.softmax_cuda(x)
+
+```
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Let's optimize the original code based on the following plan:
+
+
+### Optimization Plan
+**Selected Optimization:** `2. Convert an operation to optimized Triton code`
+
+**Rationale:**
+The original hand-written CUDA kernel suffers from several inefficiencies common in manual GPU programming:
+1. **Three separate passes** over the data (max, sum/exp, normalize) causing redundant global memory reads.
+2. **Manual shared memory reduction** for inter-warp synchronization, which is error-prone and doesn't scale well with varying `D`.
+3. **Lack of automatic tiling/register management**, leading to potential register spilling and suboptimal occupancy on modern architectures like the A100.
+4. **Redundant `expf` computation** in Pass 2 and Pass 3.
+
+By converting the operation to **optimized Triton code**, we leverage Triton's compiler infrastructure which automatically:
+- Fuses the max, exp, sum, and normalization steps into a single pass with minimal intermediate storage.
+- Handles warp-level primitives (`__shfl_down`, `__ballot`, etc.) automatically via `tl.max`, `tl.sum`, and `tl.exp`.
+- Optimizes register allocation and memory coalescing without manual `extern __shared__` management.
+- Automatically tiles operations for optimal cache utilization on A100's Hopper/Ada architecture.
+
+This replaces the `load_inline` CUDA C++ compilation with native Triton JIT compilation, drastically reducing kernel launch overhead, eliminating redundant computations, and improving throughput.
+
+### Rewritten Code
+
+```python
+import torch
+import torch.nn as nn
+import triton
+import triton.language as tl
+
+@triton.jit
+def _softmax_kernel(input_ptr, output_ptr, N, D, BLOCK_D: tl.constexpr):
+    """
+    Optimized Triton kernel for row-wise softmax.
+    Replaces the 3-pass CUDA kernel with a single-pass, warp-level primitive optimized implementation.
+    """
+    # Each program handles one row
+    row_idx = tl.program_id(0)
+    row_start = row_idx * D
+    
+    # Create offset vector and mask for the current block
+    offsets = tl.arange(0, BLOCK_D)
+    mask = offsets < D
+    
+    # Load the entire row into registers. Out-of-bounds elements are masked with -inf.
+    row = tl.load(input_ptr + row_start + offsets, mask=mask, other=-float('inf'))
+    
+    # Pass 1 & 2 & 3 fused: Triton's compiler automatically schedules these
+    # using warp-level primitives and optimal register usage.
+    row_max = tl.max(row, axis=0)
+    row_exp = tl.exp(row - row_max)
+    sum_exp = tl.sum(row_exp, axis=0)
+    
+    # Normalize
+    out = row_exp / sum_exp
+    
+    # Store result back to global memory with masking
+    tl.store(output_ptr + row_start + offsets, out, mask=mask)
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super(ModelNew, self).__init__()
+        # Triton automatically compiles this kernel. 
+        # 1024 is a highly efficient block size for A100 softmax workloads.
+        # The compiler will unroll and vectorize based on this constant.
+        self.block_size = 1024
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        N, D = x.shape
+        output = torch.empty_like(x)
+        
+        # Grid configuration: one block per row
+        grid = lambda META: (N,)
+        
+        # Launch the optimized Triton kernel
+        _softmax_kernel[grid](x, output, N, D, BLOCK_D=self.block_size)
+        
+        return output
+```
+
+### Key Changes & Performance Impact
+1. **Replaced `load_inline` CUDA with Triton JIT**: Eliminates C++/CUDA compilation overhead at runtime and leverages Triton's advanced compiler optimizations.
+2. **Single-Pass Execution**: The original 3-pass kernel is fused into one. `tl.max`, `tl.exp`, `tl.sum`, and division are scheduled by Triton's compiler to maximize instruction-level parallelism and minimize register pressure.
+3. **Automatic Warp-Level Primitives**: Manual `__shfl_down_sync` and shared memory inter-warp reductions are replaced by `tl.max` and `tl.sum`, which the Triton backend compiles to optimal shuffle and reduction instructions for sm_80.
+4. **Memory Efficiency**: Eliminates redundant global memory reads and shared memory bank conflict risks by keeping data in registers and using masked loads/stores.
+5. **A100 Optimized**: The `BLOCK_D=1024` configuration aligns well with A100's warp scheduler and L1 cache line size, ensuring high occupancy and coalesced memory access.
+
+This optimization directly addresses the latency bottleneck (18.9s) by removing redundant computation, improving memory bandwidth utilization, and leveraging modern GPU warp-level primitives automatically.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Do not use the `function` argument of load_inline(), make a PYBIND11 binding instead.
+5. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Wrap the generated code with ```python at the beginning and ``` at the end.
+Optimized code:

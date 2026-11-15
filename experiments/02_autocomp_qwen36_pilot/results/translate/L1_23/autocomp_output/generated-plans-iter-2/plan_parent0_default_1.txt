@@ -1,0 +1,137 @@
+
+
+### Optimization Plan
+
+The original implementation relies on `torch.softmax(dim=1)`, which, while highly optimized, incurs framework overhead and may not fully exploit the memory bandwidth and parallelism capabilities of the A100 for this specific shape `(4096, 393216)`. 
+
+To address this, we will **replace `torch.softmax` with a custom inline CUDA kernel** using `torch.utils.cpp_extension.load_inline()`. The optimization strategy focuses on:
+1. **Row-wise Parallelism**: Launch one CUDA block per batch row (`gridDim.x = N`). Each block independently computes softmax for its assigned row.
+2. **Shared Memory Reductions**: Use shared memory to perform block-wide reductions for finding the row maximum and summing exponentials, drastically reducing global memory transactions.
+3. **Grid-Stride Loop**: Handle the large dimension `D = 393216` efficiently by having each thread process multiple elements in a loop, ensuring full occupancy and coalesced memory access.
+4. **Numerical Stability**: Subtract the row-wise maximum before exponentiation to prevent overflow, matching PyTorch's standard softmax behavior.
+5. **PYBIND11 Binding**: Integrate the kernel directly into the PyTorch module without using the `function` argument, as required.
+
+This approach minimizes framework dispatch overhead, maximizes memory throughput via coalesced access, and leverages the A100's tensor cores and memory hierarchy effectively.
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_sources = r"""
+#include <cuda_runtime.h>
+#include <math.h>
+
+template<typename T>
+__global__ void softmax_kernel(const T* __restrict__ x, T* __restrict__ out, int N, int D) {
+    int idx = blockIdx.x;
+    if (idx >= N) return;
+
+    const T* row_x = x + idx * D;
+    T* row_out = out + idx * D;
+
+    // Shared memory for block-wide reductions
+    extern __shared__ char s_mem[];
+    T* s_max = (T*)s_mem;
+    T* s_sum = (T*)(s_mem + blockDim.x * sizeof(T));
+
+    T local_max = -1e38f;
+    T local_sum = 0.0f;
+
+    // Pass 1: Find local max across assigned elements
+    for (int j = threadIdx.x; j < D; j += blockDim.x) {
+        T val = row_x[j];
+        if (val > local_max) local_max = val;
+    }
+    s_max[threadIdx.x] = local_max;
+    __syncthreads();
+
+    // Block reduction for max (tree-based)
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            if (s_max[threadIdx.x + s] > s_max[threadIdx.x])
+                s_max[threadIdx.x] = s_max[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    T global_max = s_max[0];
+
+    // Pass 2: Compute exp and local sum
+    for (int j = threadIdx.x; j < D; j += blockDim.x) {
+        T val = expf(row_x[j] - global_max);
+        local_sum += val;
+    }
+    s_sum[threadIdx.x] = local_sum;
+    __syncthreads();
+
+    // Block reduction for sum (tree-based)
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            s_sum[threadIdx.x] += s_sum[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    T global_sum = s_sum[0];
+
+    // Pass 3: Divide by sum and write output
+    for (int j = threadIdx.x; j < D; j += blockDim.x) {
+        row_out[j] = expf(row_x[j] - global_max) / global_sum;
+    }
+}
+"""
+
+cpp_sources = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+void softmax_cuda_forward(torch::Tensor x, torch::Tensor out) {
+    int N = x.size(0);
+    int D = x.size(1);
+    float* x_ptr = x.data_ptr<float>();
+    float* out_ptr = out.data_ptr<float>();
+
+    int block = 256;
+    int grid = N;
+    size_t shared_mem_size = 2 * block * sizeof(float);
+
+    softmax_kernel<float><<<grid, block, shared_mem_size>>>(x_ptr, out_ptr, N, D);
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("forward", &softmax_cuda_forward, "Softmax forward (CUDA)");
+}
+"""
+
+# Load the custom CUDA extension inline
+softmax_ext = load_inline(
+    name="softmax_cuda_ext",
+    cpp_sources=cpp_sources,
+    cuda_sources=cuda_sources,
+    extra_cuda_cflags=["-O3", "--expt-relaxed-constexpr"]
+)
+
+class ModelNew(nn.Module):
+    """
+    Simple model that performs a Softmax activation using a custom CUDA kernel.
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Applies Softmax activation to the input tensor using inline CUDA.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (batch_size, num_features).
+
+        Returns:
+            torch.Tensor: Output tensor with Softmax applied, same shape as input.
+        """
+        if not x.is_contiguous():
+            x = x.contiguous()
+        out = torch.empty_like(x)
+        softmax_ext.forward(x, out)
+        return out
+```

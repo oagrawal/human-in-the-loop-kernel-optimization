@@ -1,0 +1,279 @@
+
+The original code is as follows:
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void softmax_kernel(const float* __restrict__ input, float* __restrict__ output, int N, int D) {
+    int row = blockIdx.x;
+    if (row >= N) return;
+
+    int tid = threadIdx.x;
+    int blockSize = blockDim.x;
+    
+    // Shared memory for reduction operations
+    extern __shared__ float sdata[];
+    float* s_max = sdata;
+    float* s_sum = sdata + blockSize;
+
+    // Pass 1: Find row-wise maximum
+    float local_max = -INFINITY;
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        local_max = fmaxf(local_max, input[row * D + i]);
+    }
+    s_max[tid] = local_max;
+    __syncthreads();
+    #pragma unroll
+    for (int s = blockSize >> 1; s > 0; s >>= 1) {
+        if (tid < s) s_max[tid] = fmaxf(s_max[tid], s_max[tid + s]);
+        __syncthreads();
+    }
+    float row_max = s_max[0];
+
+    // Pass 2: Compute exp and accumulate sum
+    float local_sum = 0.0f;
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        float e = expf(input[row * D + i] - row_max);
+        local_sum += e;
+    }
+    s_sum[tid] = local_sum;
+    __syncthreads();
+    #pragma unroll
+    for (int s = blockSize >> 1; s > 0; s >>= 1) {
+        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        __syncthreads();
+    }
+    float row_sum = s_sum[0];
+
+    // Pass 3: Normalize
+    // Recomputing exp here avoids shared memory bounds issues for arbitrary D sizes
+    // while maintaining high throughput via fast math and coalesced access.
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        output[row * D + i] = expf(input[row * D + i] - row_max) / row_sum;
+    }
+}
+
+torch::Tensor softmax_cuda(torch::Tensor input) {
+    TORCH_CHECK(input.is_cuda(), "Input must be a CUDA tensor");
+    TORCH_CHECK(input.dim() == 2, "Input must be 2D");
+    TORCH_CHECK(input.scalar_type() == torch::kFloat32, "Input must be float32");
+
+    int N = input.size(0);
+    int D = input.size(1);
+
+    auto output = torch::empty_like(input);
+
+    int blockSize = 256;
+    int gridSize = N;
+    size_t sharedMemSize = 2 * blockSize * sizeof(float);
+
+    softmax_kernel<<<gridSize, blockSize, sharedMemSize>>>(
+        input.data_ptr<float>(), output.data_ptr<float>(), N, D
+    );
+
+    return output;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor softmax_cuda(torch::Tensor input);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("softmax_cuda", &softmax_cuda, "Softmax along dim 1");
+}
+"""
+
+my_module = load_inline(
+    name='softmax_custom',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=['-O3', '-arch=sm_80', '--use_fast_math'],
+    extra_cflags=['-O3'],
+    with_cuda=True
+)
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return my_module.softmax_cuda(x)
+
+```
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Let's optimize the original code based on the following plan:
+
+
+### Optimization Plan: Minimize Number of Synchronization Points
+
+The primary inefficiency in the original kernel is the use of block-wide tree reduction with `__syncthreads()` at every step of the reduction loop. For a block size of 256, this results in 8 synchronization points per pass, serializing thread execution and stalling the warp scheduler. On modern architectures like the A100, warp-level primitives (`__shfl_down_sync`) allow threads within a warp to exchange data without synchronization, eliminating most sync points.
+
+**Changes:**
+1. Replace the shared-memory-based block reduction with a **warp-level reduction** using `__shfl_down_sync`.
+2. Each thread accumulates local max/sum across its loop iterations, then reduces within its warp using shuffles. Only one `__syncthreads()` is needed per pass to combine the single result from each warp.
+3. This reduces synchronization from `O(log₂(blockSize))` to `O(1)` per pass, drastically improving occupancy and hiding latency.
+4. The kernel structure remains unchanged, but the reduction logic is optimized for minimal syncs and high throughput.
+
+The rewritten code implements this optimization while maintaining semantic equivalence and numerical stability.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void softmax_kernel(const float* __restrict__ input, float* __restrict__ output, int N, int D) {
+    int row = blockIdx.x;
+    if (row >= N) return;
+
+    int tid = threadIdx.x;
+    int blockSize = blockDim.x;
+    int warpSize = 32;
+    int warpId = tid / warpSize;
+    int laneId = tid % warpSize;
+
+    // Shared memory for warp-level reduction results
+    extern __shared__ float sdata[];
+    float* s_max = sdata;
+    float* s_sum = sdata + (blockSize / warpSize);
+
+    // Pass 1: Find row-wise maximum using warp-level reduction
+    float local_max = -INFINITY;
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        local_max = fmaxf(local_max, input[row * D + i]);
+    }
+
+    // Warp-level reduction for max
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFF, local_max, offset));
+    }
+
+    // Store warp max to shared memory and sync
+    if (laneId == 0) {
+        s_max[warpId] = local_max;
+    }
+    __syncthreads();
+
+    // Final reduction across warps for row max
+    if (tid == 0) {
+        float warp_max = s_max[0];
+        #pragma unroll
+        for (int i = 1; i < blockSize / warpSize; i++) {
+            warp_max = fmaxf(warp_max, s_max[i]);
+        }
+        s_max[0] = warp_max;
+    }
+    __syncthreads();
+    float row_max = s_max[0];
+
+    // Pass 2: Compute exp and accumulate sum using warp-level reduction
+    float local_sum = 0.0f;
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        float e = expf(input[row * D + i] - row_max);
+        local_sum += e;
+    }
+
+    // Warp-level reduction for sum
+    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+        local_sum += __shfl_down_sync(0xFFFFFFFF, local_sum, offset);
+    }
+
+    // Store warp sum to shared memory and sync
+    if (laneId == 0) {
+        s_sum[warpId] = local_sum;
+    }
+    __syncthreads();
+
+    // Final reduction across warps for row sum
+    if (tid == 0) {
+        float warp_sum = s_sum[0];
+        #pragma unroll
+        for (int i = 1; i < blockSize / warpSize; i++) {
+            warp_sum += s_sum[i];
+        }
+        s_sum[0] = warp_sum;
+    }
+    __syncthreads();
+    float row_sum = s_sum[0];
+
+    // Pass 3: Normalize
+    #pragma unroll
+    for (int i = tid; i < D; i += blockSize) {
+        output[row * D + i] = expf(input[row * D + i] - row_max) / row_sum;
+    }
+}
+
+torch::Tensor softmax_cuda(torch::Tensor input) {
+    TORCH_CHECK(input.is_cuda(), "Input must be a CUDA tensor");
+    TORCH_CHECK(input.dim() == 2, "Input must be 2D");
+    TORCH_CHECK(input.scalar_type() == torch::kFloat32, "Input must be float32");
+
+    int N = input.size(0);
+    int D = input.size(1);
+
+    auto output = torch::empty_like(input);
+
+    int blockSize = 256;
+    int gridSize = N;
+    // Shared memory: max and sum for each warp (blockSize / warpSize entries each)
+    size_t sharedMemSize = (2 * (blockSize / 32)) * sizeof(float);
+
+    softmax_kernel<<<gridSize, blockSize, sharedMemSize>>>(
+        input.data_ptr<float>(), output.data_ptr<float>(), N, D
+    );
+
+    return output;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor softmax_cuda(torch::Tensor input);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("softmax_cuda", &softmax_cuda, "Softmax along dim 1");
+}
+"""
+
+my_module = load_inline(
+    name='softmax_custom',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=['-O3', '-arch=sm_80', '--use_fast_math'],
+    extra_cflags=['-O3'],
+    with_cuda=True
+)
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return my_module.softmax_cuda(x)
+```
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Do not use the `function` argument of load_inline(), make a PYBIND11 binding instead.
+5. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Wrap the generated code with ```python at the beginning and ``` at the end.
+Optimized code:

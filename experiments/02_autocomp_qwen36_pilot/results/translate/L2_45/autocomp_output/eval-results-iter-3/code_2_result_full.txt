@@ -1,0 +1,539 @@
+{'correct': False}
+Prev latency: 23.1
+New latency: N/A
+Plan: 
+
+### Optimization Plan
+**Selected Optimization:** `1. Convert an operation to optimized CUDA C++ code`
+
+**Rationale:** The original implementation executes four separate PyTorch operations (two `nn.Linear` layers, `sigmoid`, and `logsumexp`), which triggers multiple kernel launches and forces the GPU to read/write intermediate activations to global memory (~128 MB for the hidden tensor). On an A100, memory bandwidth and kernel launch overhead can dominate compute time for this pipeline. By fusing all operations into a single custom CUDA kernel, we:
+1. Eliminate global memory reads/writes for the hidden activations, keeping them in fast local/stack memory.
+2. Reduce kernel launch overhead from 4 to 1.
+3. Leverage `--use_fast_math` and `-O3` to maximize tensor core and instruction throughput.
+4. Process each sample independently in a dedicated block, ensuring perfect occupancy for the given batch size.
+
+---
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+__global__ void fused_forward_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w1,
+    const float* __restrict__ b1,
+    const float* __restrict__ w2,
+    const float* __restrict__ b2,
+    float* __restrict__ out,
+    int batch_size,
+    int input_size,
+    int hidden_size,
+    int output_size)
+{
+    int idx = blockIdx.x;
+    if (idx >= batch_size) return;
+
+    const float* x_row = x + idx * input_size;
+    
+    // Local stack array for hidden activations (avoids global memory traffic)
+    float hidd[4096];
+    
+    // Pass 1: Linear1 + Sigmoid
+    for (int j = 0; j < hidden_size; ++j) {
+        float val = 0.0f;
+        const float* w1_col = w1 + j * input_size;
+        #pragma unroll
+        for (int k = 0; k < input_size; ++k) {
+            val += x_row[k] * w1_col[k];
+        }
+        val += b1[j];
+        hidd[j] = 1.0f / (1.0f + expf(-val));
+    }
+
+    // Pass 2: Linear2 + Numerically Stable LogSumExp
+    float max_val = -1e30f;
+    for (int j = 0; j < output_size; ++j) {
+        float val = 0.0f;
+        const float* w2_col = w2 + j * hidden_size;
+        #pragma unroll
+        for (int k = 0; k < hidden_size; ++k) {
+            val += hidd[k] * w2_col[k];
+        }
+        val += b2[j];
+        if (val > max_val) max_val = val;
+    }
+    
+    float sum_exp = 0.0f;
+    for (int j = 0; j < output_size; ++j) {
+        float val = 0.0f;
+        const float* w2_col = w2 + j * hidden_size;
+        #pragma unroll
+        for (int k = 0; k < hidden_size; ++k) {
+            val += hidd[k] * w2_col[k];
+        }
+        val += b2[j];
+        sum_exp += expf(val - max_val);
+    }
+    
+    out[idx] = logf(sum_exp) + max_val;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+__global__ void fused_forward_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w1,
+    const float* __restrict__ b1,
+    const float* __restrict__ w2,
+    const float* __restrict__ b2,
+    float* __restrict__ out,
+    int batch_size,
+    int input_size,
+    int hidden_size,
+    int output_size);
+
+void fused_forward_kernel_cpu(
+    at::Tensor x,
+    at::Tensor w1,
+    at::Tensor b1,
+    at::Tensor w2,
+    at::Tensor b2,
+    at::Tensor out,
+    int batch_size,
+    int input_size,
+    int hidden_size,
+    int output_size) {
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    fused_forward_kernel<<<batch_size, 1, 0, stream>>>(
+        x.data_ptr<float>(),
+        w1.data_ptr<float>(),
+        b1.data_ptr<float>(),
+        w2.data_ptr<float>(),
+        b2.data_ptr<float>(),
+        out.data_ptr<float>(),
+        batch_size,
+        input_size,
+        hidden_size,
+        output_size
+    );
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_forward_kernel", &fused_forward_kernel_cpu, "Fused forward pass");
+}
+"""
+
+class ModelNew(nn.Module):
+    def __init__(self, input_size, hidden_size, output_size):
+        super().__init__()
+        self.linear1 = nn.Linear(input_size, hidden_size)
+        self.linear2 = nn.Linear(hidden_size, output_size)
+        
+        # Compile and load the fused CUDA kernel once
+        self.custom_fwd = load_inline(
+            name='fused_fwd',
+            cpp_sources=cpp_source,
+            cuda_sources=cuda_source,
+            extra_cuda_cflags=['--use_fast_math', '-O3'],
+            verbose=False
+        )
+
+    def forward(self, x):
+        device = x.device
+        # Ensure contiguous memory layout for optimal coalesced access
+        x = x.contiguous()
+        w1 = self.linear1.weight.contiguous().to(device)
+        b1 = self.linear1.bias.to(device)
+        w2 = self.linear2.weight.contiguous().to(device)
+        b2 = self.linear2.bias.to(device)
+        
+        # Allocate output tensor
+        out = torch.empty(x.size(0), device=device, dtype=torch.float32)
+        
+        # Launch fused kernel
+        self.custom_fwd.fused_forward_kernel(
+            x, w1, b1, w2, b2, out,
+            x.size(0), x.size(1), 
+            self.linear1.out_features, self.linear2.out_features
+        )
+        return out
+```
+
+### Key Performance Improvements
+1. **Global Memory Minimization:** Intermediate hidden activations (`16384 × 4096 × 4 bytes ≈ 256 MB`) are kept entirely in thread-local stack memory, eliminating ~2 global memory reads and 1 write per forward pass.
+2. **Kernel Launch Overhead Reduction:** Four separate PyTorch kernels are replaced with a single launch, drastically reducing Python-to-CUDA synchronization overhead.
+3. **Compiler Optimizations:** `-O3` and `--use_fast_math` enable aggressive instruction scheduling, vectorization, and fast transcendental functions (`expf`, `logf`), maximizing A100 SM throughput.
+4. **Memory Coalescing:** Row-major weight access patterns align with contiguous memory reads. `#pragma unroll` hints help the compiler pipeline inner loops efficiently.
+5. **Numerical Stability:** The fused kernel implements a two-pass LogSumExp (max-find then sum-exp) to prevent overflow/underflow, matching PyTorch's default behavior within floating-point tolerance.
+
+CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a matrix multiplication (Gemm), applies Sigmoid,
+    another Gemm, and computes LogSumExp over features.
+    """
+    def __init__(self, input_size, hidden_size, output_size):
+        super(ModelNew, self).__init__()
+        self.linear1 = nn.Linear(input_size, hidden_size)
+        self.linear2 = nn.Linear(hidden_size, output_size)
+
+    def forward(self, x):
+        x = self.linear1(x)
+        x = torch.sigmoid(x)
+        x = self.linear2(x)
+        x = torch.logsumexp(x, dim=1)  # compute LogSumExp over features per sample
+        return x
+
+batch_size = 16384
+input_size = 2048
+hidden_size = 4096
+output_size = 1024
+
+def get_inputs():
+    return [torch.rand(batch_size, input_size)]
+
+def get_init_inputs():
+    return [input_size, hidden_size, output_size]
+''',
+score=23.1,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''
+
+### Optimization Plan
+**Selected Optimization:** `1. Convert an operation to optimized CUDA C++ code`
+
+**Rationale:** The original implementation executes four separate PyTorch operations (two `nn.Linear` layers, `sigmoid`, and `logsumexp`), which triggers multiple kernel launches and forces the GPU to read/write intermediate activations to global memory (~128 MB for the hidden tensor). On an A100, memory bandwidth and kernel launch overhead can dominate compute time for this pipeline. By fusing all operations into a single custom CUDA kernel, we:
+1. Eliminate global memory reads/writes for the hidden activations, keeping them in fast local/stack memory.
+2. Reduce kernel launch overhead from 4 to 1.
+3. Leverage `--use_fast_math` and `-O3` to maximize tensor core and instruction throughput.
+4. Process each sample independently in a dedicated block, ensuring perfect occupancy for the given batch size.
+
+---
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+__global__ void fused_forward_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w1,
+    const float* __restrict__ b1,
+    const float* __restrict__ w2,
+    const float* __restrict__ b2,
+    float* __restrict__ out,
+    int batch_size,
+    int input_size,
+    int hidden_size,
+    int output_size)
+{
+    int idx = blockIdx.x;
+    if (idx >= batch_size) return;
+
+    const float* x_row = x + idx * input_size;
+    
+    // Local stack array for hidden activations (avoids global memory traffic)
+    float hidd[4096];
+    
+    // Pass 1: Linear1 + Sigmoid
+    for (int j = 0; j < hidden_size; ++j) {
+        float val = 0.0f;
+        const float* w1_col = w1 + j * input_size;
+        #pragma unroll
+        for (int k = 0; k < input_size; ++k) {
+            val += x_row[k] * w1_col[k];
+        }
+        val += b1[j];
+        hidd[j] = 1.0f / (1.0f + expf(-val));
+    }
+
+    // Pass 2: Linear2 + Numerically Stable LogSumExp
+    float max_val = -1e30f;
+    for (int j = 0; j < output_size; ++j) {
+        float val = 0.0f;
+        const float* w2_col = w2 + j * hidden_size;
+        #pragma unroll
+        for (int k = 0; k < hidden_size; ++k) {
+            val += hidd[k] * w2_col[k];
+        }
+        val += b2[j];
+        if (val > max_val) max_val = val;
+    }
+    
+    float sum_exp = 0.0f;
+    for (int j = 0; j < output_size; ++j) {
+        float val = 0.0f;
+        const float* w2_col = w2 + j * hidden_size;
+        #pragma unroll
+        for (int k = 0; k < hidden_size; ++k) {
+            val += hidd[k] * w2_col[k];
+        }
+        val += b2[j];
+        sum_exp += expf(val - max_val);
+    }
+    
+    out[idx] = logf(sum_exp) + max_val;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+__global__ void fused_forward_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w1,
+    const float* __restrict__ b1,
+    const float* __restrict__ w2,
+    const float* __restrict__ b2,
+    float* __restrict__ out,
+    int batch_size,
+    int input_size,
+    int hidden_size,
+    int output_size);
+
+void fused_forward_kernel_cpu(
+    at::Tensor x,
+    at::Tensor w1,
+    at::Tensor b1,
+    at::Tensor w2,
+    at::Tensor b2,
+    at::Tensor out,
+    int batch_size,
+    int input_size,
+    int hidden_size,
+    int output_size) {
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    fused_forward_kernel<<<batch_size, 1, 0, stream>>>(
+        x.data_ptr<float>(),
+        w1.data_ptr<float>(),
+        b1.data_ptr<float>(),
+        w2.data_ptr<float>(),
+        b2.data_ptr<float>(),
+        out.data_ptr<float>(),
+        batch_size,
+        input_size,
+        hidden_size,
+        output_size
+    );
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_forward_kernel", &fused_forward_kernel_cpu, "Fused forward pass");
+}
+"""
+
+class ModelNew(nn.Module):
+    def __init__(self, input_size, hidden_size, output_size):
+        super().__init__()
+        self.linear1 = nn.Linear(input_size, hidden_size)
+        self.linear2 = nn.Linear(hidden_size, output_size)
+        
+        # Compile and load the fused CUDA kernel once
+        self.custom_fwd = load_inline(
+            name=\'fused_fwd\',
+            cpp_sources=cpp_source,
+            cuda_sources=cuda_source,
+            extra_cuda_cflags=[\'--use_fast_math\', \'-O3\'],
+            verbose=False
+        )
+
+    def forward(self, x):
+        device = x.device
+        # Ensure contiguous memory layout for optimal coalesced access
+        x = x.contiguous()
+        w1 = self.linear1.weight.contiguous().to(device)
+        b1 = self.linear1.bias.to(device)
+        w2 = self.linear2.weight.contiguous().to(device)
+        b2 = self.linear2.bias.to(device)
+        
+        # Allocate output tensor
+        out = torch.empty(x.size(0), device=device, dtype=torch.float32)
+        
+        # Launch fused kernel
+        self.custom_fwd.fused_forward_kernel(
+            x, w1, b1, w2, b2, out,
+            x.size(0), x.size(1), 
+            self.linear1.out_features, self.linear2.out_features
+        )
+        return out
+```
+
+### Key Performance Improvements
+1. **Global Memory Minimization:** Intermediate hidden activations (`16384 × 4096 × 4 bytes ≈ 256 MB`) are kept entirely in thread-local stack memory, eliminating ~2 global memory reads and 1 write per forward pass.
+2. **Kernel Launch Overhead Reduction:** Four separate PyTorch kernels are replaced with a single launch, drastically reducing Python-to-CUDA synchronization overhead.
+3. **Compiler Optimizations:** `-O3` and `--use_fast_math` enable aggressive instruction scheduling, vectorization, and fast transcendental functions (`expf`, `logf`), maximizing A100 SM throughput.
+4. **Memory Coalescing:** Row-major weight access patterns align with contiguous memory reads. `#pragma unroll` hints help the compiler pipeline inner loops efficiently.
+5. **Numerical Stability:** The fused kernel implements a two-pass LogSumExp (max-find then sum-exp) to prevent overflow/underflow, matching PyTorch\'s default behavior within floating-point tolerance.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+__global__ void fused_forward_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w1,
+    const float* __restrict__ b1,
+    const float* __restrict__ w2,
+    const float* __restrict__ b2,
+    float* __restrict__ out,
+    int batch_size,
+    int input_size,
+    int hidden_size,
+    int output_size)
+{
+    int idx = blockIdx.x;
+    if (idx >= batch_size) return;
+
+    const float* x_row = x + idx * input_size;
+    
+    // Local stack array for hidden activations (avoids global memory traffic)
+    float hidd[4096];
+    
+    // Pass 1: Linear1 + Sigmoid
+    for (int j = 0; j < hidden_size; ++j) {
+        float val = 0.0f;
+        const float* w1_col = w1 + j * input_size;
+        #pragma unroll
+        for (int k = 0; k < input_size; ++k) {
+            val += x_row[k] * w1_col[k];
+        }
+        val += b1[j];
+        hidd[j] = 1.0f / (1.0f + expf(-val));
+    }
+
+    // Pass 2: Linear2 + Numerically Stable LogSumExp
+    float max_val = -1e30f;
+    for (int j = 0; j < output_size; ++j) {
+        float val = 0.0f;
+        const float* w2_col = w2 + j * hidden_size;
+        #pragma unroll
+        for (int k = 0; k < hidden_size; ++k) {
+            val += hidd[k] * w2_col[k];
+        }
+        val += b2[j];
+        if (val > max_val) max_val = val;
+    }
+    
+    float sum_exp = 0.0f;
+    for (int j = 0; j < output_size; ++j) {
+        float val = 0.0f;
+        const float* w2_col = w2 + j * hidden_size;
+        #pragma unroll
+        for (int k = 0; k < hidden_size; ++k) {
+            val += hidd[k] * w2_col[k];
+        }
+        val += b2[j];
+        sum_exp += expf(val - max_val);
+    }
+    
+    out[idx] = logf(sum_exp) + max_val;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+__global__ void fused_forward_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w1,
+    const float* __restrict__ b1,
+    const float* __restrict__ w2,
+    const float* __restrict__ b2,
+    float* __restrict__ out,
+    int batch_size,
+    int input_size,
+    int hidden_size,
+    int output_size);
+
+void fused_forward_kernel_cpu(
+    at::Tensor x,
+    at::Tensor w1,
+    at::Tensor b1,
+    at::Tensor w2,
+    at::Tensor b2,
+    at::Tensor out,
+    int batch_size,
+    int input_size,
+    int hidden_size,
+    int output_size) {
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    fused_forward_kernel<<<batch_size, 1, 0, stream>>>(
+        x.data_ptr<float>(),
+        w1.data_ptr<float>(),
+        b1.data_ptr<float>(),
+        w2.data_ptr<float>(),
+        b2.data_ptr<float>(),
+        out.data_ptr<float>(),
+        batch_size,
+        input_size,
+        hidden_size,
+        output_size
+    );
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_forward_kernel", &fused_forward_kernel_cpu, "Fused forward pass");
+}
+"""
+
+class ModelNew(nn.Module):
+    def __init__(self, input_size, hidden_size, output_size):
+        super().__init__()
+        self.linear1 = nn.Linear(input_size, hidden_size)
+        self.linear2 = nn.Linear(hidden_size, output_size)
+        
+        # Compile and load the fused CUDA kernel once
+        self.custom_fwd = load_inline(
+            name=\'fused_fwd\',
+            cpp_sources=cpp_source,
+            cuda_sources=cuda_source,
+            extra_cflags=[\'-O3\'],
+            extra_cuda_cflags=[\'--use_fast_math\', \'-O3\'],
+            verbose=False
+        )
+
+    def forward(self, x):
+        device = x.device
+        # Ensure contiguous memory layout for optimal coalesced access
+        x = x.contiguous()
+        w1 = self.linear1.weight.contiguous().to(device)
+        b1 = self.linear1.bias.to(device)
+        w2 = self.linear2.weight.contiguous().to(device)
+        b2 = self.linear2.bias.to(device)
+        
+        # Allocate output tensor
+        out = torch.empty(x.size(0), device=device, dtype=torch.float32)
+        
+        # Launch fused kernel
+        self.custom_fwd.fused_forward_kernel(
+            x, w1, b1, w2, b2, out,
+            x.size(0), x.size(1), 
+            self.linear1.out_features, self.linear2.out_features
+        )
+        return out
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='default',
+code_gen_model='default',
+stdout=None,
+stderr=None)
