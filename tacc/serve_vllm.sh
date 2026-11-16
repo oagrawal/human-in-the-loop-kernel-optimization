@@ -21,10 +21,12 @@ stop)
   rm -f "$PIDFILE"; echo "vLLM stopped" ;;
 start)
   if up; then echo "vLLM already up at $VLLM_URL"; exit 0; fi
-  mkdir -p "$HF/home" "$HF/tmp" "$HF/logs"
+  # vLLM makes Unix sockets in $TMPDIR; their paths must be < 108 chars, so use a short node-local dir, not $WORK.
+  VLLM_TMP=/tmp/${USER}_vllm
+  mkdir -p "$HF/home" "$HF/logs" "$VLLM_TMP"
   echo "=== $(date '+%F %T') start: GPUs $VLLM_GPUS, TP $VLLM_TP, context $MAX_MODEL_LEN, extra: $VLLM_EXTRA_ARGS" >> "$LOG"
   nohup apptainer exec --nv --cleanenv --home "$HF/home" "${BINDS[@]}" "$VLLM_SIF" \
-    env CUDA_VISIBLE_DEVICES="$VLLM_GPUS" HF_HOME="$HF" HF_HUB_OFFLINE=1 TMPDIR="$HF/tmp" \
+    env CUDA_VISIBLE_DEVICES="$VLLM_GPUS" HF_HOME="$HF" HF_HUB_OFFLINE=1 TMPDIR="$VLLM_TMP" \
     XDG_CACHE_HOME="$HF/home/.cache" VLLM_CACHE_ROOT="$HF/home/.cache/vllm" \
     "${COMPAT[@]}" vllm serve "$MODEL" --served-model-name default "$MODEL" --reasoning-parser qwen3 \
       --tensor-parallel-size "$VLLM_TP" --max-model-len "$MAX_MODEL_LEN" --host 127.0.0.1 --port "$VLLM_PORT" \
