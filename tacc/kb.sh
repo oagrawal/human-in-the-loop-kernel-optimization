@@ -16,4 +16,4 @@ exec apptainer exec --nv --cleanenv --home "$ENVS/home" "${BINDS[@]}" --pwd "$RE
   env CUDA_VISIBLE_DEVICES="$GPUS" TMPDIR="$ENVS/tmp" PATH="$ENVS/kb/bin:/usr/local/cuda/bin:/usr/bin:/bin" \
   CUDA_HOME=/usr/local/cuda TORCH_EXTENSIONS_DIR="$ENVS/tmp/torch_ext" TORCHINDUCTOR_CACHE_DIR="$ENVS/tmp/inductor_cache" \
   HOSTED_VLLM_API_BASE="$VLLM_URL" HOSTED_VLLM_API_KEY=EMPTY VLLM_API_BASE="$VLLM_URL" \
-  "${VARS[@]}" "$@"
+  "${VARS[@]}" "${COMPAT[@]}" "$@"

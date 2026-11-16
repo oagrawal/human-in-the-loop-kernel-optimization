@@ -10,7 +10,9 @@ GPU=${CHECK_GPU:-2}
 echo "--- driver"
 nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader
 DRV=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1 | cut -d. -f1)
-[ "$DRV" -ge 580 ] || echo "WARNING: driver $DRV < 580; CUDA 13 images/torch cu130 may not run (see tacc/README.md)"
+[ "$DRV" -ge 580 ] || echo "note: driver $DRV < 580 (CUDA 13 needs 580); relying on CUDA forward compat (CUDA_COMPAT=$CUDA_COMPAT)"
+echo "--- forward-compat libs in images"
+for s in "$CUDA_SIF" "$VLLM_SIF"; do echo "$(basename "$s"): $(apptainer exec "$s" ls /usr/local/cuda/compat 2>&1 | tr '\n' ' ')"; done
 
 echo "--- apptainer: $(apptainer --version)"
 ls -lh "$CUDA_SIF" "$VLLM_SIF"

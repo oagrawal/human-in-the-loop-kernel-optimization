@@ -26,7 +26,7 @@ start)
   nohup apptainer exec --nv --cleanenv --home "$HF/home" "${BINDS[@]}" "$VLLM_SIF" \
     env CUDA_VISIBLE_DEVICES="$VLLM_GPUS" HF_HOME="$HF" HF_HUB_OFFLINE=1 TMPDIR="$HF/tmp" \
     XDG_CACHE_HOME="$HF/home/.cache" VLLM_CACHE_ROOT="$HF/home/.cache/vllm" \
-    vllm serve "$MODEL" --served-model-name default "$MODEL" --reasoning-parser qwen3 \
+    "${COMPAT[@]}" vllm serve "$MODEL" --served-model-name default "$MODEL" --reasoning-parser qwen3 \
       --tensor-parallel-size "$VLLM_TP" --max-model-len "$MAX_MODEL_LEN" --host 127.0.0.1 --port "$VLLM_PORT" \
       $VLLM_EXTRA_ARGS >> "$LOG" 2>&1 &
   echo $! > "$PIDFILE"

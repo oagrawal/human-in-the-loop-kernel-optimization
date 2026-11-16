@@ -27,6 +27,16 @@ VLLM_URL=${VLLM_URL:-http://127.0.0.1:$VLLM_PORT/v1}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-65536}       # exp 01: 65536; AutoComp search needs 131072
 VLLM_EXTRA_ARGS=${VLLM_EXTRA_ARGS:-}        # e.g. "--gpu-memory-utilization 0.95 --max-num-seqs 16"
 
+# Lonestar6's driver (570, CUDA 12.8) is older than our CUDA 13 images need (>= 580). A100s support NVIDIA's
+# forward compatibility: load the newer libcuda from the image's /usr/local/cuda/compat. CUDA_COMPAT=0 turns it off.
+CUDA_COMPAT=${CUDA_COMPAT:-1}
+if [ "$CUDA_COMPAT" = 1 ]; then
+  # Run inside the container before the real command: prepend the compat libs to the container's LD_LIBRARY_PATH.
+  COMPAT=(bash -c 'if [ -d /usr/local/cuda/compat ]; then export LD_LIBRARY_PATH=/usr/local/cuda/compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}; else echo "CUDA_COMPAT: no /usr/local/cuda/compat in image" >&2; fi; exec "$@"' _)
+else
+  COMPAT=()
+fi
+
 # Apptainer's download cache goes to $SCRATCH (kept across jobs, not counted against the $WORK quota).
 # Image builds (unpack + squash, millions of small files) go to the node's local disk: much faster than $SCRATCH.
 TMP_ROOT=${SCRATCH:-$REPO/envs}/hitl_tmp
