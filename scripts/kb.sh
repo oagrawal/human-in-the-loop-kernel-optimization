@@ -3,7 +3,7 @@
 # usage: scripts/kb.sh <gpus> <cmd...>      e.g. scripts/kb.sh 2,3 python scripts/eval_from_generations.py ...
 # Forwards KERNELBENCH_*, AUTOCOMP_*, KB_PYTHON, KB_EVAL_TIMEOUT, KB_BUILD_DIR, KB_GPU_ARCH, WANDB_MODE env vars. Set KB_NAME to name the container (so it can be killed).
 # On TACC (no Docker) this hands off to tacc/kb.sh, which does the same with Apptainer.
-[ -n "${TACC_SYSTEM:-}" ] && exec "$(dirname "$0")/../tacc/kb.sh" "$@"
+if [ -n "${TACC_SYSTEM:-}" ] || ! command -v docker >/dev/null 2>&1; then exec "$(dirname "$0")/../tacc/kb.sh" "$@"; fi
 set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ENVS=${KB_ENVS:-$REPO/envs}

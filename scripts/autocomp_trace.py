@@ -142,7 +142,7 @@ def ref_times(outputs):
 
 
 def build(ac):
-    meta = json.load(open(os.path.join(ac, "run_metadata.json"))) if os.path.exists(os.path.join(ac, "run_metadata.json")) else {}
+    meta = json.loads(read(os.path.join(ac, "run_metadata.json"))) if os.path.exists(os.path.join(ac, "run_metadata.json")) else {}
     n_plans = int(meta.get("num_plan_candidates", 0)) or None
     translate_iters = int(meta.get("translate_iters", 0))
     iters = sorted(int(d.rsplit("-", 1)[1]) for d in glob.glob(os.path.join(ac, "candidates-iter-*")))
@@ -237,13 +237,14 @@ def main(argv):
 
     prob = meta.get("problem", "?")
     rm = os.path.join(ac, "run_metrics.json")
-    total_min = json.load(open(rm)).get("run_total_s", 0) / 60 if os.path.exists(rm) else None
+    total_min = json.loads(read(rm)).get("run_total_s", 0) / 60 if os.path.exists(rm) else None
     gen = [n for n in nodes if n["kind"] != "start"]
     L = ["# Optimization trace: %s" % prob, "",
          "Run: `%s`" % os.path.abspath(run), "",
          "| | |", "|---|---|",
-         "| Search | %d rounds (%s translate + %d optimize), beam %s, %s plans per kernel |" % (
-             max(iters), meta.get("translate_iters", 0), max(iters) - int(meta.get("translate_iters", 0)),
+         "| Search | %d rounds finished (%d translate + %d optimize), beam %s, %s plans per kernel |" % (
+             max(iters), min(max(iters), int(meta.get("translate_iters", 0))),
+             max(iters) - min(max(iters), int(meta.get("translate_iters", 0))),
              meta.get("beam_size", "?"), meta.get("num_plan_candidates", "?")),
          "| Kernels generated | %d (%d correct real CUDA, %d correct but PyTorch only) |" % (
              len(gen), len(real), sum(n["outcome"].startswith("correct, but") for n in gen)),
@@ -310,7 +311,7 @@ def main(argv):
             par = byid[n["parent"]]
             diff = list(difflib.unified_diff(par["code"].splitlines(), n["code"].splitlines(),
                                              "%s (parent)" % par["id"], n["id"], lineterm=""))
-            with open(os.path.join(out_dir, "step_%d.diff" % s), "w") as f:
+            with open(os.path.join(out_dir, "step_%d.diff" % s), "w", encoding="utf-8") as f:
                 f.write("\n".join(diff) + "\n")
             add_, del_ = sum(l.startswith("+") and not l.startswith("+++") for l in diff), \
                 sum(l.startswith("-") and not l.startswith("---") for l in diff)
@@ -319,14 +320,14 @@ def main(argv):
                                                             ratio(par["latency"], n["latency"])), "",
                   "Code change: +%d / -%d lines ([step_%d.diff](step_%d.diff)). The agent's plan (before its code):" % (
                       add_, del_, s, s), "", "> " + plan.replace("\n", "\n> "), ""]
-    with open(os.path.join(out_dir, "trace.md"), "w") as f:
+    with open(os.path.join(out_dir, "trace.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(L) + "\n")
-    with open(os.path.join(out_dir, "trace.json"), "w") as f:
+    with open(os.path.join(out_dir, "trace.json"), "w", encoding="utf-8") as f:
         json.dump({"problem": prob, "reference_eager_ms": eager, "reference_compile_ms": comp,
                    "best": best["id"] if best else None, "path": [n["id"] for n in path],
                    "nodes": [{k: v for k, v in n.items() if k != "eval_output"} for n in nodes]}, f, indent=1)
     if best:
-        with open(os.path.join(out_dir, "best_kernel.py"), "w") as f:
+        with open(os.path.join(out_dir, "best_kernel.py"), "w", encoding="utf-8") as f:
             f.write(best["code"])
     print("wrote %s (trace.md, trace.json%s)" % (out_dir, ", best_kernel.py, step_*.diff" if best else ""))
     return 0
