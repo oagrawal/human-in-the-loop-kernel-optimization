@@ -8,7 +8,7 @@ HF=${HF_CACHE:-$REPO/.hf_cache}             # model weights (~67 GB) + vLLM cach
 SIF_DIR=$ENVS/sif
 
 # Slurm
-ALLOC=${ALLOC:-}                            # TACC project/allocation; empty = your default project
+ALLOC=${ALLOC:-CCR26069}                    # TACC project/allocation charged for jobs
 PARTITION=${PARTITION:-gpu-a100}            # gpu-a100 (48 h max), gpu-a100-dev (2 h), gpu-a100-small (1 GPU)
 TIME=${TIME:-12:00:00}
 

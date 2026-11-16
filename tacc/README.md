@@ -36,7 +36,7 @@ tacc/serve_vllm.sh stop                    # before the idev session ends
 
 Batch, for real runs (the submitting shell's variables reach the job):
 ```bash
-ALLOC=<project> MAX_MODEL_LEN=131072 TIME=8:00:00 NAME=exp02 \
+MAX_MODEL_LEN=131072 TIME=8:00:00 NAME=exp02 \
   tacc/submit.sh experiments/02_autocomp_qwen36_pilot/run.sh 2 1 23
 EVAL_GPUS=2 BASELINE_GPU=2 TIME=48:00:00 tacc/submit.sh experiments/01_kernelbench_qwen36_oneshot/run.sh
 NO_VLLM=1 tacc/submit.sh <eval-only command>          # all 3 GPUs free for eval
