@@ -37,7 +37,9 @@ class KBEvalBackend(EvalBackend):
         ref_file = glob.glob(f"{KERNELBENCH_DIR}/KernelBench/{level_str}/{prob.prob_id}_*.py")[0]
         results = []
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        tmp_dir = pathlib.Path(__file__).parent / "tmp_files" / f"kb_eval_{timestamp}_{uuid.uuid4().hex[:8]}"  # LOCAL PATCH: unique across parallel runs
+        # LOCAL PATCH: unique across parallel runs; AUTOCOMP_EVAL_DIR keeps a run's eval files next to its other outputs
+        eval_root = pathlib.Path(os.environ.get("AUTOCOMP_EVAL_DIR") or pathlib.Path(__file__).parent / "tmp_files")
+        tmp_dir = eval_root / f"kb_eval_{timestamp}_{uuid.uuid4().hex[:8]}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         for i, code_str in enumerate(code_strs):
             test_file = tmp_dir / f"code_{i}.py"

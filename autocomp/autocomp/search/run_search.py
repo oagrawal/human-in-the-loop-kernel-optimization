@@ -178,6 +178,10 @@ def main():
     if skip_planning:
         output_str += "_noplan"
     output_dir = pathlib.Path("output") / output_str
+    # LOCAL PATCH: the default name depends only on the settings, so two runs of the same search would share (and
+    # mix up) one folder. AUTOCOMP_OUTPUT_DIR gives a run its own folder.
+    if os.environ.get("AUTOCOMP_OUTPUT_DIR"):
+        output_dir = pathlib.Path(os.environ["AUTOCOMP_OUTPUT_DIR"])
     output_dir.mkdir(parents=True, exist_ok=True)
 
     import autocomp.common.my_logging

@@ -51,7 +51,8 @@ Three tries; only the last is in `results/translate/`:
 - `common/llm_utils.py`: vLLM requests use `AUTOCOMP_TEMPERATURE/TOP_P/TOP_K/MAX_TOKENS/LLM_TIMEOUT` (AutoComp hardcodes temperature 1.0 and sends no output cap); `AUTOCOMP_GEN_LOG` writes one JSONL record per call (prompt, thinking, answer, tokens, finish reason).
 - `backend/kernelbench/kb_eval.py`: uses our `KernelBench/`, `KB_PYTHON`, `KB_EVAL_TIMEOUT`, `KB_BUILD_DIR`; compiles for `KB_GPU_ARCH` (default `Ampere`); keeps stderr; skips the static check for the starting code; unique temp folders.
 - `agents/cuda/cuda_agent.py` (`AUTOCOMP_KB_PROMPT=1`): the code prompt starts with KernelBench's one-shot instructions and worked example (`prompts/kernelbench_preamble.txt`); the Triton menu item is dropped (KernelBench's static check rejects Triton for the CUDA backend).
-- `search/run_search.py`: our target, model and hardware; problem from the command line; search size, translate rounds and translation scoring from env.
+- `search/run_search.py`: our target, model and hardware; problem from the command line; search size, translate rounds and translation scoring from env; `AUTOCOMP_OUTPUT_DIR` sets the output folder (added for experiment 03: the default name depends only on the settings, so two runs of the same search would share one folder).
+- `backend/kernelbench/kb_eval.py`: `AUTOCOMP_EVAL_DIR` sets where eval files go (default `tmp_files/`; added for experiment 03).
 
 ## Files
 

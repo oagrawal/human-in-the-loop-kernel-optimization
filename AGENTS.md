@@ -12,6 +12,7 @@ This is a team project and the direction is open-ended. Teammates may be explori
   - `setup_kb_env.sh`: builds `envs/kb` from `KernelBench/uv.lock` (Python 3.10, torch 2.14.1+cu130).
   - `serve_vllm.sh`: serves Qwen3.6-35B-A3B on GPUs 0,1 at `http://127.0.0.1:8000/v1` (pinned vLLM 0.33.0 image). `MAX_MODEL_LEN` sets the context window (exp 01: 65536; AutoComp needs 131072).
   - `kb.sh <gpus> <cmd>`: runs a command from `KernelBench/` inside the pinned CUDA 13.3 container with `envs/kb`.
+- `scripts/autocomp_trace.py <run_dir>`: readable trace of one AutoComp run (best kernel's path with each step's claimed technique, latency and diff; every kernel; techniques tried; Mermaid search tree). Stdlib only.
 - `tacc/`: the same infrastructure for TACC Lonestar6 (Apptainer + Slurm, 3x A100 40GB per node): `setup.sh`, `check.sh`, `serve_vllm.sh`, `submit.sh`. `scripts/kb.sh` hands off to `tacc/kb.sh` when `$TACC_SYSTEM` is set. See `tacc/README.md`.
 - `experiments/NN_name/`: one folder per experiment: `README.md` (question, exact settings, results), `run.sh` (reproduces it end to end), `results/` (committed outputs). Raw outputs of a rerun go to `runs/` (gitignored).
 
