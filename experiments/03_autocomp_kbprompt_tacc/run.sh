@@ -6,6 +6,8 @@
 # usage: run.sh <gpu> <level> <id> [<gpu> <level> <id> ...]     (one search per eval GPU at a time)
 # Each problem gets its own folder runs/L<level>_<id>/ (search.log, generations.jsonl, autocomp_output/,
 # eval_outputs/, trace/). Copy it to results/ without build/ (see README).
+# RESUME=1 continues a cut-off run in its folder: AutoComp reloads every finished round (candidates-iter-N/) and
+# redoes the unfinished one from scratch (new LLM samples). The log is appended to.
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 OUT=${OUT:-$HERE/runs}; mkdir -p "$OUT"
@@ -22,12 +24,13 @@ RUNS=()
 while [ $# -ge 3 ]; do
   G=$1 L=$2 P=$3; shift 3
   R=$OUT/L${L}_$P
-  [ -e "$R/autocomp_output" ] && { echo "$R already has a run; move it away first"; exit 1; }
+  if [ "${RESUME:-0}" != 1 ] && [ -e "$R/autocomp_output" ]; then echo "$R already has a run; move it away or set RESUME=1"; exit 1; fi
   mkdir -p "$R"
+  if [ "${RESUME:-0}" = 1 ]; then echo "=== $(date '+%F %T') RESUME" >> "$R/search.log"; fi
   KB_BUILD_DIR=$R/build AUTOCOMP_OUTPUT_DIR=$R/autocomp_output AUTOCOMP_EVAL_DIR=$R/eval_outputs \
   AUTOCOMP_RUN_TAG=L${L}_$P AUTOCOMP_GEN_LOG=$R/generations.jsonl KB_NAME=autocomp03_L${L}_$P \
     "$REPO/scripts/kb.sh" "$G" bash -c "cd ../autocomp && ../envs/autocomp/bin/python -m autocomp.search.run_search $L $P" \
-    > "$R/search.log" 2>&1 &
+    >> "$R/search.log" 2>&1 &
   RUNS+=("$R")
 done
 wait
