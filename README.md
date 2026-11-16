@@ -28,7 +28,10 @@ The core is technical (automating kernel optimization); the design is built for 
 
 Against `torch.compile` almost nothing is faster (2% / 1% / 0%). One-shot kernels are mostly correct-but-naive. That is the headroom search and the menu should close.
 
-**2. In progress: AutoComp search pilot** ([experiments/02](experiments/02_autocomp_qwen36_pilot/)). Same model and settings, AutoComp's beam search on 3 problems (small budget: 4 rounds, 64 kernels total), to find failure modes before scaling up:
+**2. In progress: AutoComp search pilot** ([experiments/02](experiments/02_autocomp_qwen36_pilot/)). Same model and settings, AutoComp's beam search on 3 problems (small budget: 4 rounds, 64 kernels total), to find failure modes before scaling up.
+
+> **These pilot numbers are invalid (bug found 2026-11-16).** AutoComp's eval compiled kernels for the wrong GPU (KernelBench's default `Ada`, not our A100's `Ampere`), so a CUDA kernel only ran if the model itself added `-arch=sm_80`. Fixed (`KB_GPU_ARCH`, default `Ampere`); rerun pending.
+
 
 | Problem | One-shot | AutoComp search |
 |---|---|---|

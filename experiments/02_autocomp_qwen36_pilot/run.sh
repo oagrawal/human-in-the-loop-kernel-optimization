@@ -12,6 +12,8 @@ export AUTOCOMP_TEMPERATURE=0.6 AUTOCOMP_TOP_P=1.0 AUTOCOMP_TOP_K=50 AUTOCOMP_MA
 # Search: 2 translate-to-CUDA rounds + 2 optimize rounds, beam 2, 4 plans (AutoComp defaults: 8 rounds, beam 4, 8 plans)
 export AUTOCOMP_ITERS=${AUTOCOMP_ITERS:-4} AUTOCOMP_TRANSLATE_ITERS=${AUTOCOMP_TRANSLATE_ITERS:-2} AUTOCOMP_TRANSLATE_SCORE=0
 export AUTOCOMP_BEAM=${AUTOCOMP_BEAM:-2} AUTOCOMP_PLANS=${AUTOCOMP_PLANS:-4}
+# AUTOCOMP_KB_PROMPT=1: code prompt starts with KernelBench's one-shot instructions + example; no Triton menu item
+export AUTOCOMP_KB_PROMPT=${AUTOCOMP_KB_PROMPT:-0}
 # Eval: KernelBench run_and_check.py (fp32, 5 correctness checks, 100 timed runs, static check). One call also
 # times eager + torch.compile, so the limit covers all three.
 export KB_PYTHON=$REPO/envs/kb/bin/python KB_EVAL_TIMEOUT=600 KB_BUILD_DIR=$OUT/build WANDB_MODE=disabled
