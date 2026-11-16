@@ -23,6 +23,7 @@ This is a team project and the direction is open-ended. Teammates may be explori
 3. `benchmark_eval_analysis.py`: skips problems without a baseline instead of crashing.
 4. `utils.py`: LiteLLM request timeout from `KERNELBENCH_LLM_TIMEOUT` (default 1800 s). LiteLLM silently defaults to 600 s.
 5. `utils.py`, `generate_samples.py`: if `KERNELBENCH_GEN_LOG=<file.jsonl>`, one record per LLM request: problem/sample, thinking chain, answer, token counts, finish_reason, seconds, sampling settings. Always set it for new runs.
+6. `src/kernelbench/eval.py`: the correctness check compares outputs in slices (same result as `torch.allclose`) and frees the previous trial's tensors first. Unpatched, L1 #23 Softmax (6.4 GB tensors) ran out of memory on a 40GB A100 for the PyTorch reference itself.
 
 ## Conventions
 

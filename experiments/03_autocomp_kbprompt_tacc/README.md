@@ -21,6 +21,7 @@ Same as [experiment 02](../02_autocomp_qwen36_pilot/) except where bold.
 | Hardware | **TACC Lonestar6: 3x A100 40GB PCIe, driver 570 + CUDA 13 forward compatibility.** vLLM on GPUs 0,1; eval on GPU 2 |
 
 Caveats:
+- KernelBench's correctness check ran out of GPU memory on the 40GB A100 for the PyTorch reference itself (6.4 GB input, plus two outputs and `torch.allclose`'s full-size temporaries). Fixed in KernelBench `eval.py` (`LOCAL PATCH`: compare in slices, same result; see `AGENTS.md`). Generated kernels still have less memory than on our 80GB server: one that needs a lot of scratch memory can fail here and pass there.
 - The prompt still tells the model it runs on an "A100 80GB PCIe" (hardcoded in AutoComp's `run_search.py`). The hardware is the 40GB A100: same chip, less memory.
 - Speedups are against the PyTorch reference **timed by the same eval, on the same GPU, in the same run** (KernelBench re-times eager and `torch.compile` in every eval call; we report the median). They are not comparable with experiment 01's numbers (A100 80GB, other server).
 - *Technique* per step is what the agent's plan **says** it applies, parsed from the plan text. Whether the code change matches the claim, and whether that change caused the speedup, is not checked yet (that is the explanation-reliability question).

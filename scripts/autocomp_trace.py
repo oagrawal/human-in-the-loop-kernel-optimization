@@ -212,8 +212,9 @@ def main(argv):
     run = argv[0]
     out_dir = argv[argv.index("--out") + 1] if "--out" in argv else os.path.join(run, "trace")
     ac = run if glob.glob(os.path.join(run, "candidates-iter-*")) else os.path.join(run, "autocomp_output")
-    if not glob.glob(os.path.join(ac, "candidates-iter-0")):
-        sys.exit("no AutoComp output (candidates-iter-0/) in %s" % run)
+    if not os.path.exists(os.path.join(ac, "candidates-iter-0", "candidate_0.txt")):
+        sys.exit("no AutoComp search in %s (no candidates-iter-0/candidate_0.txt: did the starting code fail? "
+                 "see eval-results-iter-0/ and eval_outputs/)" % run)
     eval_dir = argv[argv.index("--eval") + 1] if "--eval" in argv else os.path.join(run, "eval_outputs")
 
     nodes, kept, meta, iters = build(ac)

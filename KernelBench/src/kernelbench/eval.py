@@ -724,6 +724,34 @@ def register_and_format_exception(
     return metadata
 
 
+# LOCAL PATCH: torch.allclose on huge outputs allocates several full-size temporaries (|a-b|, rtol*|b|, a bool
+# mask). For L1 #23 (6.4 GB outputs) that ran out of memory on a 40GB A100 for the PyTorch reference itself.
+# Same result, computed over slices of dim 0 (~64M elements at a time).
+def _dim0_step(a, max_elems=1 << 26):
+    row = a[0].numel() if a.dim() > 0 and a.shape[0] > 0 else 1
+    return max(1, max_elems // max(1, row))
+
+
+def _chunked_allclose(a, b, atol, rtol):
+    if a.dim() == 0 or a.shape != b.shape:
+        return torch.allclose(a, b, atol=atol, rtol=rtol)
+    step = _dim0_step(a)
+    return all(torch.allclose(a[i:i + step], b[i:i + step], atol=atol, rtol=rtol)
+               for i in range(0, a.shape[0], step))
+
+
+def _chunked_abs_diff_stats(a, b):
+    if a.dim() == 0 or a.shape != b.shape:
+        d = torch.abs(a - b)
+        return torch.max(d).item(), torch.mean(d).item()
+    step, maxes, total = _dim0_step(a), [], 0.0
+    for i in range(0, a.shape[0], step):
+        d = torch.abs(a[i:i + step] - b[i:i + step])
+        maxes.append(torch.max(d))  # torch.max propagates NaN like the unchunked version
+        total += torch.sum(d, dtype=torch.float64).item()
+    return torch.max(torch.stack(maxes)).item(), total / max(1, a.numel())
+
+
 def run_and_check_correctness(
     original_model_instance: nn.Module,
     new_model_instance: nn.Module,
@@ -761,6 +789,9 @@ def run_and_check_correctness(
             if verbose:
                 print(f"[Eval] Generating Random Input with seed {trial_seed}")
 
+            # LOCAL PATCH: drop the previous trial's tensors before allocating this trial's (big inputs, e.g.
+            # L1 #23's 6.4 GB, otherwise hold two trials' worth of memory at once)
+            inputs = output = output_new = None
             set_seed(trial_seed)
             inputs = get_inputs_fn()
             # Convert inputs to appropriate dtypes for GPU computation
@@ -801,11 +832,10 @@ def run_and_check_correctness(
                 # now we will return the tolerance from get_tolerance_for_precision
                 tolerance = get_tolerance_for_precision(precision)
                 # check output value difference
-                if not torch.allclose(
+                if not _chunked_allclose(
                     output, output_new, atol=tolerance, rtol=tolerance
                 ):  # fail
-                    max_diff = torch.max(torch.abs(output - output_new)).item()
-                    avg_diff = torch.mean(torch.abs(output - output_new)).item()
+                    max_diff, avg_diff = _chunked_abs_diff_stats(output, output_new)  # LOCAL PATCH
                     metadata.setdefault("max_difference", []).append(f"{max_diff:.6f}")
                     metadata.setdefault("avg_difference", []).append(f"{avg_diff:.6f}")
                     metadata["correctness_issue"] = "Output mismatch"
