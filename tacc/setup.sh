@@ -12,9 +12,11 @@ step() { [[ " $STEPS " == *" $1 "* ]]; }
 UV_VERSION=0.11.26
 mkdir -p "$SIF_DIR" "$ENVS/bin" "$ENVS/home" "$HF/home" "$HF/tmp" "$HF/logs" "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"
 
+# Apptainer rejects "name:tag@digest"; the digest alone pins the same image, so drop the tag.
+by_digest() { local name=${1%@*}; echo "${name%:*}@${1#*@}"; }
 if step images; then
-  [ -f "$CUDA_SIF" ] || apptainer pull "$CUDA_SIF" "docker://$CUDA_IMAGE"
-  [ -f "$VLLM_SIF" ] || apptainer pull "$VLLM_SIF" "docker://$VLLM_IMAGE"
+  [ -f "$CUDA_SIF" ] || apptainer pull "$CUDA_SIF" "docker://$(by_digest "$CUDA_IMAGE")"
+  [ -f "$VLLM_SIF" ] || apptainer pull "$VLLM_SIF" "docker://$(by_digest "$VLLM_IMAGE")"
   echo "images ok: $(ls "$SIF_DIR")"
 fi
 
