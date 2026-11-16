@@ -16,7 +16,7 @@ Same as [experiment 02](../02_autocomp_qwen36_pilot/) except where bold.
 | Prompt | **`AUTOCOMP_KB_PROMPT=1`**: the code prompt starts with KernelBench's one-shot instructions and worked `load_inline` example (`autocomp/.../prompts/kernelbench_preamble.txt`) |
 | Compile target | **`KB_GPU_ARCH=Ampere`** (experiment 02 compiled for KernelBench's default `Ada`, so most kernels couldn't run) |
 | Model | Qwen3.6-35B-A3B, thinking on, temperature 0.6, top_p 1.0, top_k 50, 60,000 output tokens, 30 min per request |
-| vLLM | 0.33.0, tensor parallel 2, context 131,072, **`--max-num-seqs 32`** (the default runs out of memory on 40GB GPUs; doesn't change outputs) |
+| vLLM | 0.33.0, tensor parallel 2, context 131,072, **`--max-num-seqs 16 --max-num-batched-tokens 4096 --gpu-memory-utilization 0.97`** (vLLM's defaults run out of memory on 40GB GPUs; doesn't change outputs) |
 | Eval | KernelBench `run_and_check.py`: fp32, 5 correctness checks, 100 timed runs, static check; 600 s per call |
 | Hardware | **TACC Lonestar6: 3x A100 40GB PCIe, driver 570 + CUDA 13 forward compatibility.** vLLM on GPUs 0,1; eval on GPU 2 |
 

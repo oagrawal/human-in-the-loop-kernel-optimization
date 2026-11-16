@@ -46,7 +46,7 @@ Experiment defaults assume 4 GPUs (e.g. `EVAL_GPUS=2,3`). On Lonestar6, pass GPU
 
 ## Risks to check first
 
-- **Memory.** Qwen3.6-35B-A3B is ~67 GB in bf16. Two 40GB A100s leave only a few GB per GPU for KV cache and CUDA graphs. `env.sh` defaults to `--max-num-seqs 32`: at vLLM's default (512) CUDA graph capture runs out of memory. If it still fails, try `VLLM_EXTRA_ARGS="--max-num-seqs 16"` or add `--enforce-eager` (no CUDA graphs, slower decoding). If it still doesn't fit, the options are all 3 GPUs for vLLM with eval on a second node (`VLLM_URL` points at the vLLM node), or an FP8 checkpoint. FP8 changes the model, so it would be a new experiment, not comparable with 01/02.
+- **Memory.** Qwen3.6-35B-A3B is ~67 GB in bf16. Two 40GB A100s leave only a few GB per GPU for KV cache and CUDA graphs. `env.sh` defaults to `--max-num-seqs 16 --max-num-batched-tokens 4096 --gpu-memory-utilization 0.97`. vLLM's defaults failed twice: CUDA graph capture ran out of memory at 512 sequences, and at 32 sequences and utilization 0.92, -0.36 GiB was left for KV cache. If it still fails, add `--enforce-eager` (no CUDA graphs, saves ~0.3 GiB, slower decoding) or lower `--max-num-batched-tokens` to 2048. If it still doesn't fit, the options are all 3 GPUs for vLLM with eval on a second node (`VLLM_URL` points at the vLLM node), or an FP8 checkpoint. FP8 changes the model, so it would be a new experiment, not comparable with 01/02.
 - **Driver.** The CUDA 13.3 image and torch cu130 need NVIDIA driver >= 580. `check.sh` prints the driver version and warns if it is older.
 - **Comparability.** A100 40GB timings are not the old server's A100 80GB PCIe timings. Re-time baselines on TACC, and don't compare speedups across machines.
 

@@ -25,9 +25,11 @@ VLLM_TP=${VLLM_TP:-2}
 VLLM_PORT=${VLLM_PORT:-8000}
 VLLM_URL=${VLLM_URL:-http://127.0.0.1:$VLLM_PORT/v1}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-65536}       # exp 01: 65536; AutoComp search needs 131072
-# At vLLM's default (512 concurrent sequences, CUDA graphs captured up to batch 512) graph capture runs out of
-# memory on 2x 40GB: the model takes 32.8 GiB per GPU. We never send more than 32 requests at once (exp 01: 32).
-VLLM_EXTRA_ARGS=${VLLM_EXTRA_ARGS:---max-num-seqs 32}
+# The model takes 32.8 GiB per GPU on 2x 40GB A100s, which leaves ~4 GiB for everything else. vLLM's defaults
+# (512 sequences, gpu-memory-utilization 0.92) fail: first CUDA graph capture OOM, then -0.36 GiB left for KV cache.
+# 0.97 frees ~2 GiB; smaller prefill chunks (4096 tokens) and fewer sequences (16) shrink the profiling peak.
+# None of these change outputs; more than 16 concurrent requests just queue.
+VLLM_EXTRA_ARGS=${VLLM_EXTRA_ARGS:---max-num-seqs 16 --max-num-batched-tokens 4096 --gpu-memory-utilization 0.97}
 
 # Lonestar6's driver (570, CUDA 12.8) is older than our CUDA 13 images need (>= 580). A100s support NVIDIA's
 # forward compatibility: load the newer libcuda from the image's /usr/local/cuda/compat. CUDA_COMPAT=0 turns it off.
