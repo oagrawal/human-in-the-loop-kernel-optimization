@@ -14,9 +14,11 @@ mkdir -p "$SIF_DIR" "$ENVS/bin" "$ENVS/home" "$HF/home" "$HF/tmp" "$HF/logs" "$A
 
 # Apptainer rejects "name:tag@digest"; the digest alone pins the same image, so drop the tag.
 by_digest() { local name=${1%@*}; echo "${name%:*}@${1#*@}"; }
+# Pull to a .part file and rename when done, so a job killed mid-pull never leaves a broken .sif behind.
+pull() { [ -f "$1" ] || { rm -f "$1.part"; apptainer pull "$1.part" "docker://$(by_digest "$2")" && mv "$1.part" "$1"; }; }
 if step images; then
-  [ -f "$CUDA_SIF" ] || apptainer pull "$CUDA_SIF" "docker://$(by_digest "$CUDA_IMAGE")"
-  [ -f "$VLLM_SIF" ] || apptainer pull "$VLLM_SIF" "docker://$(by_digest "$VLLM_IMAGE")"
+  pull "$CUDA_SIF" "$CUDA_IMAGE"
+  pull "$VLLM_SIF" "$VLLM_IMAGE"
   echo "images ok: $(ls "$SIF_DIR")"
 fi
 

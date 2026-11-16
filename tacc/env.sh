@@ -27,10 +27,11 @@ VLLM_URL=${VLLM_URL:-http://127.0.0.1:$VLLM_PORT/v1}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-65536}       # exp 01: 65536; AutoComp search needs 131072
 VLLM_EXTRA_ARGS=${VLLM_EXTRA_ARGS:-}        # e.g. "--gpu-memory-utilization 0.95 --max-num-seqs 16"
 
-# Big temporary files (image builds) go to $SCRATCH: they don't count against the $WORK quota.
+# Apptainer's download cache goes to $SCRATCH (kept across jobs, not counted against the $WORK quota).
+# Image builds (unpack + squash, millions of small files) go to the node's local disk: much faster than $SCRATCH.
 TMP_ROOT=${SCRATCH:-$REPO/envs}/hitl_tmp
 export APPTAINER_CACHEDIR=${APPTAINER_CACHEDIR:-$TMP_ROOT/apptainer_cache}
-export APPTAINER_TMPDIR=${APPTAINER_TMPDIR:-$TMP_ROOT/apptainer_tmp}
+export APPTAINER_TMPDIR=${APPTAINER_TMPDIR:-/tmp/$USER/apptainer_tmp}
 
 # Bind the repo plus $WORK and $SCRATCH, so paths look the same inside and outside the containers.
 BINDS=(-B "$REPO")
