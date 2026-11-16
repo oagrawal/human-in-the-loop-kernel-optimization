@@ -2,7 +2,7 @@
 
 **Question:** Does AutoComp's search work with our local model under experiment 01's settings, how big do its prompts and outputs get, and how do its kernels fail?
 
-**Status:** pilot done (2026-11-15). Next: adapt AutoComp's prompt to KernelBench's rules and rerun (see the end).
+**Status:** pilot done (2026-11-15), **but its results are invalid**: AutoComp called KernelBench's eval without a GPU architecture, so kernels were compiled for KernelBench's default (`Ada`, L40S) and couldn't run on our A100s ("no kernel image is available for execution on the device"). Only kernels whose own flags said `-arch=sm_80` ran: all 14 "correct" L1 kernels. Experiment 01 passed `Ampere` and is unaffected. Fixed in `kb_eval.py` (`KB_GPU_ARCH`, default `Ampere`); re-evaluating 4 affected kernels with it made all 4 correct. Rerun pending, with KernelBench's prompt (`AUTOCOMP_KB_PROMPT=1`, the version closest to experiment 01).
 
 ## Setup
 
@@ -49,7 +49,8 @@ Three tries; only the last is in `results/translate/`:
 ## AutoComp changes (all `LOCAL PATCH`)
 
 - `common/llm_utils.py`: vLLM requests use `AUTOCOMP_TEMPERATURE/TOP_P/TOP_K/MAX_TOKENS/LLM_TIMEOUT` (AutoComp hardcodes temperature 1.0 and sends no output cap); `AUTOCOMP_GEN_LOG` writes one JSONL record per call (prompt, thinking, answer, tokens, finish reason).
-- `backend/kernelbench/kb_eval.py`: uses our `KernelBench/`, `KB_PYTHON`, `KB_EVAL_TIMEOUT`, `KB_BUILD_DIR`; keeps stderr; skips the static check for the starting code; unique temp folders.
+- `backend/kernelbench/kb_eval.py`: uses our `KernelBench/`, `KB_PYTHON`, `KB_EVAL_TIMEOUT`, `KB_BUILD_DIR`; compiles for `KB_GPU_ARCH` (default `Ampere`); keeps stderr; skips the static check for the starting code; unique temp folders.
+- `agents/cuda/cuda_agent.py` (`AUTOCOMP_KB_PROMPT=1`): the code prompt starts with KernelBench's one-shot instructions and worked example (`prompts/kernelbench_preamble.txt`); the Triton menu item is dropped (KernelBench's static check rejects Triton for the CUDA backend).
 - `search/run_search.py`: our target, model and hardware; problem from the command line; search size, translate rounds and translation scoring from env.
 
 ## Files

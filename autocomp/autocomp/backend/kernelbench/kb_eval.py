@@ -18,15 +18,19 @@ KERNELBENCH_DIR = pathlib.Path(os.environ.get("KERNELBENCH_DIR", pathlib.Path(__
 KB_PYTHON = os.environ.get("KB_PYTHON", "python")
 KB_EVAL_TIMEOUT = float(os.environ.get("KB_EVAL_TIMEOUT", 240))
 KB_BUILD_DIR = os.environ.get("KB_BUILD_DIR", "")
+# LOCAL PATCH: GPU architecture to compile for. run_and_check.py defaults to "Ada" (L40S); kernels built for it
+# can't run on an A100 ("no kernel image is available"). Ours: Ampere. Options: Turing, Ampere, Ada, Hopper, Blackwell.
+KB_GPU_ARCH = os.environ.get("KB_GPU_ARCH", "Ampere")
 
 class KBEvalBackend(EvalBackend):
     def get_backend_specific_rules(self) -> list[str]:
         return [
             "All generated code should be contained in a single Python file (inline CUDA code is allowed).",
             "When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.",
-            "Do not use the `function` argument of load_inline(), make a PYBIND11 binding instead.",
             "Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.",
-        ]
+        ] + ([] if os.environ.get("AUTOCOMP_KB_PROMPT") == "1" else [  # LOCAL PATCH: KernelBench's example uses `functions`
+            "Do not use the `function` argument of load_inline(), make a PYBIND11 binding instead.",
+        ])
 
     def evaluate_code(self, prob: Prob, code_strs: list[str], simulator: str) -> List[dict]:
         level_str = prob.prob_type.split("-")[1]
@@ -49,6 +53,7 @@ class KBEvalBackend(EvalBackend):
                 f"problem_id={prob.prob_id}",
                 "timeout=10",
                 f"build_dir_prefix={KB_BUILD_DIR}",  # LOCAL PATCH
+                f"gpu_arch=['{KB_GPU_ARCH}']",  # LOCAL PATCH
             ]
             # LOCAL PATCH: the search starts from the PyTorch reference itself, which KernelBench's
             # static check rejects (no CUDA kernel). Skip the check for that seed only.

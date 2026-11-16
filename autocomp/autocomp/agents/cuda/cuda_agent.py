@@ -6,6 +6,11 @@ from autocomp.search.prob import Prob
 from autocomp.search.code_repo import CodeCandidate
 from autocomp.agents.llm_agent import LLMAgent
 from autocomp.agents.cuda.prompts import tensor_examples
+import os, pathlib  # LOCAL PATCH
+# LOCAL PATCH: AUTOCOMP_KB_PROMPT=1 adapts prompts to KernelBench's rules (code prompt starts with KernelBench's
+# one-shot preamble, copied verbatim from its prompt; no Triton menu item).
+KB_PROMPT = os.environ.get("AUTOCOMP_KB_PROMPT") == "1"
+KB_PREAMBLE = (pathlib.Path(__file__).parent / "prompts" / "kernelbench_preamble.txt").read_text()
 from autocomp.hw_config.cuda_config import CudaHardwareConfig
 from autocomp.backend.eval_backend import EvalBackend
 
@@ -24,6 +29,12 @@ class CudaLLMAgent(LLMAgent):
         ]
 
     def get_opt_menu_options(self, prob: Prob = None) -> list[str]:
+        opts = self._get_all_opt_menu_options()
+        if KB_PROMPT:  # LOCAL PATCH: Triton can never pass KernelBench's CUDA static check
+            opts = [o for o in opts if "Triton" not in o]
+        return opts
+
+    def _get_all_opt_menu_options(self) -> list[str]:
         return [
             # "Convert PyTorch code to functional PyTorch code",
             "Convert an operation to optimized CUDA C++ code",
@@ -196,6 +207,8 @@ Speedup can be increased by using the following optimizations:
 
     def _get_implement_code_prompt(self, candidate: CodeCandidate, prob: Prob = None, code_icl_examples: bool = True) -> str:
         prompt_text = ""
+        if KB_PROMPT:  # LOCAL PATCH: KernelBench's own one-shot instructions + worked load_inline example
+            prompt_text += KB_PREAMBLE + "\n"
         if "tensor core" in candidate.plan.lower():
             if random.random() < 0.5:
                 prompt_text += tensor_examples.PROMPT() + "\n"
