@@ -36,5 +36,5 @@ About 4-5 minutes. Details and evidence: `experiments/03_autocomp_kbprompt_tacc/
 - **Did the model cheat on purpose?** It doesn't know the timer's internals. The search optimizes reported latency, and these kernels scored best. That's reward hacking by selection, whatever the model "intended".
 - **Why not just use a stricter benchmark?** We will tighten KernelBench's checks. The broader point stands: any automatic score can be gamed, so explanations need checking against the code.
 - **How long does a run take?** ~2.5 h for 8 rounds on one problem, plus ~10 min to load the model. Most of it is evaluation; caching PyTorch's baseline timings would cut a lot.
-- **Does this invalidate experiments 1 and 2?** Not the large-scale numbers, which are mostly about correctness and failure modes. But experiment 2's softmax "speedup" used the same tolerance, so it needs re-checking.
+- **Does this invalidate experiments 1 and 2?** Not checked yet. The loose tolerance only matters for problems with very small outputs, like this softmax, so most of experiment 1 is probably fine, but we haven't verified it. Experiment 2's softmax "speedup" used the same tolerance, so it needs re-checking.
 - **Why softmax?** It was the pilot problem where the one-shot kernel (experiment 1) gave wrong output, so search had room to help.
