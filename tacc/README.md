@@ -54,4 +54,6 @@ Experiment defaults assume 4 GPUs (e.g. `EVAL_GPUS=2,3`). On Lonestar6, pass GPU
 
 - `$WORK` holds the repo, envs, images and weights. `$SCRATCH` holds only Apptainer build temp files. `$SCRATCH` is purged, so never keep results there.
 - Batch jobs have a wall-clock limit (48 h on `gpu-a100`, 2 h on `gpu-a100-dev`). Experiment 01's `run.sh` resumes via `STEPS`; size AutoComp searches to fit one job.
+- With `env.sh`'s vLLM settings and a 131,072 context: 1.73 GiB KV cache per GPU = 172,094 tokens (1.31 full-length requests at once). Startup takes ~10 min. AutoComp's 8 parallel requests fit unless they are all very long; then vLLM queues some (slower, same outputs).
+- Submit jobs from a login node: compute nodes (including an `idev` session) refuse `sbatch`.
 - vLLM listens on `127.0.0.1` only, and Lonestar6 GPU nodes are allocated whole, so there's no clash with other users.

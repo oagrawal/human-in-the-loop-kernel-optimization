@@ -16,7 +16,7 @@ We want the opposite:
 
 The core is technical (automating kernel optimization); the design is built for human-in-the-loop use. Injecting expertise is the foundation, not the novelty (AutoComp, KernelSkill, KLineage, KernelPro do this). Keeping traces is also done (KOPE, CAKE, Conjugate Compilation), but for the *agent's* benefit. Our focus is the trace as something a *human* learns from and acts on.
 
-## Where we are (2026-11-15)
+## Where we are (2026-11-16)
 
 **1. Done: a one-shot baseline** ([experiments/01](experiments/01_kernelbench_qwen36_oneshot/)). Qwen3.6-35B-A3B writes one CUDA kernel per KernelBench problem (250 problems, A100, fp32), no search, no menu:
 
@@ -41,6 +41,12 @@ Against `torch.compile` almost nothing is faster (2% / 1% / 0%). One-shot kernel
 
 Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which today's KernelBench rejects (AutoComp's published KernelBench runs predate that check). Also found: KernelBench's static check can be fooled by an unused CUDA string, and search is slow (~30-80 min per problem even at this size).
 
+**3. In progress: AutoComp with KernelBench's prompt, on TACC** ([experiments/03](experiments/03_autocomp_kbprompt_tacc/)). Experiment 02's fixes (right GPU target, KernelBench's prompt and worked example), on TACC Lonestar6 (A100 40GB). One problem so far, L1 #23 Softmax, rounds 1-3 of 8:
+- 9 of 20 kernels correct real CUDA, 0 PyTorch-only. Best 18.9 ms: 0.99x eager, 0.76x `torch.compile`. Nothing faster than PyTorch yet.
+- The one step that helped (1.24x) claimed "vectorize with wider data types", and its diff does exactly that (`float4` loads and stores). It also has a latent bug that this problem's shape never exercises.
+- The best kernel is at ~88% of the memory-bandwidth limit for its 3-pass design; beating `torch.compile` needs a different algorithm (online softmax). Rounds 4-8 are queued.
+- [Trace of the run](experiments/03_autocomp_kbprompt_tacc/results/L1_23/trace/trace.md): every kernel, the claimed technique per step, the search tree.
+
 **Decisions so far** (from pilots, not kept in the repo):
 - **Model: Qwen3.6-35B-A3B with thinking on**, served locally with vLLM. Qwen3-Coder-30B wrote correct but naive kernels (all ~0.02x on softmax); Qwen3.6 with thinking reached 0.85x. Thinking off was much worse.
 - **Harness: KernelBench**, not SOL-ExecBench. Both judged the same cuDNN softmax kernel the same way, but KernelBench is what nearly every kernel paper reports, has eager and `torch.compile` baselines, and has anti-cheating checks. SOL-ExecBench adds per-shape results, but its headline score needs a hardware profile we never set up, and its environment was hard to build on our server.
@@ -49,7 +55,7 @@ Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which t
 - **Correctness checks matter.** In a pilot, the fastest kernel was wrong, and KernelBench-style tolerance passed a softmax kernel with all-zero rows. Never trust speed without correctness.
 
 **Next** (open, pick what interests you):
-- Adapt AutoComp's prompt to KernelBench's rules (KernelBench's worked CUDA example; drop menu items KernelBench forbids), rerun the 3 problems.
+- Rerun experiment 03 on the other 2 pilot problems; skip or retry plans that come back empty (the model sometimes thinks past the output cap).
 - Then a bigger search on a small fixed subset (as AutoComp's own paper did), with and without the menu.
 - Record why each transformation helped (ablations on the search tree) and surface it in AutoComp's trace visualizer.
 
