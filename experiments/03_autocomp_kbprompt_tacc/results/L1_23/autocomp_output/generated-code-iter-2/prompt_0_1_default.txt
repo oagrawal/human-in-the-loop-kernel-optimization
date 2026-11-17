@@ -1,0 +1,290 @@
+You write custom CUDA operators to replace the pytorch operators in the given architecture to get speedups.
+
+You have complete freedom to choose the set of operators you want to replace. You may make the decision to replace some operators with custom CUDA operators and leave others unchanged. You may replace multiple operators with custom implementations, consider operator fusion opportunities (combining multiple operators into a single kernel, for example, combining matmul+relu), or algorithmic changes (such as online softmax). You are only limited by your imagination.
+
+Here's an example to show you the syntax of inline embedding custom CUDA operators in PyTorch:
+
+Example:
+
+Input architecture:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, a, b):
+        return a + b
+
+
+def get_inputs():
+    # randomly generate input tensors based on the model architecture
+    a = torch.randn(1, 128).cuda()
+    b = torch.randn(1, 128).cuda()
+    return [a, b]
+
+
+def get_init_inputs():
+    # randomly generate tensors required for initialization based on the model architecture
+    return []
+
+
+Optimized with CUDA operators:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Define the custom CUDA kernel for element-wise addition
+elementwise_add_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void elementwise_add_kernel(const float* a, const float* b, float* out, int size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b) {
+    auto size = a.numel();
+    auto out = torch::zeros_like(a);
+
+    const int block_size = 256;
+    const int num_blocks = (size + block_size - 1) / block_size;
+
+    elementwise_add_kernel<<<num_blocks, block_size>>>(a.data_ptr<float>(), b.data_ptr<float>(), out.data_ptr<float>(), size);
+
+    return out;
+}
+"""
+
+elementwise_add_cpp_source = (
+    "torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b);"
+)
+
+# Compile the inline CUDA code for element-wise addition
+elementwise_add = load_inline(
+    name="elementwise_add",
+    cpp_sources=elementwise_add_cpp_source,
+    cuda_sources=elementwise_add_source,
+    functions=["elementwise_add_cuda"],
+    verbose=True,
+    extra_cflags=[""],
+    extra_ldflags=[""],
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.elementwise_add = elementwise_add
+
+    def forward(self, a, b):
+        return self.elementwise_add.elementwise_add_cuda(a, b)
+
+
+Note: The kernels should be optimized for FP32 (32-bit floating point) precision.
+
+
+The original code is as follows:
+```python
+import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    Simple model that performs a Softmax activation.
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Applies Softmax activation to the input tensor.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (batch_size, num_features).
+
+        Returns:
+            torch.Tensor: Output tensor with Softmax applied, same shape as input.
+        """
+        return torch.softmax(x, dim=1)
+
+batch_size = 4096
+dim = 393216
+
+def get_inputs():
+    x = torch.rand(batch_size, dim)
+    return [x]
+
+def get_init_inputs():
+    return []  # No special initialization inputs needed
+```
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Let's optimize the original code based on the following plan:
+
+
+### Optimization Plan
+
+The original implementation uses `torch.softmax(x, dim=1)` on a tensor of shape `(4096, 393216)`. This operation is heavily memory-bandwidth bound and suffers from PyTorch's generic kernel overhead, which launches multiple internal kernels and uses less optimized reduction strategies for very large per-row dimensions. 
+
+To address this, we will **convert the `torch.softmax` operation to a custom inline CUDA C++ kernel** with the following design choices:
+1. **Row-wise Block Mapping**: Each CUDA block processes exactly one row of the input tensor. With `batch_size = 4096`, we launch `gridDim.x = 4096` blocks.
+2. **Thread-per-Element Grid-Stride Loop**: Each block uses `blockDim.x = 1024` threads. Each thread processes `D / 1024 ≈ 384` elements, ensuring fully coalesced global memory accesses per warp.
+3. **Shared Memory Reduction**: We use shared memory to perform a block-wide reduction for both the row maximum and the sum of exponentials. This avoids expensive atomic operations or multiple kernel launches.
+4. **Numerical Stability**: The standard max-subtraction trick is applied before exponentiation to prevent overflow/underflow, matching PyTorch's stability guarantees.
+5. **Single-Kernel Execution**: By fusing the max-finding, exponentiation, summation, and division into one kernel launch, we eliminate Python/C++ bridge overhead and reduce kernel launch latency significantly.
+
+The custom kernel will be compiled at runtime using `torch.utils.cpp_extension.load_inline()` and called directly inside `ModelNew.forward()`.
+
+---
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <float.h>
+
+__global__ void softmax_kernel(const float* __restrict__ x, float* __restrict__ out, int N, int D) {
+    int row = blockIdx.x;
+    if (row >= N) return;
+
+    const float* row_ptr = x + row * D;
+    float* out_row_ptr = out + row * D;
+
+    int tid = threadIdx.x;
+    int num_threads = blockDim.x;
+
+    // Shared memory for block-wide reduction: 1 slot for local max, 1 for local sum
+    extern __shared__ float shared_mem[];
+    float* s_max = shared_mem;
+    float* s_sum = shared_mem + num_threads;
+
+    // Initialize shared memory
+    s_max[tid] = -FLT_MAX;
+    s_sum[tid] = 0.0f;
+    __syncthreads();
+
+    // Pass 1: Compute local max and scaled sum for this thread's chunk
+    float local_max = -FLT_MAX;
+    float local_sum = 0.0f;
+
+    for (int i = tid; i < D; i += num_threads) {
+        float val = row_ptr[i];
+        if (val > local_max) {
+            local_sum *= expf(local_max - val);
+            local_max = val;
+            local_sum = 1.0f;
+        } else {
+            local_sum += expf(val - local_max);
+        }
+    }
+
+    s_max[tid] = local_max;
+    s_sum[tid] = local_sum;
+    __syncthreads();
+
+    // Block reduction for max and sum
+    for (int stride = num_threads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            float other_max = s_max[tid + stride];
+            float other_sum = s_sum[tid + stride];
+            if (other_max > s_max[tid]) {
+                s_sum[tid] *= expf(s_max[tid] - other_max);
+                s_max[tid] = other_max;
+                s_sum[tid] += other_sum;
+            } else {
+                s_sum[tid] += other_sum * expf(other_max - s_max[tid]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Broadcast global max and sum to all threads
+    float global_max = s_max[0];
+    float global_sum = s_sum[0];
+    __syncthreads();
+
+    // Pass 2: Compute final softmax values
+    for (int i = tid; i < D; i += num_threads) {
+        out_row_ptr[i] = expf(row_ptr[i] - global_max) / global_sum;
+    }
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+// Declaration of the CUDA kernel
+void softmax_kernel(const float* __restrict__ x, float* __restrict__ out, int N, int D);
+
+// C++ wrapper to launch the kernel
+torch::Tensor softmax_cuda(torch::Tensor x, torch::Tensor out) {
+    int N = x.size(0);
+    int D = x.size(1);
+    int block = 1024;
+    int grid = N;
+    size_t shared_mem = 2 * block * sizeof(float);
+    
+    softmax_kernel<<<grid, block, shared_mem>>>(x.data_ptr<float>(), out.data_ptr<float>(), N, D);
+    return out;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("forward", &softmax_cuda, "Softmax forward (CUDA)", py::arg("x"), py::arg("out"));
+}
+"""
+
+# Compile and load the inline CUDA extension
+softmax_ext = load_inline(
+    name='softmax_custom',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=['-O3', '--expt-relaxed-constexpr'],
+    extra_cflags=['-O3'],
+    verbose=False
+)
+
+class ModelNew(nn.Module):
+    """
+    Optimized model that applies Softmax activation using a custom CUDA kernel.
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Applies optimized Softmax activation to the input tensor.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (batch_size, num_features).
+
+        Returns:
+            torch.Tensor: Output tensor with Softmax applied, same shape as input.
+        """
+        if not x.is_contiguous():
+            x = x.contiguous()
+        out = torch.empty_like(x)
+        softmax_ext.forward(x, out)
+        return out
+```
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+6. Do not add fallback paths that revert to the original code.
+7. Wrap the generated code with ```python at the beginning and ``` at the end.
+Optimized code:

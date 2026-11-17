@@ -1,0 +1,152 @@
+
+
+### Optimization Plan
+
+The original implementation uses `torch.softmax(x, dim=1)` on a tensor of shape `(4096, 393216)`. This operation is heavily memory-bandwidth bound and suffers from PyTorch's generic kernel overhead, which launches multiple internal kernels and uses less optimized reduction strategies for very large per-row dimensions. 
+
+To address this, we will **convert the `torch.softmax` operation to a custom inline CUDA C++ kernel** with the following design choices:
+1. **Row-wise Block Mapping**: Each CUDA block processes exactly one row of the input tensor. With `batch_size = 4096`, we launch `gridDim.x = 4096` blocks.
+2. **Thread-per-Element Grid-Stride Loop**: Each block uses `blockDim.x = 1024` threads. Each thread processes `D / 1024 ≈ 384` elements, ensuring fully coalesced global memory accesses per warp.
+3. **Shared Memory Reduction**: We use shared memory to perform a block-wide reduction for both the row maximum and the sum of exponentials. This avoids expensive atomic operations or multiple kernel launches.
+4. **Numerical Stability**: The standard max-subtraction trick is applied before exponentiation to prevent overflow/underflow, matching PyTorch's stability guarantees.
+5. **Single-Kernel Execution**: By fusing the max-finding, exponentiation, summation, and division into one kernel launch, we eliminate Python/C++ bridge overhead and reduce kernel launch latency significantly.
+
+The custom kernel will be compiled at runtime using `torch.utils.cpp_extension.load_inline()` and called directly inside `ModelNew.forward()`.
+
+---
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <float.h>
+
+__global__ void softmax_kernel(const float* __restrict__ x, float* __restrict__ out, int N, int D) {
+    int row = blockIdx.x;
+    if (row >= N) return;
+
+    const float* row_ptr = x + row * D;
+    float* out_row_ptr = out + row * D;
+
+    int tid = threadIdx.x;
+    int num_threads = blockDim.x;
+
+    // Shared memory for block-wide reduction: 1 slot for local max, 1 for local sum
+    extern __shared__ float shared_mem[];
+    float* s_max = shared_mem;
+    float* s_sum = shared_mem + num_threads;
+
+    // Initialize shared memory
+    s_max[tid] = -FLT_MAX;
+    s_sum[tid] = 0.0f;
+    __syncthreads();
+
+    // Pass 1: Compute local max and scaled sum for this thread's chunk
+    float local_max = -FLT_MAX;
+    float local_sum = 0.0f;
+
+    for (int i = tid; i < D; i += num_threads) {
+        float val = row_ptr[i];
+        if (val > local_max) {
+            local_sum *= expf(local_max - val);
+            local_max = val;
+            local_sum = 1.0f;
+        } else {
+            local_sum += expf(val - local_max);
+        }
+    }
+
+    s_max[tid] = local_max;
+    s_sum[tid] = local_sum;
+    __syncthreads();
+
+    // Block reduction for max and sum
+    for (int stride = num_threads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            float other_max = s_max[tid + stride];
+            float other_sum = s_sum[tid + stride];
+            if (other_max > s_max[tid]) {
+                s_sum[tid] *= expf(s_max[tid] - other_max);
+                s_max[tid] = other_max;
+                s_sum[tid] += other_sum;
+            } else {
+                s_sum[tid] += other_sum * expf(other_max - s_max[tid]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Broadcast global max and sum to all threads
+    float global_max = s_max[0];
+    float global_sum = s_sum[0];
+    __syncthreads();
+
+    // Pass 2: Compute final softmax values
+    for (int i = tid; i < D; i += num_threads) {
+        out_row_ptr[i] = expf(row_ptr[i] - global_max) / global_sum;
+    }
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+// Declaration of the CUDA kernel
+void softmax_kernel(const float* __restrict__ x, float* __restrict__ out, int N, int D);
+
+// C++ wrapper to launch the kernel
+torch::Tensor softmax_cuda(torch::Tensor x, torch::Tensor out) {
+    int N = x.size(0);
+    int D = x.size(1);
+    int block = 1024;
+    int grid = N;
+    size_t shared_mem = 2 * block * sizeof(float);
+    
+    softmax_kernel<<<grid, block, shared_mem>>>(x.data_ptr<float>(), out.data_ptr<float>(), N, D);
+    return out;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("forward", &softmax_cuda, "Softmax forward (CUDA)", py::arg("x"), py::arg("out"));
+}
+"""
+
+# Compile and load the inline CUDA extension
+softmax_ext = load_inline(
+    name='softmax_custom',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=['-O3', '--expt-relaxed-constexpr'],
+    extra_cflags=['-O3'],
+    verbose=False
+)
+
+class ModelNew(nn.Module):
+    """
+    Optimized model that applies Softmax activation using a custom CUDA kernel.
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Applies optimized Softmax activation to the input tensor.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (batch_size, num_features).
+
+        Returns:
+            torch.Tensor: Output tensor with Softmax applied, same shape as input.
+        """
+        if not x.is_contiguous():
+            x = x.contiguous()
+        out = torch.empty_like(x)
+        softmax_ext.forward(x, out)
+        return out
+```
