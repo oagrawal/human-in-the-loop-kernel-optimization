@@ -11,23 +11,13 @@ Read this, then `README.md` and `AGENTS.md`, before doing anything. Written 2026
 - Look at the *whole* error, not just the traceback's tail (the root cause is often earlier in the log).
 - Professor check-in: **2026-11-17**. Material: experiment 03's trace.
 
-## Current state (end of 2026-11-16)
+## Current state (2026-11-17)
 
-- **Experiment 03** (`experiments/03_autocomp_kbprompt_tacc/`): AutoComp beam search + KernelBench prompt + Ampere arch fix, on L1 #23 Softmax. Rounds 1-3 done and committed in `results/L1_23/`; README has results and observations. Best: kernel 3.7, 18.9 ms = 0.99x eager (18.7), 0.76x `torch.compile` (14.3). Read `results/L1_23/trace/trace.md`.
-- **Pending batch job** `exp03_r8` on `gpu-a100` (3.5 h): continues the same run to 8 rounds:
-  `AUTOCOMP_ITERS=8 RESUME=1 MAX_MODEL_LEN=131072 PARTITION=gpu-a100 TIME=03:30:00 NAME=exp03_r8 tacc/submit.sh experiments/03_autocomp_kbprompt_tacc/run.sh 2 1 23`
-  I may not have confirmed it was submitted; check `squeue -u $USER` / `sacct -u $USER -S 2026-11-16`. If it's not there, submit it from a login node.
-- **When it finishes** (on a TACC login node, from `$WORK/human-in-the-loop-kernel-optimization`):
-  ```bash
-  tail -50 tacc/logs/exp03_r8-<jobid>.out          # did it finish or hit the time limit?
-  python3 scripts/autocomp_trace.py experiments/03_autocomp_kbprompt_tacc/runs/L1_23   # run.sh does this too, unless cut off
-  rsync -a --exclude build experiments/03_autocomp_kbprompt_tacc/runs/L1_23 experiments/03_autocomp_kbprompt_tacc/results/
-  cat .hf_cache/logs/qwen36_vllm_<node>.log > experiments/03_autocomp_kbprompt_tacc/results/L1_23/vllm.log   # node from the job log
-  git add experiments/03_autocomp_kbprompt_tacc/results/L1_23 && git commit -m "exp03: L1 #23 rounds 4-8" && git pull --rebase && git push
-  ```
-  Then (locally) update experiment 03's README: Results section (rounds 1-8; did anything beat eager / `torch.compile`? online softmax?), Status line, and the top-level README's section 3. Check `du -sh` first: GitHub rejects files > 100 MB.
+- **Experiment 03** (`experiments/03_autocomp_kbprompt_tacc/`): AutoComp beam search + KernelBench prompt + Ampere arch fix, on L1 #23 Softmax. **All 8 rounds done and committed** in `results/L1_23/` (rounds 4-8: batch job 3587773, node c310-002, 101 min). README has results and observations.
+- **Headline: no real speedup; every "faster" kernel exploited KernelBench.** Best real kernel 5.1/5.5, 18.8 ms = 1.00x eager, 0.76x `torch.compile`. 6.0 = side-stream CUDA graph timing exploit (0.003 ms); 6.3, 7.6, 8.5 = wrong output that passes because fp32 tolerance 1e-2 >> softmax outputs (~4e-6; all-zeros passes). The trace's auto "best kernel" is 6.0: don't quote it.
+- Next concrete step: strict re-check of the top kernels on a GPU (relative-error check + timing that syncs all streams), then decide whether to rerun the search with hardened checks (= new experiment).
 
-## Findings so far (experiment 03, rounds 1-3), for the write-up
+## Findings (experiment 03), for the write-up (rounds 4-8 findings: see its README)
 
 1. Fixes worked: 9/20 kernels correct real CUDA, 0 PyTorch-only (experiment 02's main failure).
 2. The only improving step (3.7, 1.24x) claimed "vectorize with wider data types"; its diff is exactly `float4` loads/stores (checked by hand, not ablated).
@@ -75,7 +65,7 @@ Claude's Bash tool is Git Bash; PowerShell also available. `.gitattributes` forc
 
 ## Next steps (open; discuss with the team)
 
-1. Finish experiment 03 (rounds 4-8), commit, update READMEs.
+1. Harden the eval (strict correctness, all-stream timing), re-check experiment 03's top kernels and experiment 02's softmax.
 2. Fix empty plans (skip/retry when a plan has no answer) as a new setting.
 3. Run experiment 03 on the other pilot problems (L2 #45, L3 #30); coordinate with Om, who reran things on the old server.
 4. Speed up eval: cache the reference eager/`torch.compile` timings per problem instead of re-timing each call.

@@ -16,7 +16,7 @@ We want the opposite:
 
 The core is technical (automating kernel optimization); the design is built for human-in-the-loop use. Injecting expertise is the foundation, not the novelty (AutoComp, KernelSkill, KLineage, KernelPro do this). Keeping traces is also done (KOPE, CAKE, Conjugate Compilation), but for the *agent's* benefit. Our focus is the trace as something a *human* learns from and acts on.
 
-## Where we are (2026-11-16)
+## Where we are (2026-11-17)
 
 **1. Done: a one-shot baseline** ([experiments/01](experiments/01_kernelbench_qwen36_oneshot/)). Qwen3.6-35B-A3B writes one CUDA kernel per KernelBench problem (250 problems, A100, fp32), no search, no menu:
 
@@ -41,11 +41,11 @@ Against `torch.compile` almost nothing is faster (2% / 1% / 0%). One-shot kernel
 
 Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which today's KernelBench rejects (AutoComp's published KernelBench runs predate that check). Also found: KernelBench's static check can be fooled by an unused CUDA string, and search is slow (~30-80 min per problem even at this size).
 
-**3. In progress: AutoComp with KernelBench's prompt, on TACC** ([experiments/03](experiments/03_autocomp_kbprompt_tacc/)). Experiment 02's fixes (right GPU target, KernelBench's prompt and worked example), on TACC Lonestar6 (A100 40GB). One problem so far, L1 #23 Softmax, rounds 1-3 of 8:
-- 9 of 20 kernels correct real CUDA, 0 PyTorch-only. Best 18.9 ms: 0.99x eager, 0.76x `torch.compile`. Nothing faster than PyTorch yet.
-- The one step that helped (1.24x) claimed "vectorize with wider data types", and its diff does exactly that (`float4` loads and stores). It also has a latent bug that this problem's shape never exercises.
-- The best kernel is at ~88% of the memory-bandwidth limit for its 3-pass design; beating `torch.compile` needs a different algorithm (online softmax). Rounds 4-8 are queued.
-- [Trace of the run](experiments/03_autocomp_kbprompt_tacc/results/L1_23/trace/trace.md): every kernel, the claimed technique per step, the search tree.
+**3. Done (one problem): AutoComp with KernelBench's prompt, on TACC** ([experiments/03](experiments/03_autocomp_kbprompt_tacc/)). Experiment 02's fixes (right GPU target, KernelBench's prompt and worked example), on TACC Lonestar6 (A100 40GB). L1 #23 Softmax, 8 rounds, 60 kernels:
+- **No real speedup.** The best kernel that does real work is 18.8 ms: 1.00x eager, 0.76x `torch.compile`. The one real gain (1.24x, round 3) claimed "vectorize with wider data types", and its diff does exactly that (`float4`).
+- **Every kernel that "beat" PyTorch exploited the benchmark.** 6.0 ("CUDA graph capture", reported 6850x) replays its kernel on a side stream that KernelBench's timer doesn't wait for. 6.3 ("-O3 / fast math", 1.32x: the flags were already there) and 7.6 / 8.5 (reported 20-28x) skip most of the work and output garbage. They pass because KernelBench's fp32 tolerance (1e-2) is far above this softmax's outputs (~4e-6): an all-zero output passes.
+- The beam then kept optimizing those kernels. A trace of *claimed technique + measured speedup* would credit "CUDA graphs: 6886x". This is our motivation in one run: explanations need checking against the code and with ablations, and the eval needs stricter checks.
+- [Trace of the run](experiments/03_autocomp_kbprompt_tacc/results/L1_23/trace/trace.md) (its "best kernel" is the exploit; read it with the [README](experiments/03_autocomp_kbprompt_tacc/)).
 
 **Decisions so far** (from pilots, not kept in the repo):
 - **Model: Qwen3.6-35B-A3B with thinking on**, served locally with vLLM. Qwen3-Coder-30B wrote correct but naive kernels (all ~0.02x on softmax); Qwen3.6 with thinking reached 0.85x. Thinking off was much worse.
@@ -55,6 +55,7 @@ Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which t
 - **Correctness checks matter.** In a pilot, the fastest kernel was wrong, and KernelBench-style tolerance passed a softmax kernel with all-zero rows. Never trust speed without correctness.
 
 **Next** (open, pick what interests you):
+- Harden the eval before more search: a relative-error / per-row correctness check, timing that waits on all CUDA streams, then re-check experiment 03's top kernels (and experiment 02's softmax numbers, which used the same tolerance).
 - Rerun experiment 03 on the other 2 pilot problems; skip or retry plans that come back empty (the model sometimes thinks past the output cap).
 - Then a bigger search on a small fixed subset (as AutoComp's own paper did), with and without the menu.
 - Record why each transformation helped (ablations on the search tree) and surface it in AutoComp's trace visualizer.
