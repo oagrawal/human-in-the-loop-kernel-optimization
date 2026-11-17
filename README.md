@@ -1,7 +1,7 @@
 # Human-in-the-Loop Kernel Optimization
 
 CS395T (Foundations of ML for Systems Researchers, UT Austin, Fall 2026) term project by Om Agrawal, Surya Sunkari, and Ayuj Verma.
-Working paper title: *"Humans and Machines Learn Together to Make Fast Kernels."* Original proposal: [`initial_project_proposal.txt`](initial_project_proposal.txt).
+Working paper title: *"Humans and Machines Learn Together to Make Fast Kernels."* Original proposal: [`initial_project_proposal.txt`](docs/initial_project_proposal.txt).
 
 ## The idea
 
