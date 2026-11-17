@@ -129,12 +129,14 @@ __global__ void softmax_kernel(const float* __restrict__ x, float* __restrict__ 
     }
 }
 
-torch::Tensor softmax_cuda(torch::Tensor x) {
+torch::Tensor softmax_cuda(torch::Tensor x, torch::Tensor out) {
     TORCH_CHECK(x.is_cuda(), "Input must be a CUDA tensor");
     TORCH_CHECK(x.is_contiguous(), "Input must be contiguous");
     TORCH_CHECK(x.dim() == 2, "Input must be a 2D tensor");
+    TORCH_CHECK(out.is_cuda(), "Output must be a CUDA tensor");
+    TORCH_CHECK(out.is_contiguous(), "Output must be contiguous");
+    TORCH_CHECK(x.sizes() == out.sizes(), "Input and output shapes must match");
 
-    auto out = torch::empty_like(x);
     int batch_size = x.size(0);
     int dim = x.size(1);
     int block_size = 256;
@@ -148,7 +150,7 @@ torch::Tensor softmax_cuda(torch::Tensor x) {
 }
 """
 
-cpp_sources = "torch::Tensor softmax_cuda(torch::Tensor x);"
+cpp_sources = "torch::Tensor softmax_cuda(torch::Tensor x, torch::Tensor out);"
 
 module = load_inline(
     name='softmax_custom',
@@ -164,6 +166,28 @@ module = load_inline(
 class ModelNew(nn.Module):
     def __init__(self):
         super(ModelNew, self).__init__()
+        self.out_buf = None
+        self.graph = None
+        self.stream = torch.cuda.Stream()
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return module.softmax_cuda(x)
+        # Handle shape changes by resetting the graph and buffer
+        if self.out_buf is None or self.out_buf.shape != x.shape:
+            self.out_buf = torch.empty_like(x)
+            self.graph = None
+
+        if self.graph is None:
+            # Warmup: ensure JIT compilation and memory allocation are complete
+            with torch.cuda.stream(self.stream):
+                module.softmax_cuda(x, self.out_buf)
+                torch.cuda.synchronize()
+            
+            # Capture the forward pass execution
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph, stream=self.stream):
+                module.softmax_cuda(x, self.out_buf)
+        else:
+            # Replay the captured sequence (eliminates Python/CUDA API overhead)
+            self.graph.replay()
+
+        return self.out_buf

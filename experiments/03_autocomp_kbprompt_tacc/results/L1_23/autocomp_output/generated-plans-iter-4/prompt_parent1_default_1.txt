@@ -6,63 +6,128 @@ from torch.utils.cpp_extension import load_inline
 
 cuda_sources = r"""
 #include <torch/extension.h>
-#include <cuda.h>
 #include <cuda_runtime.h>
+#include <math.h>
 
-template <typename T>
-__global__ void softmax_kernel(const T* __restrict__ x, T* __restrict__ out, int batch_size, int dim) {
+__global__ void softmax_kernel(const float* __restrict__ x, float* __restrict__ out, int batch_size, int dim) {
     int row = blockIdx.x;
     if (row >= batch_size) return;
 
-    const T* row_ptr = x + row * dim;
-    T* out_ptr = out + row * dim;
+    const float* row_ptr = x + row * dim;
+    float* out_ptr = out + row * dim;
 
     extern __shared__ char shared_mem[];
-    T* s_max = reinterpret_cast<T*>(shared_mem);
-    T* s_sum = s_max + blockDim.x;
+    float* s_partial = reinterpret_cast<float*>(shared_mem);
 
-    T local_max = -INFINITY;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        T val = row_ptr[i];
+    int warp_id = threadIdx.x / 32;
+    int lane_id = threadIdx.x % 32;
+    int warps_per_block = blockDim.x / 32;
+
+    float local_max = -INFINITY;
+    float local_sum = 0.0f;
+
+    // Pass 1: Find maximum value in the row (vectorized)
+    const float4* row_ptr_f4 = reinterpret_cast<const float4*>(row_ptr);
+    int i = threadIdx.x * 4;
+    float4 vec;
+    while (i < dim) {
+        vec = row_ptr_f4[i/4];
+        if (vec.x > local_max) local_max = vec.x;
+        if (vec.y > local_max) local_max = vec.y;
+        if (vec.z > local_max) local_max = vec.z;
+        if (vec.w > local_max) local_max = vec.w;
+        i += blockDim.x * 4;
+    }
+    // Handle remainder
+    for (; i < dim; i += blockDim.x) {
+        float val = row_ptr[i];
         if (val > local_max) local_max = val;
     }
-    s_max[threadIdx.x] = local_max;
+
+    // Warp-level reduction for max using shuffle
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max = max(local_max, __shfl_down_sync(0xFFFFFFFF, local_max, offset));
+    }
+
+    // Inter-warp reduction for max using shared memory
+    if (lane_id == 0) {
+        s_partial[warp_id] = local_max;
+    }
     __syncthreads();
 
-    // Parallel reduction for max
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            if (s_max[threadIdx.x + stride] > s_max[threadIdx.x])
-                s_max[threadIdx.x] = s_max[threadIdx.x + stride];
+    if (warp_id == 0) {
+        float warp_max = (lane_id < warps_per_block) ? s_partial[lane_id] : -INFINITY;
+        for (int offset = warps_per_block / 2; offset > 0; offset >>= 1) {
+            warp_max = max(warp_max, __shfl_down_sync(0xFFFFFFFF, warp_max, offset));
         }
-        __syncthreads();
-    }
-    T global_max = s_max[0];
-    __syncthreads();
-
-    // Compute exp and reduce sum
-    T local_sum = 0.0f;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        T val = row_ptr[i];
-        T exp_val = expf(val - global_max);
-        local_sum += exp_val;
-    }
-    s_sum[threadIdx.x] = local_sum;
-    __syncthreads();
-
-    // Parallel reduction for sum
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+        if (lane_id == 0) {
+            s_partial[0] = warp_max;
         }
-        __syncthreads();
     }
-    T global_sum = s_sum[0];
     __syncthreads();
 
-    // Normalize
-    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        out_ptr[i] = expf(row_ptr[i] - global_max) / global_sum;
+    float global_max = s_partial[0];
+    __syncthreads();
+
+    // Pass 2: Compute exp(val - global_max) and reduce sum (vectorized)
+    local_sum = 0.0f;
+    i = threadIdx.x * 4;
+    while (i < dim) {
+        vec = row_ptr_f4[i/4];
+        local_sum += expf(vec.x - global_max);
+        local_sum += expf(vec.y - global_max);
+        local_sum += expf(vec.z - global_max);
+        local_sum += expf(vec.w - global_max);
+        i += blockDim.x * 4;
+    }
+    // Handle remainder
+    for (; i < dim; i += blockDim.x) {
+        float val = row_ptr[i];
+        local_sum += expf(val - global_max);
+    }
+
+    // Warp-level reduction for sum using shuffle
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_sum += __shfl_down_sync(0xFFFFFFFF, local_sum, offset);
+    }
+
+    // Inter-warp reduction for sum using shared memory
+    if (lane_id == 0) {
+        s_partial[warp_id] = local_sum;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float warp_sum = (lane_id < warps_per_block) ? s_partial[lane_id] : 0.0f;
+        for (int offset = warps_per_block / 2; offset > 0; offset >>= 1) {
+            warp_sum += __shfl_down_sync(0xFFFFFFFF, warp_sum, offset);
+        }
+        if (lane_id == 0) {
+            s_partial[0] = warp_sum;
+        }
+    }
+    __syncthreads();
+
+    float global_sum = s_partial[0];
+    __syncthreads();
+
+    // Pass 3: Compute final softmax output (vectorized)
+    float4* out_ptr_f4 = reinterpret_cast<float4*>(out_ptr);
+    i = threadIdx.x * 4;
+    float4 out_vec;
+    while (i < dim) {
+        vec = row_ptr_f4[i/4];
+        out_vec.x = expf(vec.x - global_max) / global_sum;
+        out_vec.y = expf(vec.y - global_max) / global_sum;
+        out_vec.z = expf(vec.z - global_max) / global_sum;
+        out_vec.w = expf(vec.w - global_max) / global_sum;
+        out_ptr_f4[i/4] = out_vec;
+        i += blockDim.x * 4;
+    }
+    // Handle remainder
+    for (; i < dim; i += blockDim.x) {
+        float val = row_ptr[i];
+        out_ptr[i] = expf(val - global_max) / global_sum;
     }
 }
 
@@ -74,12 +139,11 @@ torch::Tensor softmax_cuda(torch::Tensor x) {
     auto out = torch::empty_like(x);
     int batch_size = x.size(0);
     int dim = x.size(1);
-    
-    int block_size = (dim < 512) ? dim : 512;
+    int block_size = 256;
     int grid_size = batch_size;
-    size_t shared_mem_size = 2 * block_size * sizeof(float);
+    size_t shared_mem_size = block_size * sizeof(float);
 
-    softmax_kernel<float><<<grid_size, block_size, shared_mem_size>>>(
+    softmax_kernel<<<grid_size, block_size, shared_mem_size>>>(
         x.data_ptr<float>(), out.data_ptr<float>(), batch_size, dim
     );
     return out;
@@ -98,6 +162,7 @@ module = load_inline(
     with_cuda=True
 )
 
+
 class ModelNew(nn.Module):
     def __init__(self):
         super(ModelNew, self).__init__()
@@ -105,29 +170,23 @@ class ModelNew(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return module.softmax_cuda(x)
 
-The latency of this code was 23.4 seconds.
+The latency of this code was 18.9 seconds.
 Please carefully review the program to identify any inefficiencies. 
 Speedup can be increased by using the following optimizations:
 <optimizations>: 
 1. Use compilation flags like -O3 and --use_fast_math when compiling CUDA code
-2. Coalesce global memory accesses
-3. Fuse kernels when possible to reduce kernel launch overhead
-4. Minimize number of synchronization points
-5. Use grid-stride loops
-6. Choose optimal block sizes (typically multiples of 32 threads)
-7. Use __restrict__ to help compiler with pointer aliasing
-8. Use Tensor Cores (e.g. wmma APIs) for mixed precision acceleration (FP16, TF32, INT8)
-9. Overlap computation and data transfer using CUDA streams and asynchronous copies
-10. Prune unneeded weights for sparse computation
-11. Convert convolution operations to Tensor core GEMMs
-12. Memory Coalescing: optimize CUDA kernel performance by ensuring threads in the same warp access contiguous memory locations
-13. Merge high-level operations
-14. Reorder operations or blocks of operations
-15. Substitute operations with equivalent operations that are faster
-16. Pipeline operations to better overlap computation and data movement
-17. Call torch:: functions from C++ rather than from Python
-18. Use CUDA graph capture
-19. Any other optimizations that you think are relevant
+2. Cache redundantly computed data in shared memory
+3. Store more data and reduce at the end rather than using atomic operations
+4. Tile operations for optimal cache utilization
+5. Maximize occupancy without excessive register usage
+6. Use cuBLASLt for Tensor Core GEMM operations
+7. Use PyTorch's tensor core APIs (torch.eval_backends.cuda.matmul.allow_tf32, torch.eval_backends.cudnn.allow_tf32, torch.amp) to enable Tensor Cores
+8. Leverage fused operations in cuDNN (e.g. convolution + bias + ReLU)
+9. Minimize host-device transfer frequency
+10. Use Tensor core GEMMs for GEMM-like operations
+11. Memory Coalescing: optimize CUDA kernel performance by ensuring threads in the same warp access contiguous memory locations
+12. Minimize data movement
+13. Any other optimizations that you think are relevant
 
 You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Come up with a plan to apply exactly one of the <optimizations> to address the inefficiencies of the above code and reduce its execution time. The plan should be specific to this code and explain how to change it.
 Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
@@ -138,4 +197,4 @@ Make sure to follow these rules:1. You will be running the code on an NVIDIA A10
 6. Do not add fallback paths that revert to the original code.
 7. Limit the scope of the plan to the selected optimization.
 
-Remember that this is phase 4 out of 4 optimization phases.
+Remember that this is phase 4 out of 8 optimization phases.

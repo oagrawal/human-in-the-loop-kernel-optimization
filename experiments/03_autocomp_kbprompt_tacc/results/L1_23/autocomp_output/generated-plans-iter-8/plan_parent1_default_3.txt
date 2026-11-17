@@ -1,0 +1,150 @@
+
+
+### Optimization Plan: #2 Minimize Global Memory Accesses
+
+**Rationale:** The original kernel performs three separate passes over the input row in global memory: one to find the maximum, one to compute `exp` and sum, and one to normalize the output. For typical softmax dimensions (e.g., 1024–8192), this results in 3× global memory reads per element, making the kernel memory-bound. 
+
+By caching the entire input row in **shared memory** once per block, we reduce global memory traffic to a single read per element. Shared memory offers ~100× higher bandwidth than global memory on A100 architectures. The kernel then performs all max/exp/sum/normalization operations exclusively on shared memory, drastically reducing latency and improving occupancy.
+
+**Implementation Changes:**
+1. Replace the grid-stride loop over `batch_size` with a 1-block-per-row configuration to cleanly isolate shared memory usage per row.
+2. Dynamically allocate shared memory sized to `dim * 2 * sizeof(float)` to hold the input row and cached `exp` values.
+3. Load the row into shared memory once using a standard strided loop.
+4. Perform max, exp+sum, and output normalization entirely over shared memory, using warp-level `__shfl_sync` intrinsics for fast intra-warp reductions.
+5. Eliminate redundant global memory reads and shared memory bank conflicts by using contiguous shared memory layouts.
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_sources = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void softmax_kernel(const float* __restrict__ x, float* __restrict__ out, int batch_size, int dim) {
+    int row = blockIdx.x;
+    if (row >= batch_size) return;
+    
+    const float* in = x + row * dim;
+    float* out_ptr = out + row * dim;
+
+    // Dynamically sized shared memory: one tile for input, one for cached exp
+    extern __shared__ float s_mem[];
+    float* s_data = s_mem;
+    float* s_exp = s_data + dim;
+
+    // 1. Load entire row into shared memory (Single global memory read per element)
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        s_data[i] = in[i];
+    }
+    __syncthreads();
+
+    // 2. Pass 1: Find maximum value
+    float local_max = -INFINITY;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        if (s_data[i] > local_max) local_max = s_data[i];
+    }
+    // Warp-level reduction
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max = max(local_max, __shfl_down_sync(0xFFFFFFFF, local_max, offset));
+    }
+    float warp_max = __shfl_sync(0xFFFFFFFF, local_max, 0);
+    s_exp[threadIdx.x] = warp_max; // Reuse s_exp as temporary storage for warp max
+    __syncthreads();
+
+    // Inter-warp reduction for max
+    float block_max = -INFINITY;
+    for (int i = threadIdx.x; i < blockDim.x; i += 32) {
+        if (s_exp[i] > block_max) block_max = s_exp[i];
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        block_max = max(block_max, __shfl_down_sync(0xFFFFFFFF, block_max, offset));
+    }
+    float global_max = __shfl_sync(0xFFFFFFFF, block_max, 0);
+
+    // 3. Pass 2: Compute exp and sum
+    float local_sum = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        float e = expf(s_data[i] - global_max);
+        s_exp[i] = e; // Cache exp values to avoid recomputation
+        local_sum += e;
+    }
+    __syncthreads();
+
+    // Warp-level reduction for sum
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_sum += __shfl_down_sync(0xFFFFFFFF, local_sum, offset);
+    }
+    float warp_sum = __shfl_sync(0xFFFFFFFF, local_sum, 0);
+    s_data[threadIdx.x] = warp_sum;
+    __syncthreads();
+
+    // Inter-warp reduction for sum
+    float block_sum = 0.0f;
+    for (int i = threadIdx.x; i < blockDim.x; i += 32) {
+        block_sum += s_data[i];
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        block_sum += __shfl_down_sync(0xFFFFFFFF, block_sum, offset);
+    }
+    float global_sum = __shfl_sync(0xFFFFFFFF, block_sum, 0);
+
+    // 4. Pass 3: Compute final softmax output
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        out_ptr[i] = s_exp[i] / global_sum;
+    }
+}
+
+torch::Tensor softmax_cuda(torch::Tensor x, torch::Tensor out) {
+    TORCH_CHECK(x.is_cuda() && x.is_contiguous(), "Input must be a contiguous CUDA tensor");
+    TORCH_CHECK(x.dim() == 2, "Input must be a 2D tensor");
+    TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "Output must be a contiguous CUDA tensor");
+    TORCH_CHECK(x.sizes() == out.sizes(), "Input and output shapes must match");
+
+    int batch_size = x.size(0);
+    int dim = x.size(1);
+    int block_size = 256;
+    
+    // Shared memory: dim for input data + dim for cached exp values
+    size_t shared_mem_size = (dim * 2) * sizeof(float);
+
+    softmax_kernel<<<batch_size, block_size, shared_mem_size>>>(
+        x.data_ptr<float>(), out.data_ptr<float>(), batch_size, dim
+    );
+    return out;
+}
+"""
+
+cpp_sources = "torch::Tensor softmax_cuda(torch::Tensor x, torch::Tensor out);"
+
+module = load_inline(
+    name='softmax_custom',
+    cpp_sources=cpp_sources,
+    cuda_sources=cuda_sources,
+    functions=['softmax_cuda'],
+    extra_cuda_cflags=['-O3', '-use_fast_math'],
+    extra_cflags=[''],
+    with_cuda=True
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super(ModelNew, self).__init__()
+        self.out_buf = None
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.out_buf is None or self.out_buf.shape != x.shape:
+            self.out_buf = torch.empty_like(x)
+        return module.softmax_cuda(x, self.out_buf)
+```
+
+### Key Improvements
+1. **Global Memory Access Reduced by ~66%**: The row is loaded once into shared memory. All subsequent max, exp, sum, and normalization operations read/write exclusively to shared memory.
+2. **Warp-Level Reductions**: Intra-warp reductions use `__shfl_sync` instead of shared memory, eliminating bank conflicts and reducing latency.
+3. **Cleaner Shared Memory Layout**: Contiguous allocation for `s_data` and `s_exp` avoids padding issues and ensures coalesced access patterns within warps.
+4. **Occupancy Optimized**: Using 256 threads per block with ~64KB shared memory (for `dim=8192`) leaves ample shared memory budget for concurrent block scheduling on A100.
