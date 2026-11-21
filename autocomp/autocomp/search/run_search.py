@@ -53,7 +53,8 @@ def main():
     # Models
     # ------------------------------------------------------------------
     # Format: "provider::model" (openai, anthropic, together, aws, gcp, vllm)
-    models = ["vllm::default"]  # LOCAL PATCH; upstream: 4 AWS-hosted models (Claude Opus, GLM-5, MiniMax, Kimi)
+    # LOCAL PATCH; upstream: 4 AWS-hosted models (Claude Opus, GLM-5, MiniMax, Kimi). AUTOCOMP_MODELS: comma-separated
+    models = os.environ.get("AUTOCOMP_MODELS", "vllm::default").split(",")
     code_models = None  # None = same as planning models
 
     # ------------------------------------------------------------------
@@ -98,7 +99,7 @@ def main():
     # ------------------------------------------------------------------
     give_score_feedback = 1
     give_util_feedback = 0
-    give_hw_feedback = 0
+    give_hw_feedback = float(os.environ.get("AUTOCOMP_HW_FEEDBACK", 0))  # LOCAL PATCH (upstream 0): experiment 05 profiles kept kernels
     include_ancestors = False
     plan_icl_examples = False
     code_icl_examples = False

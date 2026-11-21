@@ -71,7 +71,7 @@ if _unavailable:
 
 
 def is_openai_reasoning_model(model: str) -> bool:
-    return model.startswith(("o1", "o3", "o4", "gpt-5"))
+    return model.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6"))  # LOCAL PATCH: + gpt-6
 
 
 ##############################################################################
@@ -513,6 +513,59 @@ def _apply_vllm_env_overrides(kwargs: dict) -> None:
         kwargs["timeout"] = float(env["AUTOCOMP_LLM_TIMEOUT"])
 
 
+# LOCAL PATCH: OpenAI (Responses API) settings and logging, same record format as _log_vllm_call plus cost.
+#   AUTOCOMP_MAX_TOKENS -> max_output_tokens (includes reasoning), AUTOCOMP_LLM_TIMEOUT -> request timeout,
+#   AUTOCOMP_REASONING_EFFORT overrides AutoComp's per-call effort, AUTOCOMP_REASONING_SUMMARY=1 asks for reasoning
+#   summaries (logged as "reasoning"; OpenAI never returns the raw chain), AUTOCOMP_PRICE_IN / _CACHED / _OUT: USD per
+#   1M tokens, for the logged cost estimate.
+def _apply_openai_env_overrides(kwargs: dict) -> None:
+    env = os.environ
+    if "AUTOCOMP_MAX_TOKENS" in env:
+        kwargs["max_output_tokens"] = int(env["AUTOCOMP_MAX_TOKENS"])
+    if "AUTOCOMP_LLM_TIMEOUT" in env:
+        kwargs["timeout"] = float(env["AUTOCOMP_LLM_TIMEOUT"])
+    if env.get("AUTOCOMP_REASONING_SUMMARY") == "1" and "reasoning" in kwargs:
+        kwargs["reasoning"] = {**kwargs["reasoning"], "summary": "auto"}
+
+
+def _log_openai_call(kwargs: dict, t0: float, resp=None, error=None) -> None:
+    path = os.environ.get("AUTOCOMP_GEN_LOG")
+    if not path:
+        return
+    rec = {
+        "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        "tag": os.environ.get("AUTOCOMP_RUN_TAG"),
+        "phase": llm_phase.get("unknown"),
+        "seconds": round(time.perf_counter() - t0, 2),
+        "settings": {k: kwargs.get(k) for k in ("model", "max_output_tokens", "timeout", "reasoning")},
+        "prompt": ([{"role": "system", "content": kwargs["instructions"]}] if "instructions" in kwargs else [])
+        + [{"role": i.get("role"), "content": i.get("content")} for i in kwargs.get("input", []) if isinstance(i, dict)],
+    }
+    if error is not None:
+        rec["error"] = repr(error)
+    else:
+        u = resp.usage
+        cached = getattr(getattr(u, "input_tokens_details", None), "cached_tokens", 0) or 0
+        reasoning_tokens = getattr(getattr(u, "output_tokens_details", None), "reasoning_tokens", None)
+        summary = "\n\n".join(s.text for o in resp.output if o.type == "reasoning" for s in (o.summary or []))
+        content = "".join(p.text for o in resp.output if o.type == "message" for p in o.content if p.type == "output_text")
+        price = [float(os.environ.get(k, 0)) for k in ("AUTOCOMP_PRICE_IN", "AUTOCOMP_PRICE_CACHED", "AUTOCOMP_PRICE_OUT")]
+        rec |= {
+            "finish_reason": "stop" if resp.status == "completed" else
+                             f"{resp.status}:{getattr(resp.incomplete_details, 'reason', None)}",
+            "prompt_tokens": u.input_tokens,
+            "cached_tokens": cached,
+            "completion_tokens": u.output_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "cost_usd": round(((u.input_tokens - cached) * price[0] + cached * price[1] + u.output_tokens * price[2]) / 1e6, 5),
+            "response_id": resp.id,
+            "reasoning": summary or None,
+            "content": content or None,
+        }
+    with _GEN_LOG_LOCK, open(path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
 def _log_vllm_call(kwargs: dict, t0: float, resp=None, error=None) -> None:
     path = os.environ.get("AUTOCOMP_GEN_LOG")
     if not path:
@@ -618,7 +671,7 @@ async def fetch_tool_completion(
                     if instructions:
                         kwargs["instructions"] = instructions
                     if max_tokens is not None:
-                        kwargs["max_tokens"] = max_tokens
+                        kwargs["max_output_tokens"] = max_tokens  # LOCAL PATCH: Responses API name (was max_tokens)
                     if tools:
 
                         def _conv(t):
@@ -646,7 +699,16 @@ async def fetch_tool_completion(
                                 "schema": inner.get("schema", {}),
                             }
                         }
-                    resp = await client.responses.create(**kwargs)
+                    _apply_openai_env_overrides(kwargs)  # LOCAL PATCH
+                    try:
+                        resp = await client.responses.create(**kwargs)
+                    except Exception as e:
+                        _log_openai_call(kwargs, t0, error=e)  # LOCAL PATCH
+                        raise
+                    try:
+                        _log_openai_call(kwargs, t0, resp=resp)  # LOCAL PATCH
+                    except Exception as log_e:  # never retry (and re-bill) a call because logging failed
+                        logger.info(f"gen log failed: {log_e!r}")
                     normalized = _normalize_openai_responses_response(resp)
                     _attach_usage(normalized, "openai", resp, t0, model)
                     return normalized
@@ -994,6 +1056,7 @@ class LLMClient:
             return [["dummy response"] * num_samples for _ in prompts_lst]
         messages_lst = [[{"role": "user", "content": p}] for p in prompts_lst]
         reasoning = None
+        reasoning_effort = os.environ.get("AUTOCOMP_REASONING_EFFORT", reasoning_effort)  # LOCAL PATCH
         if is_openai_reasoning_model(self.model) and reasoning_effort is not None:
             reasoning = {"effort": reasoning_effort}
             temperature = None

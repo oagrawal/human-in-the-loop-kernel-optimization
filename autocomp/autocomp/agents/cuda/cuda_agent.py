@@ -15,6 +15,15 @@ KB_PROMPT = os.environ.get("AUTOCOMP_KB_PROMPT") == "1"
 MENU_V2 = os.environ.get("AUTOCOMP_MENU_V2") == "1"
 MENU_V2_ADD = ["Reduce the number of passes over global memory by restructuring the algorithm "
                "(e.g. compute several reductions in one pass with an online/streaming formulation)"]
+# LOCAL PATCH: AUTOCOMP_MENU_V3=1 (experiment 05) = V2 + one memory-layout item. Experiment 04: on L2 #25 the
+# convolution was 91% of the time and 2.5x faster in channels_last; no item mentioned layout.
+MENU_V3 = os.environ.get("AUTOCOMP_MENU_V3") == "1"
+MENU_V3_ADD = ["Change tensor memory layout to the one library kernels are fastest with (e.g. channels_last / "
+               "channels_last_3d for convolutions, so cuDNN avoids layout conversions and can use Tensor Core "
+               "algorithms), keeping the custom CUDA kernels and adapting their indexing to the new layout"]
+# LOCAL PATCH: AUTOCOMP_KB_PROFILE=1 (experiment 05) shows the parent's per-op GPU profile (kb_eval.get_hw_feedback)
+# under its latency, and states the latency unit (KernelBench reports ms; upstream's prompt says "seconds").
+KB_PROFILE = os.environ.get("AUTOCOMP_KB_PROFILE") == "1"
 MENU_V2_DROP = ["Use lower precision (e.g. bfloat16, float16, float8_e4m3fn) for computations",
                 "Quantize weights or activations where accuracy permits (e.g. bfloat16)"]
 KB_PREAMBLE = (pathlib.Path(__file__).parent / "prompts" / "kernelbench_preamble.txt").read_text()
@@ -39,8 +48,8 @@ class CudaLLMAgent(LLMAgent):
         opts = self._get_all_opt_menu_options()
         if KB_PROMPT:  # LOCAL PATCH: Triton can never pass KernelBench's CUDA static check
             opts = [o for o in opts if "Triton" not in o]
-        if MENU_V2:  # LOCAL PATCH: see MENU_V2
-            opts = [o for o in opts if o not in MENU_V2_DROP] + MENU_V2_ADD
+        if MENU_V2 or MENU_V3:  # LOCAL PATCH: see MENU_V2, MENU_V3
+            opts = [o for o in opts if o not in MENU_V2_DROP] + MENU_V2_ADD + (MENU_V3_ADD if MENU_V3 else [])
         return opts
 
     def _get_all_opt_menu_options(self) -> list[str]:
@@ -171,7 +180,11 @@ class CudaLLMAgent(LLMAgent):
         while cur_cand is not None:
             # Go up to each parent and append to front of prompt
             if include_score_feedback and (cur_cand.score is not None):
-                parents_prompt = f"The latency of this code was {cur_cand.score} seconds.\n" + parents_prompt
+                if KB_PROFILE:  # LOCAL PATCH: see KB_PROFILE
+                    parents_prompt = (f"The latency of this code was {cur_cand.score} ms.\n"
+                                      + "".join(l + "\n" for l in (cur_cand.hw_feedback or [])) + parents_prompt)
+                else:
+                    parents_prompt = f"The latency of this code was {cur_cand.score} seconds.\n" + parents_prompt
             if not include_ancestors:
                 parents_prompt = "\nThe original unoptimized code was:\n" + cur_cand.code + "\n" + parents_prompt
                 break # No need to go up past the immediate parent
@@ -263,7 +276,11 @@ Speedup can be increased by using the following optimizations:
         cur_cand = candidate
         while cur_cand is not None:
             if include_score_feedback and (cur_cand.score is not None):
-                parents_prompt = f"The latency of this code was {cur_cand.score} seconds.\n" + parents_prompt
+                if KB_PROFILE:  # LOCAL PATCH: see KB_PROFILE
+                    parents_prompt = (f"The latency of this code was {cur_cand.score} ms.\n"
+                                      + "".join(l + "\n" for l in (cur_cand.hw_feedback or [])) + parents_prompt)
+                else:
+                    parents_prompt = f"The latency of this code was {cur_cand.score} seconds.\n" + parents_prompt
             if not include_ancestors:
                 parents_prompt = "\nThe original unoptimized code was:\n" + cur_cand.code + "\n" + parents_prompt
                 break

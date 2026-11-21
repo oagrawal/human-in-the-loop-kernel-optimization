@@ -4,6 +4,8 @@ import subprocess
 from typing import List
 import os
 import uuid  # LOCAL PATCH
+import json, re, threading, time  # LOCAL PATCH
+from concurrent.futures import ThreadPoolExecutor  # LOCAL PATCH
 import shutil
 from datetime import datetime
 
@@ -28,6 +30,45 @@ KB_TIMING_METHOD = os.environ.get("KB_TIMING_METHOD", "cuda_event")
 # LOCAL PATCH: KB_MEASURE_REFERENCE=0 skips re-timing PyTorch eager / torch.compile in every eval call (the search
 # never reads those times; time the reference once per problem instead).
 KB_MEASURE_REFERENCE = os.environ.get("KB_MEASURE_REFERENCE", "1") == "1"
+# LOCAL PATCH (experiment 05):
+#   KB_EVAL_GPUS="0,1": evaluate a batch's kernels in parallel, one per listed GPU (container-local indices;
+#     default: one at a time on the visible GPU, as upstream).
+#   AUTOCOMP_EVAL_LOG=<file.jsonl>: one record per eval and per profile (round dir, file, GPU, seconds, outcome,
+#     latency, relative error, error excerpt).
+#   AUTOCOMP_KB_PROFILE=1: get_hw_feedback() profiles a kept kernel with kb_profile.py (per-op GPU time); the CUDA
+#     agent shows it in the plan prompt.
+KB_EVAL_GPUS = [g for g in os.environ.get("KB_EVAL_GPUS", "").split(",") if g.strip()]
+EVAL_LOG = os.environ.get("AUTOCOMP_EVAL_LOG")
+KB_PROFILE = os.environ.get("AUTOCOMP_KB_PROFILE") == "1"
+_LOG_LOCK = threading.Lock()
+
+
+def _log_eval(rec: dict) -> None:
+    if not EVAL_LOG:
+        return
+    with _LOG_LOCK, open(EVAL_LOG, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def _outcome(stdout: str, stderr: str) -> str:
+    if " runtime_stats={'mean':" in stdout:
+        return "correct"
+    if "Relative L2 error above" in stdout:
+        return "wrong: relative error"
+    if "Static check failed" in stdout or "static check" in stdout.lower() and "failed" in stdout.lower():
+        return "static check"
+    if "compiled=False" in stdout:
+        return "build failed"
+    if "correctness=False" in stdout:
+        return "wrong output / runtime error"
+    return "eval crashed or timed out"
+
+
+def _run_on_gpu(cmd, gpu, timeout):
+    env = dict(os.environ)
+    if gpu is not None:
+        env["CUDA_VISIBLE_DEVICES"] = gpu
+    return subprocess.run(cmd, cwd=KERNELBENCH_DIR, check=False, capture_output=True, text=True, timeout=timeout, env=env)
 
 class KBEvalBackend(EvalBackend):
     def get_backend_specific_rules(self) -> list[str]:
@@ -37,7 +78,11 @@ class KBEvalBackend(EvalBackend):
             "Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.",
         ] + ([] if os.environ.get("AUTOCOMP_KB_PROMPT") == "1" else [  # LOCAL PATCH: KernelBench's example uses `functions`
             "Do not use the `function` argument of load_inline(), make a PYBIND11 binding instead.",
-        ])
+        ]) + ([  # LOCAL PATCH (AUTOCOMP_MENU_V3): experiment 04's channels_last plan was PyTorch-only and was rejected
+            "The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). "
+            "Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes "
+            "with the existing custom kernels.",
+        ] if os.environ.get("AUTOCOMP_MENU_V3") == "1" else [])
 
     def evaluate_code(self, prob: Prob, code_strs: list[str], simulator: str) -> List[dict]:
         level_str = prob.prob_type.split("-")[1]
@@ -48,7 +93,7 @@ class KBEvalBackend(EvalBackend):
         eval_root = pathlib.Path(os.environ.get("AUTOCOMP_EVAL_DIR") or pathlib.Path(__file__).parent / "tmp_files")
         tmp_dir = eval_root / f"kb_eval_{timestamp}_{uuid.uuid4().hex[:8]}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        for i, code_str in enumerate(code_strs):
+        def _eval_one(i, code_str, gpu):  # LOCAL PATCH: body of upstream's loop, one kernel (run in parallel)
             test_file = tmp_dir / f"code_{i}.py"
             test_file.write_text(code_str)
 
@@ -70,24 +115,81 @@ class KBEvalBackend(EvalBackend):
             # static check rejects (no CUDA kernel). Skip the check for that seed only.
             if code_str == pathlib.Path(ref_file).read_text().replace("Model", "ModelNew"):
                 cmd.append("check_kernel=False")
-            logger.info(f"Running command: {' '.join(cmd)} from cwd {KERNELBENCH_DIR}")
+            logger.info(f"Running command: {' '.join(cmd)} from cwd {KERNELBENCH_DIR} (GPU {gpu})")
+            t0 = time.time()
+            rec = {"type": "eval", "time": datetime.now().isoformat(timespec="seconds"), "dir": tmp_dir.name,
+                   "file": test_file.name, "gpu": gpu, "problem": f"{level_str}/{prob.prob_id}"}
             try:
-                result = subprocess.run(cmd, cwd=KERNELBENCH_DIR, check=False, capture_output=True, text=True, timeout=KB_EVAL_TIMEOUT)  # LOCAL PATCH
+                result = _run_on_gpu(cmd, gpu, KB_EVAL_TIMEOUT)  # LOCAL PATCH
             except Exception as e:
                 logger.info(f"Error running command: {e}")
-                results.append({"correct": False})
-                continue
+                _log_eval(rec | {"seconds": round(time.time() - t0, 1), "outcome": "eval crashed or timed out", "error": repr(e)[:500]})
+                return {"correct": False}
             stdout = result.stdout
             output_file = tmp_dir / f"output_{i}.txt"
             output_file.write_text(stdout + "\n=== stderr ===\n" + result.stderr)  # LOCAL PATCH: keep errors
+            outcome = _outcome(stdout, result.stderr)
+            rel = re.findall(r"'relative_l2_error': \[([^\]]*)\]", stdout)
+            err = re.search(r"(error: [^\n]{0,300}|Error[^\n]{0,300}|Static check failed[^\n]{0,300})", stdout + result.stderr)
+            rec |= {"seconds": round(time.time() - t0, 1), "outcome": outcome,
+                    "relative_l2_error": rel[0] if rel else None, "error": err.group(0) if err and outcome != "correct" else None}
             if " runtime_stats={'mean':" not in stdout:
                 logger.info(f"Kernel did not pass correctness for code {i}")
-                results.append({"correct": False})
-            else:
-                latency = float(stdout.split(" runtime_stats={'mean': ")[-1].split(",")[0])
-                logger.info(f"Kernel passed correctness for code {i}, latency: {latency}")
-                results.append({"correct": True, "latency": latency})
+                _log_eval(rec)
+                return {"correct": False}
+            latency = float(stdout.split(" runtime_stats={'mean': ")[-1].split(",")[0])
+            logger.info(f"Kernel passed correctness for code {i}, latency: {latency}")
+            _log_eval(rec | {"latency_ms": latency})
+            return {"correct": True, "latency": latency}
+
+        # LOCAL PATCH: with KB_EVAL_GPUS, one kernel per GPU at a time (results keep the input order)
+        gpus = KB_EVAL_GPUS or [None]
+        with ThreadPoolExecutor(max_workers=len(gpus)) as pool:
+            free = list(gpus); lock = threading.Lock()
+            def _task(i, code_str):
+                with lock:
+                    gpu = free.pop()
+                try:
+                    return _eval_one(i, code_str, gpu)
+                finally:
+                    with lock:
+                        free.append(gpu)
+            results = list(pool.map(lambda a: _task(*a), enumerate(code_strs)))
         return results
+
+    def get_hw_feedback(self, prob: Prob, code_strs: list[str]) -> list[list[str]]:
+        """LOCAL PATCH (experiment 05): per-op GPU time of each kernel (kb_profile.py), if AUTOCOMP_KB_PROFILE=1."""
+        if not KB_PROFILE:
+            return [[] for _ in code_strs]
+        level_str = prob.prob_type.split("-")[1]
+        ref_file = glob.glob(f"{KERNELBENCH_DIR}/KernelBench/{level_str}/{prob.prob_id}_*.py")[0]
+        eval_root = pathlib.Path(os.environ.get("AUTOCOMP_EVAL_DIR") or pathlib.Path(__file__).parent / "tmp_files")
+        out_dir = eval_root / f"profile_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        gpus = KB_EVAL_GPUS or [None]
+
+        def _one(i, code_str):
+            gpu = gpus[i % len(gpus)]
+            src, out = out_dir / f"code_{i}.py", out_dir / f"profile_{i}.json"
+            src.write_text(code_str)
+            cmd = [KB_PYTHON, str(pathlib.Path(__file__).parent / "kb_profile.py"), ref_file, str(src), str(out)]
+            t0 = time.time()
+            env_build = {"TORCH_EXTENSIONS_DIR": str(pathlib.Path(KB_BUILD_DIR or out_dir) / "profile_build" / f"{out_dir.name}_{i}")}
+            try:
+                env = dict(os.environ) | env_build | ({"CUDA_VISIBLE_DEVICES": gpu} if gpu is not None else {})
+                r = subprocess.run(cmd, cwd=KERNELBENCH_DIR, capture_output=True, text=True, timeout=KB_EVAL_TIMEOUT, env=env)
+                (out_dir / f"profile_{i}.log").write_text(r.stdout + "\n=== stderr ===\n" + r.stderr)
+                fb = json.load(open(out))["feedback"] if out.exists() else []
+            except Exception as e:
+                fb, r = [], None
+                (out_dir / f"profile_{i}.log").write_text(repr(e))
+            _log_eval({"type": "profile", "time": datetime.now().isoformat(timespec="seconds"), "dir": out_dir.name,
+                       "file": src.name, "gpu": gpu, "problem": f"{level_str}/{prob.prob_id}",
+                       "seconds": round(time.time() - t0, 1), "ok": bool(fb), "feedback": fb})
+            return fb
+
+        with ThreadPoolExecutor(max_workers=len(gpus)) as pool:
+            return list(pool.map(lambda a: _one(*a), enumerate(code_strs)))
 
 def main():
     prob_type = "kb-level1"

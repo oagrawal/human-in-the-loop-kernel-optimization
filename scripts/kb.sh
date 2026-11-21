@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run a command from KernelBench/ inside the CUDA container, using the envs/kb Python env.
 # usage: scripts/kb.sh <gpus> <cmd...>      e.g. scripts/kb.sh 2,3 python scripts/eval_from_generations.py ...
-# Forwards KERNELBENCH_*, AUTOCOMP_*, KB_*, WANDB_MODE env vars. Set KB_NAME to name the container (so it can be killed).
+# Forwards KERNELBENCH_*, AUTOCOMP_*, KB_*, WANDB_MODE, OPENAI_API_KEY env vars (by name: values never appear in the command line). Set KB_NAME to name the container (so it can be killed).
 # On TACC (no Docker) this hands off to tacc/kb.sh, which does the same with Apptainer.
 if [ -n "${TACC_SYSTEM:-}" ] || ! command -v docker >/dev/null 2>&1; then exec "$(dirname "$0")/../tacc/kb.sh" "$@"; fi
 set -e
@@ -11,7 +11,7 @@ IMAGE=nvidia/cuda:13.3.1-devel-ubuntu24.04@sha256:4ff859525f99de5782aa73607ce242
 GPUS=$1; shift
 mkdir -p "$ENVS/home" "$ENVS/tmp"
 PASS=()
-for v in $(compgen -e | grep -E '^(KERNELBENCH_|AUTOCOMP_|KB_|WANDB_MODE$)'); do PASS+=(-e "$v"); done
+for v in $(compgen -e | grep -E '^(KERNELBENCH_|AUTOCOMP_|KB_|WANDB_MODE$|OPENAI_API_KEY$)'); do PASS+=(-e "$v"); done
 exec docker run --rm ${KB_NAME:+--name "$KB_NAME"} --gpus "\"device=$GPUS\"" --ipc=host --network host --log-driver none \
   -u "$(id -u):$(id -g)" -v "$REPO:$REPO" -w "$REPO/KernelBench" \
   -e HOME="$ENVS/home" -e TMPDIR="$ENVS/tmp" -e PATH="$ENVS/kb/bin:/usr/local/cuda/bin:/usr/bin:/bin" -e CUDA_HOME=/usr/local/cuda \

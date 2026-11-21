@@ -1312,7 +1312,8 @@ class BeamSearchStrategy(SearchStrategy):
                 # while still thinking). Upstream sends them to the code step anyway (experiment 03, observation 7).
                 if os.environ.get("AUTOCOMP_SKIP_EMPTY_PLANS") == "1":
                     n_before = len(plan_only_candidates)
-                    plan_only_candidates = [c for c in plan_only_candidates if (c.plan or "").strip()]
+                    plan_only_candidates = [c for c in plan_only_candidates if (c.plan or "").strip()
+                                            and c.plan.strip() != "Error: max retries reached"]  # failed API call
                     if len(plan_only_candidates) < n_before:
                         logger.info(f"Skipped {n_before - len(plan_only_candidates)} empty plans.")
                 self._save_iter_metrics_incremental(iter_metrics, i, all_iteration_metrics)

@@ -12,6 +12,8 @@ VARS=()
 for v in $(compgen -e | grep -E '^(KERNELBENCH_|AUTOCOMP_|KB_|WANDB_MODE$)'); do
   VARS+=("$v=${!v}")
 done
+# API keys go through Apptainer's environment, never the command line (visible to other users in `ps`)
+[ -n "${OPENAI_API_KEY:-}" ] && export APPTAINERENV_OPENAI_API_KEY="$OPENAI_API_KEY"
 exec apptainer exec --nv --cleanenv --home "$ENVS/home" "${BINDS[@]}" --pwd "$REPO/KernelBench" "$CUDA_SIF" \
   env CUDA_VISIBLE_DEVICES="$GPUS" TMPDIR="$ENVS/tmp" PATH="$ENVS/kb/bin:/usr/local/cuda/bin:/usr/bin:/bin" \
   CUDA_HOME=/usr/local/cuda TORCH_EXTENSIONS_DIR="$ENVS/tmp/torch_ext" TORCHINDUCTOR_CACHE_DIR="$ENVS/tmp/inductor_cache" \
