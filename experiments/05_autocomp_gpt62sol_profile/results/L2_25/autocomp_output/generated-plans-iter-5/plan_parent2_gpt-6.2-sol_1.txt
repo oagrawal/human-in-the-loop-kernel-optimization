@@ -1,0 +1,72 @@
+**Phase 5 — apply optimization #14: vectorize the shared-memory loads that feed the Tensor Cores.**
+
+The profile puts essentially all GPU time in `tensor_conv<false>`, so leave filter packing and launch overhead alone. In each of the 18 K iterations, a lane currently issues eight scalar shared loads to assemble its A fragment: four TF32 high values and four residuals. Pack those same operands so the lane can fetch them with **two 128-bit loads**. This changes neither the MMA instructions nor their accumulation order.
+
+### Changes to the single Python file
+
+Make these edits inside the existing `_CUDA` string. Keep the extension binding, `ModelNew`, backward, and launch dispatch unchanged.
+
+1. **Replace the two scalar shared arrays with one `uint4` array.** For each input row and channel, record `p` holds the high values for columns `p` and `p+8`, followed by their residuals. There are ten records per line because `p = quad + s` ranges from 0 to 9. Columns 8 and 9 are deliberately staged twice so every fragment can use aligned vector loads.
+
+   Replace `kPitch` with `constexpr int kPairPitch = 10;`, and replace the staging declarations and loop in `tensor_conv` with:
+
+   ```cpp
+   __shared__ uint4 sh_a[kStageLines * kPairPitch];
+
+   // Keep the existing warp, lane, quad, sub, n, by, and bx definitions.
+   if (lane < kPairPitch) {
+       const int ix0 = bx + lane;
+       const int ix1 = ix0 + 8;
+       for (int line = warp; line < kStageLines; line += kWarps) {
+           const int iy = by + (line >> 4);
+           const int ic = line & 15;
+           float v0 = 0.0f, v1 = 0.0f;
+           if (iy < g.ih) {
+               const float* row =
+                   x + ((int64_t(n) * 16 + ic) * g.ih + iy) * g.iw;
+               if (ix0 < g.iw) v0 = row[ix0];
+               if (ix1 < g.iw) v1 = row[ix1];
+           }
+           const unsigned h0 = to_tf32(v0);
+           const unsigned h1 = to_tf32(v1);
+           sh_a[line * kPairPitch + lane] =
+               make_uint4(h0, h1, residual(v0, h0), residual(v1, h1));
+       }
+   }
+   __syncthreads();
+   ```
+
+2. **Load two records per K iteration.** Put this helper in the same CUDA architecture guard as `mma`. Explicit PTX makes the intended load width independent of whether the compiler scalarizes a `uint4` load.
+
+   ```cpp
+   __device__ __forceinline__ uint4 load_shared4(const uint4* p) {
+       const unsigned addr =
+           static_cast<unsigned>(__cvta_generic_to_shared(p));
+       uint4 v;
+       asm volatile(
+           "ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+           : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+           : "r"(addr) : "memory");
+       return v;
+   }
+   ```
+
+   In the K loop, replace the eight scalar A loads with the two loads below. Keep the packed-B load and the three MMA calls in the same order:
+
+   ```cpp
+   const int a = ((warp + r) * 16 + ic) * kPairPitch + quad + s;
+   const uint4 a01 = load_shared4(sh_a + a);
+   const uint4 a23 = load_shared4(sh_a + a + 4 * kPairPitch);
+
+   #pragma unroll
+   for (int j = 0; j < kNTiles; ++j) {
+       const uint4 b = __ldg(packed + (k * kNTiles + j) * 32 + lane);
+       mma(main[j], a01.x, a01.y, a23.x, a23.y, b.x, b.y);
+       mma(corr[j], a01.x, a01.y, a23.x, a23.y, b.z, b.w);
+       mma(corr[j], a01.z, a01.w, a23.z, a23.w, b.x, b.y);
+   }
+   ```
+
+The ten-record pitch preserves conflict-free access on A100: in each eight-lane segment of a 128-bit shared load, the four `sub` values step by `10 mod 8 = 2` bank groups, and the two adjacent `quad` values fill the intervening groups. Shared storage also drops from 18 KiB to 15 KiB per block. The main gain is **fewer issued load instructions, not fewer bytes read**: from 144 to 36 A-fragment shared-load instructions per active warp across the K loop.
+
+**Validate on the target A100.** Check the generated SASS for two `LDS.128` instructions in the K-loop body. Compare forward outputs, saved winners, and gradients against the pre-change implementation on full tiles, partial tiles, and non-finite inputs. Then rerun the CUDA-event benchmark on `(128, 16, 256, 256)`, including filter packing, against the reported 5.65 ms. The MMA work is unchanged, so the speedup depends on how much load instruction issue and scheduling contribute to the measured kernel time.

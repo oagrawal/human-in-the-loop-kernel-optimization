@@ -1,0 +1,301 @@
+### Phase 3 — Optimization #11: Use a contiguous channels-last layout
+
+The convolution is the main target: it takes **13.91 ms of the 15.23 ms profiled GPU time**. Even eliminating the epilogue entirely would save only 1.32 ms. The current epilogue is already vectorized for NCHW, but requiring NCHW end to end rules out cuDNN’s channels-last convolution paths.
+
+Store the convolution weights in `torch.channels_last` format, pass channels-last input to cuDNN, and consume its output directly in the custom epilogue. The epilogue assigns four adjacent threads to each pixel. For the profiled 64-channel case, each thread still uses `float4` loads, but now the four threads read neighboring channel vectors. The kernel retains one block-wide barrier and uses no warp shuffles. Because the threads visit interleaved channel ranges, the final merge compares channel indices to preserve the first minimum, including ties and NaNs.
+
+This change does not alter TF32, autocast, or cuDNN autotuning settings. On the A100, measure the **whole forward**, including the input layout conversion when the caller supplies NCHW input. The optimization pays off if the new convolution path saves more than that conversion and any change in epilogue time.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <vector>
+
+std::vector<torch::Tensor> fused_epilogue_nhwc(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux);
+"""
+
+
+_CUDA = r"""
+#include <torch/extension.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr int kGroups = 4;
+constexpr int kThreads = 256;
+constexpr int kPixelsPerBlock = kThreads / kGroups;
+
+// A thread visits its own channels in increasing order.
+__device__ __forceinline__ void update_local(
+    float value, int channel, float& best, int& index)
+{
+    if (!(best <= value) && !isnan(best)) {
+        best = value;
+        index = channel;
+    }
+}
+
+// Different threads visit interleaved channels, so their merge must
+// consider the index explicitly, even in inference.
+__device__ __forceinline__ bool wins_merge(
+    float value, int channel, float best, int index)
+{
+    if (isnan(value)) {
+        return !isnan(best) || channel < index;
+    }
+    return value < best || (value == best && channel < index);
+}
+
+template <int V>
+__device__ __forceinline__ void consume(
+    const float* __restrict__ pixel,
+    const float* __restrict__ bias,
+    int c,
+    float& best,
+    int& index)
+{
+    if constexpr (V == 4) {
+        const float4 v = *reinterpret_cast<const float4*>(pixel + c);
+        update_local(v.x + bias[c],     c,     best, index);
+        update_local(v.y + bias[c + 1], c + 1, best, index);
+        update_local(v.z + bias[c + 2], c + 2, best, index);
+        update_local(v.w + bias[c + 3], c + 3, best, index);
+    } else {
+        update_local(pixel[c] + bias[c], c, best, index);
+    }
+}
+
+template <int V, bool Save, bool Fixed64>
+__global__ void epilogue_nhwc_kernel(
+    const float* __restrict__ z,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first_tanh,
+    int* __restrict__ argmin,
+    int channels,
+    int64_t pixels)
+{
+    const int t = threadIdx.x;
+    const int group = t % kGroups;
+    const int64_t p =
+        static_cast<int64_t>(blockIdx.x) * kPixelsPerBlock + t / kGroups;
+    const bool active = p < pixels;
+
+    __shared__ float partial[kThreads];
+    __shared__ int partial_index[kThreads];
+
+    float best = CUDART_INF_F;
+    const int c0 = group * V;
+    // Starting at the first real channel handles all-+inf input.
+    // An empty group uses a sentinel larger than any real channel.
+    int index = c0 < channels ? c0 : channels;
+
+    if (active) {
+        const int stride = Fixed64 ? 64 : channels;
+        const float* pixel = z + p * stride;
+
+        if constexpr (Fixed64) {
+            static_assert(V == 4, "the 64-channel path expects float4");
+            #pragma unroll
+            for (int c = c0, i = 0; i < 4; ++i, c += kGroups * V) {
+                consume<V>(pixel, bias, c, best, index);
+            }
+        } else {
+            for (int64_t c = c0; c < channels; c += kGroups * V) {
+                consume<V>(pixel, bias, static_cast<int>(c), best, index);
+            }
+        }
+
+        if (group != 0) {
+            partial[t] = best;
+            partial_index[t] = index;
+        }
+    }
+
+    __syncthreads();
+
+    if (active && group == 0) {
+        #pragma unroll
+        for (int g = 1; g < kGroups; ++g) {
+            const float value = partial[t + g];
+            const int channel = partial_index[t + g];
+            if (wins_merge(value, channel, best, index)) {
+                best = value;
+                index = channel;
+            }
+        }
+
+        const float first = tanhf(best);
+        out[p] = tanhf(first);
+        if constexpr (Save) {
+            first_tanh[p] = first;
+            argmin[p] = index;
+        }
+    }
+}
+
+template <bool Save>
+void launch(
+    const torch::Tensor& z,
+    const torch::Tensor& bias,
+    torch::Tensor& out,
+    torch::Tensor& first,
+    torch::Tensor& indices,
+    cudaStream_t stream)
+{
+    const int channels = static_cast<int>(z.size(1));
+    const int64_t pixels = out.numel();
+    const int64_t blocks = 1 + (pixels - 1) / kPixelsPerBlock;
+    TORCH_CHECK(blocks <= std::numeric_limits<int>::max(),
+                "epilogue grid is too large");
+
+    const float* src = z.data_ptr<float>();
+    const float* b = bias.data_ptr<float>();
+    float* dst = out.data_ptr<float>();
+    float* first_ptr = nullptr;
+    int* index_ptr = nullptr;
+    if constexpr (Save) {
+        first_ptr = first.data_ptr<float>();
+        index_ptr = indices.data_ptr<int>();
+    }
+
+    const auto grid = static_cast<unsigned int>(blocks);
+    const bool vectorized = channels % 4 == 0 &&
+        reinterpret_cast<std::uintptr_t>(src) % 16 == 0;
+
+    if (vectorized && channels == 64) {
+        epilogue_nhwc_kernel<4, Save, true>
+            <<<grid, kThreads, 0, stream>>>(
+                src, b, dst, first_ptr, index_ptr, channels, pixels);
+    } else if (vectorized) {
+        epilogue_nhwc_kernel<4, Save, false>
+            <<<grid, kThreads, 0, stream>>>(
+                src, b, dst, first_ptr, index_ptr, channels, pixels);
+    } else {
+        epilogue_nhwc_kernel<1, Save, false>
+            <<<grid, kThreads, 0, stream>>>(
+                src, b, dst, first_ptr, index_ptr, channels, pixels);
+    }
+}
+
+}  // namespace
+
+std::vector<torch::Tensor> fused_epilogue_nhwc(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux)
+{
+    TORCH_CHECK(z.is_cuda() && bias.device() == z.device(),
+                "expected z and bias on the same CUDA device");
+    TORCH_CHECK(z.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat,
+                "the fused epilogue expects FP32 tensors");
+    TORCH_CHECK(z.dim() == 4 && bias.dim() == 1 &&
+                z.size(1) > 0 && bias.size(0) == z.size(1) &&
+                z.size(1) <= std::numeric_limits<int>::max(),
+                "invalid convolution output or channel bias shape");
+    TORCH_CHECK(z.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+                bias.is_contiguous(),
+                "expected channels-last output and contiguous bias");
+
+    const c10::cuda::CUDAGuard guard(z.device());
+    auto out = torch::empty(
+        {z.size(0), 1, z.size(2), z.size(3)}, z.options());
+
+    torch::Tensor first, indices;
+    if (save_aux) {
+        first = torch::empty_like(out);
+        indices = torch::empty(out.sizes(), out.options().dtype(at::kInt));
+    }
+
+    if (out.numel() != 0) {
+        const auto stream =
+            c10::cuda::getCurrentCUDAStream(z.get_device()).stream();
+        if (save_aux) {
+            launch<true>(z, bias, out, first, indices, stream);
+        } else {
+            launch<false>(z, bias, out, first, indices, stream);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    if (save_aux) return {out, first, indices};
+    return {out};
+}
+"""
+
+
+_EXT = load_inline(
+    name="conv_bias_min_tanh2_nhwc_phase3",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["fused_epilogue_nhwc"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class _FusedEpilogueNHWC(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, z, bias):
+        out, first, indices = _EXT.fused_epilogue_nhwc(z, bias, True)
+        ctx.save_for_backward(out, first, indices)
+        ctx.conv_shape = z.shape
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        out, first, indices = ctx.saved_tensors
+        grad_min = grad_out * (1 - out.square()) * (1 - first.square())
+
+        grad_z = torch.empty(
+            ctx.conv_shape,
+            dtype=grad_min.dtype,
+            device=grad_min.device,
+            memory_format=torch.channels_last,
+        ).zero_()
+        grad_z.scatter_(1, indices.to(torch.long), grad_min)
+        grad_bias = grad_z.sum(dim=(0, 2, 3)) if ctx.needs_input_grad[1] else None
+        return grad_z if ctx.needs_input_grad[0] else None, grad_bias
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels, out_channels, kernel_size
+        ).to(memory_format=torch.channels_last)
+
+    def forward(self, x):
+        conv = self.conv
+        x = x.contiguous(memory_format=torch.channels_last)
+        z = F.conv2d(
+            x, conv.weight, None,
+            conv.stride, conv.padding, conv.dilation, conv.groups,
+        )
+        # A no-op when cuDNN already returns channels-last storage.
+        z = z.contiguous(memory_format=torch.channels_last)
+        bias = conv.bias.contiguous()
+
+        if torch.is_grad_enabled() and (z.requires_grad or bias.requires_grad):
+            return _FusedEpilogueNHWC.apply(z, bias)
+        return _EXT.fused_epilogue_nhwc(z, bias, False)[0]
+```
+
+For validation, compare the full model against the original with identical weights and cuDNN precision settings. Also compare the two epilogues on the **same** convolution output stored in their respective layouts. That isolates tie and NaN handling from cuDNN accumulation differences, which can change the winning channel when two values are nearly equal.

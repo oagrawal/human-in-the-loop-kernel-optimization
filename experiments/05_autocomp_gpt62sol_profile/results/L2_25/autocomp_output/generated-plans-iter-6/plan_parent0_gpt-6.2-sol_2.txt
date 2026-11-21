@@ -1,0 +1,118 @@
+## Phase 6 plan: apply optimization #11 — coalesce the Tensor Core activation loads
+
+Target `tensor_conv<false>`, which accounts for essentially all of the measured GPU time. Leave filter packing alone: the profile shows no meaningful time to recover there.
+
+The current activation layout stores TF32 high and residual values in separate shared arrays. For each `s, half` step, a warp loads four scalar words for each of `h0`, `l0`, `h1`, and `l1`. Those scalar loads are already bank-conflict-free; the opportunity is to **issue fewer shared-memory load instructions**, not to fix an existing bank conflict.
+
+Replace the two shared arrays with one `uint4` array. Each entry holds the high and residual values for positions `x` and `x + 8`. Lay out the entries so that eight consecutive lanes read eight consecutive `uint4`s: 128 bytes covering all 32 shared-memory banks once. That replaces the 16 source-level scalar activation loads per step with **four 128-bit loads**, without changing the values fed into any MMA. Shared memory also drops from **30 KiB to 25 KiB per block**, despite duplicating the two overlapping columns in the packed layout.
+
+### Changes to the supplied Python file
+
+Make these edits inside its existing `_CUDA` string. Keep `ModelNew`, the C++ binding, the launch dispatch, and the backward implementation unchanged.
+
+**1. Replace `kPitch`, `kStageLines`, and `kSecondRowOffset` with:**
+
+```cpp
+// A group contains four input channels. For each channel it holds
+// ten pairs (x, x + 8): x = 0..9 covers quad + s for all 3 taps.
+// Layout: [input y][channel group][x pair][channel within group].
+constexpr int kAGroupsPerRow = 4;
+constexpr int kAPairs = 10;
+constexpr int kAGroupStride = kAPairs * 4;  // uint4 entries
+constexpr int kStageGroups = (kTileY + 2) * kAGroupsPerRow;
+constexpr int kSecondRowOffset = kWarps * kAGroupsPerRow * kAGroupStride;
+```
+
+**2. Keep `AFrag` and replace the existing `load_a` helper with these helpers**, inside the same architecture guard:
+
+```cpp
+struct AHiLo {
+    AFrag hi;
+    AFrag lo;
+};
+
+__device__ __forceinline__ uint4 pack_a_pair(
+    const float* image, int iy, int ix, int ih, int iw) {
+    float v0 = 0.0f;
+    float v1 = 0.0f;
+    if (iy < ih) {
+        const float* row = image + int64_t(iy) * iw;
+        if (ix < iw)     v0 = row[ix];
+        if (ix + 8 < iw) v1 = row[ix + 8];
+    }
+
+    const unsigned h0 = to_tf32(v0);
+    const unsigned h1 = to_tf32(v1);
+    return make_uint4(h0, h1, residual(v0, h0), residual(v1, h1));
+}
+
+__device__ __forceinline__ uint4 load_a_vec(const uint4* p) {
+    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    uint4 v;
+    asm volatile(
+        "ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "r"(addr)
+        : "memory");
+    return v;
+}
+
+__device__ __forceinline__ AHiLo load_a(const uint4* sh, int a) {
+    const uint4 p = load_a_vec(sh + a);
+    const uint4 q = load_a_vec(sh + a + kAGroupStride);  // channels + 4
+    return {{p.x, p.y, q.x, q.y}, {p.z, p.w, q.z, q.w}};
+}
+```
+
+**3. In `tensor_conv`, use `__shared__ uint4 sh_a[kStageGroups * kAGroupStride];` in place of `sh_hi` and `sh_lo`.** Replace the old staging loop with the following, keeping the single block barrier before the output-row checks:
+
+```cpp
+for (int group = warp; group < kStageGroups; group += kWarps) {
+    const int iy = by + group / kAGroupsPerRow;
+    const int ic = 4 * (group % kAGroupsPerRow) + sub;
+    const float* image = x + (int64_t(n) * 16 + ic) * g.ih * g.iw;
+    uint4* dst = sh_a + group * kAGroupStride;
+
+    // All lanes store pairs 0..7. The first eight lanes also store
+    // pairs 8..9, which are needed for the rightmost filter taps.
+    dst[lane] = pack_a_pair(image, iy, bx + quad, g.ih, g.iw);
+    if (lane < 8) {
+        dst[32 + lane] = pack_a_pair(image, iy, bx + quad + 8, g.ih, g.iw);
+    }
+}
+__syncthreads();
+```
+
+**4. Change only the activation indexing and operands in the MMA loop.** In the `r` loop, set:
+
+```cpp
+const int a_row = (warp + r) * kAGroupsPerRow * kAGroupStride
+                + 4 * quad + sub;
+```
+
+In the `half` loop, replace the four old fragment loads with:
+
+```cpp
+const int a0 = a_row + 4 * s + half * 2 * kAGroupStride;
+const AHiLo a_first = load_a(sh_a, a0);
+const AHiLo a_second = load_a(sh_a, a0 + kSecondRowOffset);
+```
+
+Use the same six MMA updates, in the same order:
+
+```cpp
+mma(main0[j], a_first.hi,  b.x, b.y);
+mma(main1[j], a_second.hi, b.x, b.y);
+mma(corr0[j], a_first.hi,  b.z, b.w);
+mma(corr1[j], a_second.hi, b.z, b.w);
+mma(corr0[j], a_first.lo,  b.x, b.y);
+mma(corr1[j], a_second.lo, b.x, b.y);
+```
+
+Give the extension a new `load_inline` name, such as `fused_a100_conv_min_tanh_vec128_a`, to distinguish the build from the baseline. The result stays in one Python file and still launches the custom `tensor_conv` kernel; it adds no fallback path.
+
+### Validate on the A100
+
+Compare directly against the supplied version on tile boundaries, partial tiles, and the benchmark shape `(128, 16, 256, 256)`. Check output values and saved winner indices: the activation bits, MMA order, and reduction are unchanged, so they should match bitwise. Run the existing gradient checks as well.
+
+Then verify `LDS.128` in the activation loop and compare PTXAS register and spill counts. Time both `tensor_conv<false>` and the full forward against the **4.83 ms** and **5.13 ms** baselines, respectively. The expected gain is lower shared-load instruction pressure; the logical activation bytes consumed by the MMA loop are unchanged, so the timing improvement needs to be measured rather than inferred from the fourfold instruction reduction.

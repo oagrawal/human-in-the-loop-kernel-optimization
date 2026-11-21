@@ -1,0 +1,92 @@
+**Select optimization #6: vectorize the shared-memory activation accesses in `tensor_conv`.** On the A100, this kernel accounts for essentially all of the measured GPU time: 5.45 ms per forward. Each of its 18 K iterations currently loads eight 32-bit activation operands per lane from shared memory. Pack those operands so the warp can fetch them with **two 128-bit loads instead of eight 32-bit loads**, without changing the MMA instructions or their accumulation order.
+
+Keep all changes in the existing Python file’s `_CUDA` string. The `load_inline` call, filter packing kernel, launch configuration, and `ModelNew` interface stay unchanged. No fallback is added.
+
+### 1. Stage channel pairs as `uint4`
+
+Replace `kPitch` and `kStageLines` with:
+
+```cpp
+constexpr int kPitch = kTileX + 2;            // 18 uint4 entries per line
+constexpr int kStageLines = (kTileY + 2) * 8; // 8 channel pairs per input row
+```
+
+Inside `tensor_conv`, replace `sh_hi` and `sh_lo` with:
+
+```cpp
+__shared__ uint4 sh_a[kStageLines * kPitch];
+```
+
+Keep the existing thread and block index calculations. Replace the staging loop, leaving the following `__syncthreads()` in place:
+
+```cpp
+if (lane < kTileX + 2) {
+    const int ix = bx + lane;
+    const int64_t channel_stride = int64_t(g.ih) * g.iw;
+
+    for (int line = warp; line < kStageLines; line += kWarps) {
+        const int iy = by + (line >> 3);
+        const int pair = line & 7;
+        const int ic = (pair & 3) + ((pair & 4) << 1);
+
+        float v0 = 0.0f;
+        float v1 = 0.0f;
+        if (iy < g.ih && ix < g.iw) {
+            const int64_t i =
+                (int64_t(n) * 16 + ic) * channel_stride +
+                int64_t(iy) * g.iw + ix;
+            v0 = x[i];
+            v1 = x[i + 4 * channel_stride];
+        }
+
+        const unsigned h0 = to_tf32(v0);
+        const unsigned h1 = to_tf32(v1);
+        sh_a[line * kPitch + lane] =
+            make_uint4(h0, h1, residual(v0, h0), residual(v1, h1));
+    }
+}
+__syncthreads();
+```
+
+The channel pairs are `(0,4)` through `(3,7)` and `(8,12)` through `(11,15)`. These are the pairs each MMA lane already consumes. Both global loads still access adjacent spatial positions across lanes. The shared allocation drops from 18 KiB to 13.5 KiB because the packed layout needs no unused columns.
+
+### 2. Load two vectors per K iteration
+
+Add this helper next to `mma`, under the same architecture guard. The explicit PTX prevents the compiler from scalarizing the shared load:
+
+```cpp
+__device__ __forceinline__ uint4 load_shared_u4(const uint4* p) {
+    const unsigned addr =
+        static_cast<unsigned>(__cvta_generic_to_shared(p));
+    uint4 v;
+    asm volatile(
+        "ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "r"(addr)
+        : "memory");
+    return v;
+}
+```
+
+In the K loop, keep the existing `tap`, `r`, and `s` calculations. Replace the scalar activation loads and the MMA operand mapping with:
+
+```cpp
+const int line = (warp + r) * 8 + (k & 1) * 4 + sub;
+const int a = line * kPitch + p0 + s;
+const uint4 left  = load_shared_u4(sh_a + a);
+const uint4 right = load_shared_u4(sh_a + a + 8);
+
+#pragma unroll
+for (int j = 0; j < kNTiles; ++j) {
+    const uint4 b = __ldg(packed + (k * kNTiles + j) * 32 + lane);
+    mma(main[j], left.x, right.x, left.y, right.y, b.x, b.y);
+    mma(corr[j], left.x, right.x, left.y, right.y, b.z, b.w);
+    mma(corr[j], left.z, right.z, left.w, right.w, b.x, b.y);
+}
+```
+
+The 18-entry pitch is chosen for the vector access: advancing one channel pair moves the starting bank by `18 * 4 % 32 = 8`. Within each eight-lane group of a 128-bit load, the four `sub` values and two adjacent `quad` values therefore cover disjoint four-bank spans. The hot loop fetches the **same bytes** but issues **108 fewer shared-load instructions per active warp per tile**. The expected gain is lower instruction-issue pressure, not lower shared-memory bandwidth demand.
+
+### Validate on the A100
+
+Run the existing full-tile, partial-tile, `1×1`, and gradient checks. Also compare the revised kernel directly with the supplied kernel: the TF32 conversions and MMA order are unchanged, so finite outputs and saved winners should match bitwise. Check the SM80 SASS for two `LDS.128` instructions per K iteration and verify that the change introduces no register spills. Finally, rerun the existing end-to-end CUDA-event benchmark at `128×16×256×256`, including filter packing, against the **5.65 ms** baseline. The instruction-count reduction is concrete; the latency improvement needs measurement.

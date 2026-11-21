@@ -1,0 +1,71 @@
+**Phase 5 — Optimization #14: Vectorize the shared-memory loads that feed the Tensor Cores.**
+
+The profiler puts essentially all forward GPU time in `tensor_conv`, so leave `pack_filters` alone. In each `(panel, k)` iteration, a lane loads 16 activation words from shared memory: four fragment words for each of two output rows, in both high and residual precision. Those words come from two separate arrays and are expressed as scalar loads. Pack them so the same iteration can fetch them with **four 128-bit shared-memory loads**, without changing the MMA instructions or their accumulation order.
+
+### 1. Pack the activation data in the order the warp consumes it
+
+In the existing `_CUDA` string, replace `kPitch = 24` with the following. Keep `kSecondRowOffset` expressed in terms of `kPitch`; it now counts `uint4` records rather than scalar words.
+
+```cpp
+constexpr int kAPairs = kTileX + 2 - 8;  // 10 possible starting columns
+constexpr int kPitch = kAPairs;         // uint4 records per staged line
+```
+
+Inside `tensor_conv`, replace both shared arrays and the staging loop with the following, retaining the existing warp, lane, and block-coordinate declarations:
+
+```cpp
+__shared__ uint4 sh_a[kStageLines * kPitch];
+
+// Place this after the existing warp, lane, n, by, and bx declarations.
+if (lane < kTileX + 2) {
+    constexpr unsigned kStageMask = (1u << (kTileX + 2)) - 1u;
+    const int ix = bx + lane;
+
+    for (int line = warp; line < kStageLines; line += kWarps) {
+        const int iy = by + (line >> 4);
+        const int ic = line & 15;
+        float v = 0.0f;
+        if (iy < g.ih && ix < g.iw) {
+            v = x[((int64_t(n) * 16 + ic) * g.ih + iy) * g.iw + ix];
+        }
+
+        const unsigned hi = to_tf32(v);
+        const unsigned lo = residual(v, hi);
+        const unsigned hi8 = __shfl_down_sync(kStageMask, hi, 8);
+        const unsigned lo8 = __shfl_down_sync(kStageMask, lo, 8);
+
+        // Only lanes 0–9 consume the shuffle results; their source lanes
+        // are 8–17, all of which participate in both shuffles.
+        if (lane < kAPairs) {
+            sh_a[line * kPitch + lane] = make_uint4(hi, hi8, lo, lo8);
+        }
+    }
+}
+__syncthreads();
+```
+
+The shuffles pair columns `x` and `x + 8` without reloading overlapping input elements. The new layout uses **25 KiB per block instead of 30 KiB**. The pitch of 10 also suits the consumer’s lane mapping: within each eight-lane group, `quad` takes two consecutive values and `sub` takes four. The record index modulo eight advances by two for each `sub`, so the eight lanes address distinct four-bank groups in a 128-bit shared-load transaction.
+
+### 2. Load both precision fragments together
+
+Replace the existing `load_a` helper, keeping `AFrag` and the MMA helpers:
+
+```cpp
+struct SplitA {
+    AFrag hi, lo;
+};
+
+__device__ __forceinline__ SplitA load_split_a(const uint4* sh, int a) {
+    const uint4 v = sh[a];
+    const uint4 u = sh[a + 4 * kPitch];
+    return {{v.x, v.y, u.x, u.y}, {v.z, v.w, u.z, u.w}};
+}
+```
+
+Keep the existing `a0` and `a1` formulas. Replace the four fragment loads with `load_split_a(sh_a, a0)` and `load_split_a(sh_a, a1)`. In the six existing `mma` calls, use each row’s `.hi` and `.lo` in place of its old high and residual fragments. **Keep the calls in their current order.** No changes are needed to filter packing, the reductions, autograd, dispatch, or the Python interface. All edits stay in the same Python file, and `ModelNew` still invokes the custom kernels compiled by `load_inline`.
+
+### 3. Verify the change on the A100
+
+- **Check SASS before benchmarking.** Confirm that the fragment loads emit `LDS.128`, not scalar loads. If CUDA 13 scalarizes the typed loads, make the two record loads explicit with `ld.shared.v4.b32` in the helper. Compare the `ptxas` register and spill reports as well.
+- **Compare against the current kernel.** The packed records contain the same TF32 words and the arithmetic order is unchanged, so check bitwise equality for finite outputs and exact equality for saved winners. Include partial tiles, ties, and non-finite cases, then run the existing gradient checks.
+- **Measure both kernel and whole-forward latency** on `128×16×256×256` using the existing harness. The trade-off is two staging shuffles per input line for fewer shared-load instructions in the repeated MMA loop. The shared data volume consumed by the MMAs is unchanged, so the speedup should come from reduced instruction issue, not from a claimed 4× bandwidth improvement.

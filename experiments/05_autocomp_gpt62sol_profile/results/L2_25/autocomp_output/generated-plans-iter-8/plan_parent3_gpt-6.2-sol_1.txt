@@ -1,0 +1,62 @@
+**Apply optimization 7: reuse activation fragments across neighboring output rows.** The kernel already stages each input tile in shared memory, but each warp reloads its activation fragments for all nine taps of both output rows. In the profile, `tensor_split16<false>` accounts for essentially all GPU time, so leave `pack_split16` alone.
+
+### Change the warp’s row assignment
+
+Today, warp `w` computes output rows `by + w` and `by + w + 4`. Their three-row input windows do not overlap. Instead, assign it rows `by + 2*w` and `by + 2*w + 1`. The second output’s input fragment at filter row `r` is then the first output’s input fragment at filter row `r + 1`, at the same filter column `s`. Keep that fragment in registers rather than loading it again.
+
+This reduces the activation loads from **18 to 12 high/residual fragment pairs per warp per channel panel**. Each packed weight load still serves both output rows. The CTA still produces an 8×16 tile with four warps, and the shared-memory layout, staging barrier, and MMA count stay unchanged.
+
+### Edits inside the existing Python file
+
+In `_CUDA`, change the row assignment in `tensor_split16` and remove `second_row`:
+
+```cpp
+const int oy0 = by + 2 * warp;
+const int oy1 = oy0 + 1;
+if (oy0 >= g.oh) return;  // Warp-uniform.
+```
+
+Inside the existing `panel` loop, replace the tap loops with the following. Keep the accumulator declarations and the bias/min updates around this block unchanged.
+
+```cpp
+// Hold the second output row's fragments for use by the first output
+// row at the next filter row. Full unrolling makes each slot static.
+Frag carry_hi[3], carry_lo[3];
+
+#pragma unroll
+for (int r = 0; r < 3; ++r) {
+    const int arow = (2 * warp + r) * kRowWords + sub * kPitch + quad;
+    const uint4* brow = packed + ((r * 3 * kNTiles + panel) * 32 + lane);
+
+    #pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        const int a = arow + s;
+        const Frag h0 = (r == 0) ? load_frag(sh_hi + a) : carry_hi[s];
+        const Frag l0 = (r == 0) ? load_frag(sh_lo + a) : carry_lo[s];
+        const Frag h1 = load_frag(sh_hi + a + kRowWords);
+        const Frag l1 = load_frag(sh_lo + a + kRowWords);
+
+        #pragma unroll
+        for (int j = 0; j < kPanel; ++j) {
+            const uint4 b = __ldg(brow + (s * kNTiles + j) * 32);
+            mma16(hi0[j], h0, b.x, b.y);
+            mma16(hi1[j], h1, b.x, b.y);
+            mma16(cross0[j], h0, b.z, b.w);
+            mma16(cross1[j], h1, b.z, b.w);
+            mma16(cross0[j], l0, b.x, b.y);
+            mma16(cross1[j], l1, b.x, b.y);
+        }
+
+        if (r != 2) {
+            carry_hi[s] = h1;
+            carry_lo[s] = l1;
+        }
+    }
+}
+```
+
+In the output write block, change the second row’s offset to `const int64_t i1 = i0 + g.ow;`. Retain the existing `oy1 < g.oh` and column guards. No changes are needed to `ModelNew`, the extension interface, or the existing paths for unsupported geometry and out-of-range operands. No new fallback is added.
+
+### Verify on the A100
+
+Each output sees the same operands in the same tap and MMA accumulation order, so check **bitwise equality against the old kernel** for outputs and saved winners, including odd output heights and partial right-edge tiles. Then use the existing timing harness and `CONV_MIN_PTXAS_REPORT=1` to compare versions. The tradeoff is register pressure: the carried fragments extend live ranges. Confirm that the compiler keeps them in registers without spills and that the shared-load reduction translates into lower kernel time; the one-third reduction in fragment loads is not a one-third latency prediction.

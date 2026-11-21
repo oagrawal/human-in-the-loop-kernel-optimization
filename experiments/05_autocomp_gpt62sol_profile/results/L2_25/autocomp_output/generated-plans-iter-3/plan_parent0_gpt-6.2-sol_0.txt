@@ -1,0 +1,323 @@
+## Selected optimization: #10 — use Winograd convolution for the 3×3 fast path
+
+The profile points to `tiled_forward`, not weight packing. The current kernel issues three TF32 MMA instructions per product to preserve FP32-like accuracy, then applies those products at all nine filter taps. **Winograd \(F(2\times2,3\times3)\) computes four output positions using 16 transformed products instead of 36 spatial products.** That cuts the nominal Tensor Core work by **2.25×** before accounting for transform costs. It does not imply a 2.25× end-to-end speedup.
+
+Replace the existing tiled kernel and its packer, but keep the three-product TF32 arithmetic, the fused epilogue, and the backward implementation. The replacement below uses a 2×32 output tile: four warps each own 16 output channels, and each warp processes 16 Winograd tiles. It accumulates all input channels for one transform coordinate at a time, then applies the inverse transform in registers. No transformed convolution output is written to global memory.
+
+The code below is a **source patch for the existing single Python file**. Apply the replacements before `load_inline`; leave `_CPP`, the public `fused_forward`, `make_conv_grad`, and `ModelNew` unchanged. The previous nine-tap Tensor Core kernel is removed, not retained as a fallback. The existing direct FP32 path still handles unsupported geometries and repairs nonfinite results, as it did before.
+
+### 1. Replace the tiled constants
+
+Keep `kThreads = 256` for the existing direct, packing, and backward launches. Replace the other tiled constants with:
+
+```cpp
+constexpr int kIn = 16;
+constexpr int kOut = 64;
+constexpr int kWinThreads = 128;
+constexpr int kPairs = 16;                  // 16 two-column Winograd tiles
+constexpr int kTileWidth = 2 * kPairs;
+constexpr int kTransforms = 16;
+constexpr int kPacked = kTransforms * kIn * kOut;
+
+constexpr int kRawRow = kTileWidth + 2;     // 32 output columns + 2 halo
+constexpr int kRawChannel = 4 * kRawRow + 1;
+constexpr int kSpatialPitch = 36;          // in float2 units, per OC
+```
+
+Keep `to_tf32`, `split`, and the existing `mma` helper. Remove `pack_weights`, `SharedTile`, and `tiled_forward`. Insert the following CUDA code **after `mma`**, inside the existing anonymous namespace:
+
+```cpp
+// One row of G for F(2,3). Applying this in both dimensions gives GgG^T.
+__device__ __forceinline__ float filter_transform(
+    float a, float b, float c, int t) {
+    if (t == 0) return a;
+    if (t == 3) return c;
+    return 0.5f * ((a + c) + (t == 1 ? b : -b));
+}
+
+__global__ void pack_winograd_weights(const float* weight, uint2* packed) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kPacked) return;
+
+    // Same MMA A-fragment layout as before, indexed by (u,v) instead of tap.
+    const int lane = i & 31;
+    const int reg = (i >> 5) & 3;
+    const int oc_group = (i >> 7) & 3;
+    const int k_group = (i >> 9) & 1;
+    const int t = i >> 10;
+    const int u = t >> 2;
+    const int v = t & 3;
+    const int oc = 16 * oc_group + (lane >> 2) + 8 * (reg & 1);
+    const int ic = 8 * k_group + (lane & 3) + 4 * (reg >> 1);
+    const float* w = weight + (oc * kIn + ic) * 9;
+
+    const float a = filter_transform(w[0], w[3], w[6], u);
+    const float b = filter_transform(w[1], w[4], w[7], u);
+    const float c = filter_transform(w[2], w[5], w[8], u);
+    packed[i] = split(filter_transform(a, b, c, v));
+}
+
+__device__ __forceinline__ float4 add4(float4 a, float4 b) {
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+__device__ __forceinline__ float4 sub4(float4 a, float4 b) {
+    return make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w);
+}
+
+__device__ __forceinline__ float4 input_transform(
+    float a, float b, float c, float d) {
+    return make_float4(a - c, b + c, c - b, b - d);
+}
+
+__device__ __forceinline__ void store_input_transform(
+    uint2* dst, int u, int ic, int p, float4 v) {
+    // Four K lanes access distinct shared-memory banks in the MMA layout.
+    dst += ((4 * u) * kIn + ic) * kPairs + (p ^ ((ic & 3) << 2));
+    constexpr int pitch = kIn * kPairs;
+    dst[0 * pitch] = split(v.x);
+    dst[1 * pitch] = split(v.y);
+    dst[2 * pitch] = split(v.z);
+    dst[3 * pitch] = split(v.w);
+}
+
+struct Fragments {
+    float4 f[2];
+};
+
+__device__ __forceinline__ Fragments add_frag(Fragments a, Fragments b) {
+    return Fragments{{add4(a.f[0], b.f[0]), add4(a.f[1], b.f[1])}};
+}
+
+__device__ __forceinline__ Fragments sub_frag(Fragments a, Fragments b) {
+    return Fragments{{sub4(a.f[0], b.f[0]), sub4(a.f[1], b.f[1])}};
+}
+
+__device__ __forceinline__ Fragments winograd_product(
+    const uint2* packed, const uint2* in, int t, int warp, int lane) {
+    const int lk = lane & 3;
+    const int lg = lane >> 2;
+    const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
+    Fragments hi{{zero, zero}};
+    Fragments correction{{zero, zero}};
+
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const uint2* a = packed + t * 1024 + k * 512 + warp * 128 + lane;
+        const uint2 a0 = __ldg(a);
+        const uint2 a1 = __ldg(a + 32);
+        const uint2 a2 = __ldg(a + 64);
+        const uint2 a3 = __ldg(a + 96);
+        const uint2* b = in + (t * kIn + 8 * k + lk) * kPairs;
+
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int p = (8 * j + lg) ^ (lk << 2);
+            const uint2 b0 = b[p];
+            const uint2 b1 = b[p + 4 * kPairs];
+            mma(hi.f[j], a0.x, a1.x, a2.x, a3.x, b0.x, b1.x);
+            mma(correction.f[j], a0.y, a1.y, a2.y, a3.y, b0.x, b1.x);
+            mma(correction.f[j], a0.x, a1.x, a2.x, a3.x, b0.y, b1.y);
+        }
+    }
+    return add_frag(hi, correction);
+}
+
+struct WinogradInput {
+    float raw[kIn * kRawChannel];
+    uint2 transformed[kTransforms * kIn * kPairs];
+};
+
+union WinogradShared {
+    WinogradInput input;
+    float2 spatial[kOut * kSpatialPitch];
+};
+
+__device__ __forceinline__ void store_spatial_row(
+    float2* spatial, Fragments left, Fragments right,
+    int oc, int lane_k, int row) {
+    // For each output row, the first eight float2s hold even columns
+    // and the next eight hold odd columns. A float2 spans two Winograd tiles.
+    const int base = oc * kSpatialPitch + row * 16 + lane_k;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float4 l = left.f[j];
+        const float4 r = right.f[j];
+        const int p = base + 4 * j;
+        spatial[p] = make_float2(l.x, l.y);
+        spatial[p + 8] = make_float2(r.x, r.y);
+        spatial[p + 8 * kSpatialPitch] = make_float2(l.z, l.w);
+        spatial[p + 8 * kSpatialPitch + 8] = make_float2(r.z, r.w);
+    }
+}
+
+template <bool Save>
+__global__ __launch_bounds__(kWinThreads) void winograd_forward(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const uint2* __restrict__ packed,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    const __grid_constant__ Geometry g) {
+    __shared__ WinogradShared shared;
+    __shared__ float shared_bias[kOut];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n = blockIdx.z;
+    const int64_t r0 = int64_t(blockIdx.y) * 2;
+    const int64_t s0 = int64_t(blockIdx.x) * kTileWidth;
+    const int64_t plane = g.h * g.w;
+
+    if (tid < kOut) shared_bias[tid] = bias[tid];
+
+    // Each warp stages one of the four input rows. Load the halo separately.
+    float* raw = shared.input.raw;
+    const bool valid = r0 + warp < g.h && s0 + lane < g.w;
+    #pragma unroll 4
+    for (int ic = 0; ic < kIn; ++ic) {
+        float value = 0.f;
+        if (valid) {
+            value = x[(int64_t(n) * kIn + ic) * plane +
+                      (r0 + warp) * g.w + s0 + lane];
+        }
+        raw[ic * kRawChannel + warp * kRawRow + lane] = value;
+    }
+    const int halo_ic = lane >> 1;
+    const int halo_col = kTileWidth + (lane & 1);
+    float halo = 0.f;
+    if (r0 + warp < g.h && s0 + halo_col < g.w) {
+        halo = x[(int64_t(n) * kIn + halo_ic) * plane +
+                 (r0 + warp) * g.w + s0 + halo_col];
+    }
+    raw[halo_ic * kRawChannel + warp * kRawRow + halo_col] = halo;
+    __syncthreads();
+
+    // B^T d B, with a horizontal transform followed by a vertical one.
+    const int p = tid & (kPairs - 1);
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int ic = (tid >> 4) + 8 * j;
+        const float* src = raw + ic * kRawChannel + 2 * p;
+        float4 h[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float* row = src + i * kRawRow;
+            h[i] = input_transform(row[0], row[1], row[2], row[3]);
+        }
+        uint2* dst = shared.input.transformed;
+        store_input_transform(dst, 0, ic, p, sub4(h[0], h[2]));
+        store_input_transform(dst, 1, ic, p, add4(h[1], h[2]));
+        store_input_transform(dst, 2, ic, p, sub4(h[2], h[1]));
+        store_input_transform(dst, 3, ic, p, sub4(h[1], h[3]));
+    }
+    __syncthreads();
+
+    // A^T M A. Finish the horizontal inverse for each u, then accumulate
+    // it vertically. Do not keep 16 transform components live in registers.
+    const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
+    Fragments top_l{{zero, zero}}, top_r{{zero, zero}};
+    Fragments bot_l{{zero, zero}}, bot_r{{zero, zero}};
+    #pragma unroll 1
+    for (int u = 0; u < 4; ++u) {
+        const uint2* in = shared.input.transformed;
+        const int t = 4 * u;
+        const auto m0 = winograd_product(packed, in, t,     warp, lane);
+        const auto m1 = winograd_product(packed, in, t + 1, warp, lane);
+        const auto m2 = winograd_product(packed, in, t + 2, warp, lane);
+        const auto l = add_frag(add_frag(m0, m1), m2);
+        const auto m3 = winograd_product(packed, in, t + 3, warp, lane);
+        const auto r = sub_frag(sub_frag(m1, m2), m3);
+
+        if (u == 0) {
+            top_l = l;
+            top_r = r;
+        } else if (u == 1) {
+            top_l = add_frag(top_l, l);
+            top_r = add_frag(top_r, r);
+            bot_l = l;
+            bot_r = r;
+        } else if (u == 2) {
+            top_l = add_frag(top_l, l);
+            top_r = add_frag(top_r, r);
+            bot_l = sub_frag(bot_l, l);
+            bot_r = sub_frag(bot_r, r);
+        } else {
+            bot_l = sub_frag(bot_l, l);
+            bot_r = sub_frag(bot_r, r);
+        }
+    }
+
+    // The spatial epilogue reuses the shared-memory input buffer.
+    __syncthreads();
+    const int oc = 16 * warp + (lane >> 2);
+    store_spatial_row(shared.spatial, top_l, top_r, oc, lane & 3, 0);
+    store_spatial_row(shared.spatial, bot_l, bot_r, oc, lane & 3, 1);
+    __syncthreads();
+
+    if (tid < 2 * kTileWidth) {
+        const int local_row = tid / kTileWidth;
+        const int local_col = tid % kTileWidth;
+        const int64_t r = r0 + local_row;
+        const int64_t s = s0 + local_col;
+        if (r < g.oh && s < g.ow) {
+            const int pair = local_col >> 1;
+            const int q = 16 * local_row + 8 * (local_col & 1) + (pair >> 1);
+            MinResult lo{CUDART_INF_F, 0};
+            MinResult high{CUDART_INF_F, 32};
+            unsigned nonfinite = 0;
+
+            #pragma unroll 4
+            for (int c = 0; c < 32; ++c) {
+                const float2 a = shared.spatial[c * kSpatialPitch + q];
+                const float2 b = shared.spatial[(c + 32) * kSpatialPitch + q];
+                const float av = (pair & 1) ? a.y : a.x;
+                const float bv = (pair & 1) ? b.y : b.x;
+                nonfinite |= unsigned(!isfinite(av)) | unsigned(!isfinite(bv));
+                update<Save>(lo, __fadd_rn(av, shared_bias[c]), c);
+                update<Save>(high, __fadd_rn(bv, shared_bias[c + 32]), c + 32);
+            }
+            update<Save>(lo, high.value, high.channel);
+            if (nonfinite) {
+                lo = direct_position<Save>(x, weight, bias, g, n, r, s);
+            }
+            const int64_t dst = (int64_t(n) * g.oh + r) * g.ow + s;
+            finish<Save>(lo, dst, out, first, winners);
+        }
+    }
+}
+```
+
+### 2. Replace the tiled launch in `launch_forward`
+
+Keep the eligibility check and the `if (!tiled)` block. Replace everything after that block through the end of `launch_forward` with:
+
+```cpp
+    // Transform on the current stream every call so parameter edits are visible.
+    auto storage = at::empty({2 * kPacked}, weight.options().dtype(at::kInt));
+    auto* packed = reinterpret_cast<uint2*>(storage.data_ptr<int>());
+    pack_winograd_weights<<<
+        (kPacked + kThreads - 1) / kThreads, kThreads, 0, stream
+    >>>(wp, packed);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    const dim3 grid(
+        static_cast<unsigned>((g.ow + kTileWidth - 1) / kTileWidth),
+        static_cast<unsigned>((g.oh + 1) / 2),
+        static_cast<unsigned>(g.n));
+    winograd_forward<Save><<<grid, kWinThreads, 0, stream>>>(
+        xp, wp, packed, bp, op, fp, ip, g);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+```
+
+Use a new extension name, such as `a100_fused_conv_min_double_tanh_winograd_v1`, in the existing `load_inline` call. The new kernels belong in `_CUDA`, passed as `cuda_sources`; the declarations in `_CPP` do not change.
+
+### Validation for this phase
+
+- Run the existing full-FP32 cuDNN comparison at `rtol=1e-5, atol=2e-6` on the specified A100. Also test odd output sizes, which exercise a partial 2×2 output tile.
+- Check saved winners and first-order gradients on inputs whose two smallest channel values are well separated. Winograd changes the accumulation order, so nearly tied channels can choose different winners even when the forward values agree within tolerance.
+- Time the **complete forward**, including the new weight transform, against the 6.5 ms baseline. Check compiler spill counts as well: the expected benefit comes from issuing fewer MMA instructions, and register spills in the inverse transform could erase it. The 2.25× figure is a work reduction, not a measured latency result.

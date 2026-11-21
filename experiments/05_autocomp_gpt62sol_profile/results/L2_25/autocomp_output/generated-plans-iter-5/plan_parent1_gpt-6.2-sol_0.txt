@@ -1,0 +1,112 @@
+## Phase 5 of 8 — Optimization #3: Increase occupancy by shortening the lifetime of shared-memory data
+
+**Process the Winograd transforms in two slabs of eight instead of keeping all 16 in shared memory.** Keep the `4 × 32` output tile, the 128-thread block, the TF32 MMA arithmetic, and the channel reduction unchanged.
+
+The profiler shows that `winograd_forward<false>` accounts for essentially the entire 5.23 ms GPU time. Weight packing is not worth targeting in this phase. The forward kernel currently uses **78,656 bytes of dynamic shared memory per block**, plus 256 bytes for bias. On the A100, that limits it to two resident blocks, or eight warps, per SM. The inverse transform already consumes one transform row at a time, so it does not need all 16 input transforms to be resident at once.
+
+| Per-block resource | Current | Proposed |
+|---|---:|---:|
+| Raw input staging | 13,120 B | 13,120 B |
+| Transformed input staging | 65,536 B | 32,768 B |
+| Dynamic shared memory, including the existing spatial overlay | 78,656 B | 45,888 B |
+| Resident blocks per SM allowed by shared memory | 2 | 3 |
+
+The third block gives the SM four more warps to schedule while other warps wait on shared-memory loads or MMA dependencies. The trade-off is two extra block barriers and some repeated horizontal transforms, but **no extra global input reads, weight loads, or MMA instructions**.
+
+### Single-file implementation plan
+
+Make the following edits inside the existing Python file’s `_CUDA` string. Keep `_CPP`, the `load_inline` source split, and the `ModelNew` interface unchanged.
+
+1. **Shrink the transformed-input allocation.** Keep `kTransforms = 16` for weight packing. Replace the input workspace’s `kTransformSlice` with `kStageSlice = 8 * kIn * kPairs`, and declare `WinogradInput::transformed` as `uint2 transformed[kBands * kStageSlice]`. Update the workspace assertion to `45888`. The existing launch and attribute setup already use `kWinSharedBytes`, so they pick up the smaller allocation. Change the forward kernel to `__launch_bounds__(kWinThreads, 3)`.
+
+2. **Use separate indices for packed weights and staged inputs.** Change `winograd_product_two_bands` to take both `t_global` and `t_local`. Address packed weights with `t_global * 1024` as before; address the transformed input with `(t_local * kIn + 8 * k + lk) * kPairs`, using `band * kStageSlice` for the band offset. Leave the swizzle and MMA sequence untouched.
+
+3. **Stage, consume, then overwrite each slab.** Replace the existing transform-fill loop and inverse-transform loop with the schedule below. Keep the raw-input staging and its barrier before this code, and keep the spatial stores and their barrier after it.
+
+```cuda
+const int p = tid & (kPairs - 1);
+uint2* in = shared.input.transformed;
+BandFragments top_l{}, top_r{}, bot_l{}, bot_r{};
+
+#pragma unroll 2
+for (int stage = 0; stage < 2; ++stage) {
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int ic = (tid >> 4) + 8 * j;
+        const float* src = raw + ic * kRawChannel + 2 * p;
+
+        // Stage 0 uses raw rows 0..4; stage 1 uses rows 1..5.
+        // Each stage computes its two bands' common horizontal row once.
+        const float4 a = transform_raw_row(src + (stage + 0) * kRawRow);
+        const float4 b = transform_raw_row(src + (stage + 1) * kRawRow);
+        const float4 c = transform_raw_row(src + (stage + 2) * kRawRow);
+        const float4 d = transform_raw_row(src + (stage + 3) * kRawRow);
+        const float4 e = transform_raw_row(src + (stage + 4) * kRawRow);
+
+        uint2* band0 = in;
+        uint2* band1 = in + kStageSlice;
+        if (stage == 0) {
+            store_input_transform(band0, 0, ic, p, sub4(a, c));
+            store_input_transform(band0, 1, ic, p, add4(b, c));
+            store_input_transform(band1, 0, ic, p, sub4(c, e));
+            store_input_transform(band1, 1, ic, p, add4(d, e));
+        } else {
+            store_input_transform(band0, 0, ic, p, sub4(b, a));
+            store_input_transform(band0, 1, ic, p, sub4(a, c));
+            store_input_transform(band1, 0, ic, p, sub4(d, c));
+            store_input_transform(band1, 1, ic, p, sub4(c, e));
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int local_u = 0; local_u < 2; ++local_u) {
+        const int u = 2 * stage + local_u;
+        const int t_global = 4 * u;
+        const int t_local = 4 * local_u;
+
+        auto l = winograd_product_two_bands(
+            packed, in, t_global, t_local, warp, lane);
+        auto r = winograd_product_two_bands(
+            packed, in, t_global + 1, t_local + 1, warp, lane);
+        l = add_bands(l, r);
+        {
+            const auto m2 = winograd_product_two_bands(
+                packed, in, t_global + 2, t_local + 2, warp, lane);
+            l = add_bands(l, m2);
+            r = sub_bands(r, m2);
+        }
+        r = sub_bands(r, winograd_product_two_bands(
+            packed, in, t_global + 3, t_local + 3, warp, lane));
+
+        if (u == 0) {
+            top_l = l;
+            top_r = r;
+        } else if (u == 1) {
+            top_l = add_bands(top_l, l);
+            top_r = add_bands(top_r, r);
+            bot_l = l;
+            bot_r = r;
+        } else if (u == 2) {
+            top_l = add_bands(top_l, l);
+            top_r = add_bands(top_r, r);
+            bot_l = sub_bands(bot_l, l);
+            bot_r = sub_bands(bot_r, r);
+        } else {
+            bot_l = sub_bands(bot_l, l);
+            bot_r = sub_bands(bot_r, r);
+        }
+    }
+    // After stage 0, protect the next slab's writes. After stage 1,
+    // protect the spatial stores that alias the input workspace.
+    __syncthreads();
+}
+```
+
+Remove the old `store_band_transform` helper and the now-redundant barrier immediately before the spatial stores. Both `Save` specializations use the new schedule. There is no runtime switch back to the old Winograd kernel; the existing general-geometry and nonfinite handling remain unchanged.
+
+### Verify on the A100
+
+Build with `WINOGRAD_PTXAS_VERBOSE=1` and check registers and spill loads/stores for both specializations. For three 128-thread blocks, the register target is **at most 168 registers per thread** after accounting for A100 allocation granularity. Confirm three active blocks per SM with the CUDA occupancy API or Nsight Compute; the launch-bounds annotation alone is not proof.
+
+Then run the supplied partial-tile, saved-winner, and gradient tests. The per-output arithmetic order is unchanged, so also compare finite outputs and saved winners directly against the pre-edit implementation. Finally, benchmark the same `128 × 16 × 256 × 256` input with CUDA events, including packing, against the **5.36 ms** baseline. The occupancy increase is a resource calculation; the timing run determines whether it outweighs the extra barriers.

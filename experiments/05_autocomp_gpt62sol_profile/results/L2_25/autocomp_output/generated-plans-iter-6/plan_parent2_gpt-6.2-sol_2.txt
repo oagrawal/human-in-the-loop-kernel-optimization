@@ -1,0 +1,65 @@
+**Selected optimization: #5 — reduce register pressure in `halfpair_conv` by processing four output-channel fragments at a time.**
+
+The profile puts essentially all GPU time in `halfpair_conv`, not `pack_filters`. In the hot path, each lane keeps `main[8][4]` and `corr[8][4]` live across all nine taps. That is **64 FP32 accumulator registers per thread** before counting the input fragments, filter operands, and address calculations. The profile does not establish that the kernel spills, but this live register footprint can limit occupancy on A100 even if it never spills.
+
+### Change to the existing inline CUDA kernel
+
+Keep the CTA layout, shared input tile, filter packing, and MMA arithmetic. Split the eight output-channel fragments into two passes of four. After each pass, fold its completed channels into the per-lane minima so its accumulator registers can be reused. This cuts the live accumulator count from 64 to 32 without changing the number of MMAs or packed-filter loads. The tradeoff is that each pass reloads the A fragments from the **already staged shared-memory tile**; it does not reload or re-encode the input from global memory.
+
+In the existing Python file’s `_CUDA` string, replace the accumulation and channel scan inside `if (!tile_bad)` with the following. Keep the subsequent `min4` calls and stores unchanged.
+
+```cpp
+const int quad = lane >> 2;
+const int sub = lane & 3;
+constexpr int FragmentsPerPass = 4;
+static_assert(NTiles % FragmentsPerPass == 0);
+
+Pick p{CUDART_INF_F, 2 * sub};
+Pick q{CUDART_INF_F, 2 * sub};
+
+// Keep the passes rolled so they reuse the same accumulator registers.
+#pragma unroll 1
+for (int j0 = 0; j0 < NTiles; j0 += FragmentsPerPass) {
+    float main[FragmentsPerPass][4] = {};
+    float corr[FragmentsPerPass][4] = {};
+
+    #pragma unroll 1
+    for (int tap = 0; tap < Taps; ++tap) {
+        const int r = tap / 3;
+        const int s = tap - r * 3;
+        const int a = ((warp + r) * 8 + sub) * Pitch + quad + s;
+
+        const uint2 a0 = staged[a];
+        const uint2 a1 = staged[a + 8];
+        const uint2 a2 = staged[a + 4 * Pitch];
+        const uint2 a3 = staged[a + 4 * Pitch + 8];
+
+        // Constant accumulator indices let the compiler scalarize the arrays.
+        #pragma unroll
+        for (int k = 0; k < FragmentsPerPass; ++k) {
+            const int j = j0 + k;
+            const uint4 f = __ldg(
+                packed + tap * PackThreads + j * 32 + lane);
+            mma16(main[k], a0.x, a1.x, a2.x, a3.x, f.x, f.y);
+            mma16(corr[k], a0.x, a1.x, a2.x, a3.x, f.z, f.w);
+            mma16(corr[k], a0.y, a1.y, a2.y, a3.y, f.x, f.y);
+        }
+    }
+
+    #pragma unroll
+    for (int k = 0; k < FragmentsPerPass; ++k) {
+        const int c = 8 * (j0 + k) + 2 * sub;
+        const float b0 = bias[c];
+        const float b1 = bias[c + 1];
+
+        p = scan(p, combine(main[k][0], corr[k][0], b0), c);
+        p = scan(p, combine(main[k][1], corr[k][1], b1), c + 1);
+        q = scan(q, combine(main[k][2], corr[k][2], b0), c);
+        q = scan(q, combine(main[k][3], corr[k][3], b1), c + 1);
+    }
+}
+```
+
+This preserves the tap and MMA order for each channel and the ascending channel scan within each lane, including first-tie and first-NaN behavior. It adds no synchronization, launches, or fallback paths. `ModelNew`, autograd, and the existing `load_inline` setup stay unchanged.
+
+**Validate on the A100 before claiming a speedup.** Compare registers per thread and spill loads/stores with `ptxas -v`, then measure `halfpair_conv<false>` on the original workload. For example, a reduction from 96 to 64 registers per thread would raise the register-limited residency from five to eight 128-thread CTAs per SM, assuming no other limit binds. The change is worthwhile if that extra residency outweighs the repeated shared-memory reads. Compare the outputs and, for the training variant, the saved winner indices as well.

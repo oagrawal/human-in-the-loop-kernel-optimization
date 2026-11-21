@@ -1,0 +1,97 @@
+## Phase 5 plan — Optimization 16: Vectorize shared-memory loads for operand A
+
+Change `tensor_conv` to load each input fragment with aligned `uint4` shared-memory operations. The profiler puts essentially all GPU time in `tensor_conv` (5.06 ms), so leave `pack_filters` and the launch structure alone. The current K-loop loads four A fragments per warp per iteration: high and residual fragments for each of two output rows. At four scalar loads per fragment, that is **16 scalar shared-load instructions**. A layout tailored to the MMA operands reduces that to **four 128-bit shared-load instructions**, without changing the Tensor Core arithmetic or the number of bytes read by those loads.
+
+### 1. Stage the operands that are consumed together
+
+In the existing `_CUDA` string, replace the separate `sh_hi` and `sh_lo` arrays with one `__shared__ uint4 sh[kStageLines * kPitch]`. Each entry holds the high and residual TF32 values for channels `ic` and `ic + 4` at the same input coordinate. Use these constants in place of the old staging constants:
+
+```cpp
+constexpr int kChannelPairs = 8;
+constexpr int kPitch = kTileX + 2;  // 18, in uint4 entries
+constexpr int kStageLines = (kTileY + 2) * kChannelPairs;
+constexpr int kSecondRowOffset = kWarps * kChannelPairs * kPitch;
+```
+
+Replace the staging arrays and staging loop in `tensor_conv` with the following, keeping the existing thread and block index calculations and the single `__syncthreads()`:
+
+```cpp
+__shared__ uint4 sh[kStageLines * kPitch];
+
+// Existing warp, lane, quad, sub, n, by, and bx declarations go here.
+
+if (lane < kTileX + 2) {
+    const int ix = bx + lane;
+    for (int line = warp; line < kStageLines; line += kWarps) {
+        const int iy = by + (line >> 3);
+        const int pair = line & 7;
+        const int ic = ((pair & 4) << 1) + (pair & 3);
+
+        float v0 = 0.0f;
+        float v4 = 0.0f;
+        if (iy < g.ih && ix < g.iw) {
+            const int64_t off =
+                ((int64_t(n) * 16 + ic) * g.ih + iy) * g.iw + ix;
+            v0 = x[off];
+            v4 = x[off + int64_t(4) * g.ih * g.iw];
+        }
+
+        const unsigned h0 = to_tf32(v0);
+        const unsigned h4 = to_tf32(v4);
+        sh[line * kPitch + lane] =
+            make_uint4(h0, h4, residual(v0, h0), residual(v4, h4));
+    }
+}
+__syncthreads();
+```
+
+Each global load still accesses consecutive NCHW columns across lanes. The new pitch is intentional: in each eight-lane group of a 128-byte shared-load transaction, incrementing `sub` advances by `18 % 8 == 2` four-bank groups, while the two adjacent `quad` values select consecutive groups. That covers all eight groups without a bank conflict. The same layout also reduces the shared allocation from 30 KiB to 22.5 KiB by eliminating unused pitch padding.
+
+### 2. Reassemble the existing MMA fragments from two vector loads per row
+
+Replace `load_a` with the helper below in the same architecture-guarded region as `AFrag`. The inline PTX explicitly requests a vector load rather than relying on the compiler to combine four scalar loads.
+
+```cpp
+struct SplitA {
+    AFrag hi, lo;
+};
+
+__device__ __forceinline__ uint4 load_shared4(const uint4* p) {
+    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    uint4 v;
+    asm volatile(
+        "ld.shared.v4.b32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "r"(addr)
+        : "memory");
+    return v;
+}
+
+__device__ __forceinline__ SplitA load_a(const uint4* sh, int a) {
+    const uint4 left  = load_shared4(sh + a);
+    const uint4 right = load_shared4(sh + a + 8);
+    return {
+        {left.x, right.x, left.y, right.y},
+        {left.z, right.z, left.w, right.w}
+    };
+}
+```
+
+In the K-loop, replace the old `ic`, `a0`, `a1`, and four `load_a` calls with:
+
+```cpp
+const int pair = (k & 1) * 4 + sub;
+const int a0 = ((warp + r) * kChannelPairs + pair) * kPitch + quad + s;
+const SplitA row0 = load_a(sh, a0);
+const SplitA row1 = load_a(sh, a0 + kSecondRowOffset);
+const AFrag& h0 = row0.hi;
+const AFrag& l0 = row0.lo;
+const AFrag& h1 = row1.hi;
+const AFrag& l1 = row1.lo;
+```
+
+Leave the MMA calls and their order unchanged. The new fragments contain the same bits in the same register order, so this does not change TF32 rounding, winner selection, or the saved values used by backward. Keep the existing `load_inline` integration, `ModelNew`, and geometry dispatch in the same Python file; no new fallback is needed.
+
+### 3. Verify on the A100
+
+Check that the hot loop emits four `LDS.128` instructions per K iteration and that the staging assignment emits `STS.128`. Use the existing `CONV_MIN_PTXAS_REPORT=1` option to check for new spills, then run the supplied forward and gradient checks, including partial tiles. Reprofile `tensor_conv<false>` against **5.06 ms** and whole-forward latency against **5.3 ms**. The expected gain comes from fewer issued load and address instructions, not from a fourfold reduction in shared-memory traffic, so the speedup should be measured rather than inferred from the instruction count.

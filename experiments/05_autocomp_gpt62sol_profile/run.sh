@@ -82,5 +82,5 @@ for R in "${RUNS[@]}"; do
     > "$R/final_check.txt" 2>&1 &
 done
 wait $(jobs -p | grep -vx "$GUARD") 2>/dev/null
-kill $GUARD 2>/dev/null
+kill $GUARD 2>/dev/null || true   # may already be gone (e.g. replaced mid-run)
 for R in "${RUNS[@]}"; do python3 "$REPO/scripts/autocomp_trace.py" "$R" || true; done

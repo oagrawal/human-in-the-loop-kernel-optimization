@@ -1,0 +1,575 @@
+I would change **where the kernel spends precision**. The current kernel computes the high product and both residual cross-products for every output channel, even though it keeps only one channel per pixel. The replacement below uses **one FP16 tensor-core pass to shortlist channels**, then recomputes only the shortlisted channels in FP32 before choosing the winner.
+
+The shortlist is not a fixed top-\(k\), and it does not trust the FP16 argmin. It uses the observed input and weight quantization errors, plus an accumulation allowance, to retain channels that could still win. For the benchmark shape, the screening pass issues **144 rather than 432 MMA instructions per warp per full tile**. FP32 refinement, mask handling, and the larger shared-memory footprint consume part of that saving. The expected benefit is greatest when the minimum is well separated; near ties cost more because more channels survive screening. I have not measured this replacement on the A100, so the instruction-count reduction is not a latency claim.
+
+```python
+import os
+
+import torch
+import torch.nn as nn
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <vector>
+
+std::vector<at::Tensor> conv_min_screen(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    bool save);
+"""
+
+_CUDA = r"""
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <cstdint>
+#include <vector>
+
+namespace {
+
+constexpr int TX = 16;
+constexpr int TY = 8;
+constexpr int IR = TY + 2;
+constexpr int CI = 16;
+constexpr int CO = 64;
+constexpr int TAPS = 9;
+constexpr int THREADS = 128;
+constexpr int WARPS = THREADS / 32;
+constexpr int NT = CO / 8;
+constexpr int PANEL = 4;
+
+// Layout of the FP16 input fragments.
+constexpr int HP = 24;
+constexpr int HR = (CI / 2) * HP;
+
+// Exact input tile. Rows four apart have a bank offset of 16,
+// matching the two half-warps used in the FP32 refinement.
+constexpr int XP = 20;
+constexpr int XC = IR * XP;
+
+struct Geometry {
+    int ih, iw, oh, ow;
+};
+
+struct Packed {
+    uint2 half_w[TAPS * NT * 32];
+    float exact_w[CI * TAPS * CO];  // [input channel][tap][output channel]
+    float max_wq_l1;
+    float max_w_error_l1;
+    float max_bias;
+    int bad;
+};
+
+__device__ __forceinline__ unsigned half_bits(__half2 h) {
+    const __half2_raw raw = h;
+    return unsigned(raw.x) | (unsigned(raw.y) << 16);
+}
+
+__device__ __forceinline__ bool in_range(float x) {
+    // Also rejects NaNs and infinities.
+    return fabsf(x) <= 128.0f;
+}
+
+__device__ __forceinline__ unsigned pack_weight_pair(
+    const float* w, Packed* p, int oc, int ic, int tap,
+    float& qnorm, float& enorm, int& bad) {
+    const float a = w[(oc * CI + ic) * TAPS + tap];
+    const float b = w[(oc * CI + ic + 1) * TAPS + tap];
+    p->exact_w[(ic * TAPS + tap) * CO + oc] = a;
+    p->exact_w[((ic + 1) * TAPS + tap) * CO + oc] = b;
+    bad |= !in_range(a) | !in_range(b);
+
+    const __half2 h = __floats2half2_rn(a * 0x1p8f, b * 0x1p8f);
+    const float2 hv = __half22float2(h);
+    const float aq = hv.x * 0x1p-8f;
+    const float bq = hv.y * 0x1p-8f;
+    qnorm = __fadd_ru(qnorm, __fadd_ru(fabsf(aq), fabsf(bq)));
+    enorm = __fadd_ru(
+        enorm, __fadd_ru(fabsf(a - aq), fabsf(b - bq)));
+    return half_bits(h);
+}
+
+__global__ void pack_weights(
+    const float* __restrict__ w, const float* __restrict__ bias,
+    Packed* __restrict__ p) {
+    __shared__ float wq[8], we[8], bm[8];
+    __shared__ int wb[8];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int oc = tid >> 2;
+    const int ic = 2 * (tid & 3);
+    const float b = bias[oc];
+    int bad = !in_range(b);
+    float qnorm = 0.0f;
+    float enorm = 0.0f;
+
+    #pragma unroll 1
+    for (int tap = 0; tap < TAPS; ++tap) {
+        const unsigned lo =
+            pack_weight_pair(w, p, oc, ic, tap, qnorm, enorm, bad);
+        const unsigned hi =
+            pack_weight_pair(w, p, oc, ic + 8, tap, qnorm, enorm, bad);
+        p->half_w[(tap * NT + warp) * 32 + lane] = make_uint2(lo, hi);
+    }
+
+    // Sum the four partial L1 norms for each output channel.
+    #pragma unroll
+    for (int d = 2; d > 0; d >>= 1) {
+        qnorm = __fadd_ru(qnorm, __shfl_xor_sync(0xffffffffu, qnorm, d, 4));
+        enorm = __fadd_ru(enorm, __shfl_xor_sync(0xffffffffu, enorm, d, 4));
+    }
+    const int any_bad = __any_sync(0xffffffffu, bad);
+    const unsigned qmax = __reduce_max_sync(0xffffffffu, __float_as_uint(qnorm));
+    const unsigned emax = __reduce_max_sync(0xffffffffu, __float_as_uint(enorm));
+    const unsigned bmax = __reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(b)));
+    if (lane == 0) {
+        wq[warp] = __uint_as_float(qmax);
+        we[warp] = __uint_as_float(emax);
+        bm[warp] = __uint_as_float(bmax);
+        wb[warp] = any_bad;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float q = 0.0f, e = 0.0f, m = 0.0f;
+        int invalid = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            q = fmaxf(q, wq[i]);
+            e = fmaxf(e, we[i]);
+            m = fmaxf(m, bm[i]);
+            invalid |= wb[i];
+        }
+        p->max_wq_l1 = q;
+        p->max_w_error_l1 = e;
+        p->max_bias = m;
+        p->bad = invalid;
+    }
+}
+
+template <bool Bounds>
+__device__ __forceinline__ void stage_pair(
+    const float* xn, int64_t plane, Geometry g, int by, int bx,
+    int pair, int y, int x, unsigned* sh, float* xe,
+    float& max_x, float& max_err, int& bad) {
+    float a = 0.0f, b = 0.0f;
+    if (!Bounds || (by + y < g.ih && bx + x < g.iw)) {
+        const int64_t i =
+            int64_t(2 * pair) * plane + int64_t(by + y) * g.iw + bx + x;
+        a = xn[i];
+        b = xn[i + plane];
+    }
+    bad |= !in_range(a) | !in_range(b);
+    max_x = fmaxf(max_x, fmaxf(fabsf(a), fabsf(b)));
+
+    const __half2 h = __floats2half2_rn(a * 0x1p8f, b * 0x1p8f);
+    const float2 hv = __half22float2(h);
+    max_err = fmaxf(max_err, fmaxf(
+        fabsf(a - hv.x * 0x1p-8f), fabsf(b - hv.y * 0x1p-8f)));
+    sh[y * HR + pair * HP + x] = half_bits(h);
+
+    const int j = 2 * pair * XC + y * XP + x;
+    xe[j] = a;
+    xe[j + XC] = b;
+}
+
+template <bool Bounds>
+__device__ __forceinline__ void stage_tile(
+    const float* xn, int64_t plane, Geometry g, int by, int bx,
+    unsigned* sh, float* xe, float& max_x, float& max_err, int& bad) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int pair = (warp >> 1) * 4 + (warp & 1) + 2 * (lane >> 4);
+    #pragma unroll 2
+    for (int y = 0; y < IR; ++y) {
+        stage_pair<Bounds>(xn, plane, g, by, bx, pair, y, lane & 15,
+                           sh, xe, max_x, max_err, bad);
+    }
+    #pragma unroll
+    for (int t = tid; t < IR * (CI / 2) * 2; t += THREADS) {
+        const int line = t >> 1;
+        stage_pair<Bounds>(xn, plane, g, by, bx, line & 7, line >> 3,
+                           TX + (t & 1), sh, xe, max_x, max_err, bad);
+    }
+}
+
+struct Fragment {
+    unsigned a0, a1, a2, a3;
+};
+
+__device__ __forceinline__ Fragment load_a(const unsigned* p) {
+    return {p[0], p[8], p[4 * HP], p[4 * HP + 8]};
+}
+
+__device__ __forceinline__ void mma(
+    float (&d)[4], Fragment a, uint2 b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a.a0), "r"(a.a1), "r"(a.a2), "r"(a.a3), "r"(b.x), "r"(b.y));
+}
+
+struct Screen {
+    float best;
+    unsigned bits;
+};
+
+__device__ __forceinline__ void consider(
+    Screen& s, float proxy, unsigned bit, float gap) {
+    const float delta = __fsub_rn(proxy, s.best);
+    // A sufficiently better score rules out every earlier score in this
+    // lane. Otherwise retain earlier candidates, even if some are stale.
+    const unsigned keep = delta < -gap ? 0u : s.bits;
+    s.bits = delta <= gap ? (keep | bit) : keep;
+    s.best = fminf(s.best, proxy);
+}
+
+__device__ __forceinline__ void screen_row(
+    Screen& p, Screen& q, const float (&d)[4], float b0, float b1,
+    unsigned bit, float gap) {
+    consider(p, __fmaf_rn(d[0], 0x1p-16f, b0), bit, gap);
+    consider(p, __fmaf_rn(d[1], 0x1p-16f, b1), bit << 1, gap);
+    consider(q, __fmaf_rn(d[2], 0x1p-16f, b0), bit, gap);
+    consider(q, __fmaf_rn(d[3], 0x1p-16f, b1), bit << 1, gap);
+}
+
+__device__ __forceinline__ unsigned cull_quad(Screen s, float gap) {
+    float low = s.best;
+    low = fminf(low, __shfl_xor_sync(0xffffffffu, low, 2, 4));
+    low = fminf(low, __shfl_xor_sync(0xffffffffu, low, 1, 4));
+    return __fsub_rn(s.best, low) > gap ? 0u : s.bits;
+}
+
+__device__ __forceinline__ float screening_gap(
+    float x_max, float x_err, const Packed* p) {
+    const float wq = p->max_wq_l1;
+    const float we = p->max_w_error_l1;
+
+    // x*w - xq*wq = (x-xq)*wq + x*(w-wq).
+    const float quant = __fadd_ru(
+        __fmul_ru(x_err, wq), __fmul_ru(x_max, we));
+
+    // Allowance for accumulation in both paths, scaled by an upper
+    // bound on the absolute sum of products. Use an A100-specific
+    // margin rather than assuming MMA follows the scalar FMA order.
+    const float magnitude = __fmul_ru(
+        __fadd_ru(x_max, x_err), __fadd_ru(wq, we));
+    const float rounding = __fadd_ru(
+        __fmul_ru(magnitude, 0x1p-13f),
+        __fmul_ru(p->max_bias, 0x1p-22f));
+    const float radius = __fadd_ru(__fadd_ru(quant, rounding), 0x1p-100f);
+    return __fmul_ru(2.0f, radius);
+}
+
+__device__ __forceinline__ float exact_score(
+    const float* x, const float* w, const float* bias, int oc) {
+    float sum = 0.0f;
+    #pragma unroll 1
+    for (int ic = 0; ic < CI; ++ic) {
+        const float* xi = x + ic * XC;
+        const float* wi = w + ic * TAPS * CO + oc;
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            #pragma unroll
+            for (int s = 0; s < 3; ++s) {
+                sum = __fmaf_rn(xi[r * XP + s], __ldg(wi + (3 * r + s) * CO), sum);
+            }
+        }
+    }
+    return __fadd_rn(sum, bias[oc]);
+}
+
+template <bool Save>
+__global__ __launch_bounds__(THREADS, 4) void screen_and_refine(
+    const float* __restrict__ x, const float* __restrict__ bias,
+    const Packed* __restrict__ p, float* __restrict__ out,
+    float* __restrict__ first, int* __restrict__ winners,
+    const __grid_constant__ Geometry g) {
+    __shared__ unsigned xh[IR * HR];
+    __shared__ float xe[CI * XC];
+    __shared__ float2 xstats[WARPS];
+    __shared__ unsigned masks[WARPS][4][32];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int quad = lane >> 2;
+    const int sub = lane & 3;
+    const int by = int(blockIdx.y) * TY;
+    const int bx = int(blockIdx.x) * TX;
+    const int n = blockIdx.z;
+
+    const int64_t plane = int64_t(g.ih) * g.iw;
+    const float* xn = x + int64_t(n) * CI * plane;
+    float x_max = 0.0f, x_err = 0.0f;
+    int bad = tid == 0 ? p->bad : 0;
+    if (g.ih - by >= IR && g.iw - bx >= TX + 2) {
+        stage_tile<false>(xn, plane, g, by, bx, xh, xe, x_max, x_err, bad);
+    } else {
+        stage_tile<true>(xn, plane, g, by, bx, xh, xe, x_max, x_err, bad);
+    }
+
+    const unsigned amax = __reduce_max_sync(0xffffffffu, __float_as_uint(x_max));
+    const unsigned emax = __reduce_max_sync(0xffffffffu, __float_as_uint(x_err));
+    if (lane == 0) {
+        xstats[warp] = make_float2(__uint_as_float(amax), __uint_as_float(emax));
+    }
+    const bool unpruned = __syncthreads_or(bad) != 0;
+    if (by + warp >= g.oh) return;  // Warp-uniform; no later CTA barrier.
+
+    unsigned mlo = ~0u, mhi = ~0u;
+    if (!unpruned) {
+        x_max = 0.0f;
+        x_err = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < WARPS; ++i) {
+            x_max = fmaxf(x_max, xstats[i].x);
+            x_err = fmaxf(x_err, xstats[i].y);
+        }
+        const float gap = screening_gap(x_max, x_err, p);
+
+        Screen p0{CUDART_INF_F, 0}, q0{CUDART_INF_F, 0};
+        Screen p1{CUDART_INF_F, 0}, q1{CUDART_INF_F, 0};
+
+        #pragma unroll 1
+        for (int panel = 0; panel < NT; panel += PANEL) {
+            float acc0[PANEL][4] = {};
+            float acc1[PANEL][4] = {};
+            #pragma unroll 1
+            for (int r = 0; r < 3; ++r) {
+                const int arow = (warp + r) * HR + sub * HP + quad;
+                const uint2* brow = p->half_w + (3 * r * NT + panel) * 32 + lane;
+                #pragma unroll
+                for (int s = 0; s < 3; ++s) {
+                    const Fragment a0 = load_a(xh + arow + s);
+                    const Fragment a1 = load_a(xh + arow + s + WARPS * HR);
+                    #pragma unroll
+                    for (int j = 0; j < PANEL; ++j) {
+                        const uint2 b = __ldg(brow + (s * NT + j) * 32);
+                        mma(acc0[j], a0, b);
+                        mma(acc1[j], a1, b);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < PANEL; ++j) {
+                const int tile = panel + j;
+                const int c = tile * 8 + 2 * sub;
+                const float b0 = bias[c];
+                const float b1 = bias[c + 1];
+                const unsigned bit = 1u << (2 * tile);
+                screen_row(p0, q0, acc0[j], b0, b1, bit, gap);
+                screen_row(p1, q1, acc1[j], b0, b1, bit, gap);
+            }
+        }
+
+        // Change ownership from four lanes per pixel to one lane per pixel.
+        // Each entry contains the 16 candidate bits owned by one subgroup lane.
+        masks[warp][0][sub * 8 + quad] = cull_quad(p0, gap);
+        masks[warp][1][((sub + 1) & 3) * 8 + quad] = cull_quad(q0, gap);
+        masks[warp][2][((sub + 2) & 3) * 8 + quad] = cull_quad(p1, gap);
+        masks[warp][3][((sub + 3) & 3) * 8 + quad] = cull_quad(q1, gap);
+        __syncwarp();
+
+        const int chunk = lane >> 3;
+        const int col = lane & 7;
+        const unsigned* row = masks[warp][chunk];
+        mlo = row[chunk * 8 + col] |
+              (row[((chunk + 1) & 3) * 8 + col] << 16);
+        mhi = row[((chunk + 2) & 3) * 8 + col] |
+              (row[((chunk + 3) & 3) * 8 + col] << 16);
+    }
+
+    const int ly = warp + (lane >> 4) * WARPS;
+    const int lx = lane & 15;
+    const int oy = by + ly;
+    const int ox = bx + lx;
+    if (oy >= g.oh || ox >= g.ow) return;
+
+    const float* xi = xe + ly * XP + lx;
+    float best = CUDART_INF_F;
+    int winner = CO;
+    while (mlo | mhi) {
+        const bool upper = mlo == 0;
+        const unsigned m = upper ? mhi : mlo;
+        const int bit = __ffs(static_cast<int>(m)) - 1 + (upper ? 32 : 0);
+        const unsigned rest = m & (m - 1);
+        mlo = upper ? mlo : rest;
+        mhi = upper ? rest : mhi;
+
+        const int oc = ((bit & 15) >> 1) * 8 + (bit >> 4) * 2 + (bit & 1);
+        const float value = exact_score(xi, p->exact_w, bias, oc);
+        const bool an = isnan(best);
+        const bool bn = isnan(value);
+        if ((bn && !an) || value < best ||
+            (((an && bn) || value == best) && oc < winner)) {
+            best = value;
+            winner = oc;
+        }
+    }
+
+    const int64_t site = (int64_t(n) * g.oh + oy) * g.ow + ox;
+    const float t = tanhf(best);
+    out[site] = tanhf(t);
+    if constexpr (Save) {
+        first[site] = t;
+        winners[site] = winner;
+    }
+}
+
+}  // namespace
+
+std::vector<at::Tensor> conv_min_screen(
+    const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias, bool save) {
+    TORCH_CHECK(
+        x.is_cuda() && weight.device() == x.device() && bias.device() == x.device(),
+        "expected tensors on one CUDA device");
+    TORCH_CHECK(
+        x.scalar_type() == at::kFloat && weight.scalar_type() == at::kFloat &&
+        bias.scalar_type() == at::kFloat, "expected FP32");
+    TORCH_CHECK(
+        x.dim() == 4 && x.size(1) == CI && weight.dim() == 4 &&
+        weight.size(0) == CO && weight.size(1) == CI &&
+        weight.size(2) == 3 && weight.size(3) == 3 &&
+        bias.dim() == 1 && bias.size(0) == CO, "unexpected convolution shape");
+    TORCH_CHECK(
+        x.size(0) <= 65535 && x.size(2) >= 3 && x.size(3) >= 3 &&
+        x.size(2) - 2 <= TY * 65535 && x.size(3) <= 2147483647LL - TX,
+        "unsupported grid shape");
+
+    const c10::cuda::CUDAGuard guard(x.device());
+    const Geometry g{
+        int(x.size(2)), int(x.size(3)), int(x.size(2) - 2), int(x.size(3) - 2)
+    };
+    const std::vector<int64_t> shape{x.size(0), 1, g.oh, g.ow};
+    auto out = at::empty(shape, x.options());
+    at::Tensor first, winners;
+    if (save) {
+        first = at::empty(shape, x.options());
+        winners = at::empty(shape, x.options().dtype(at::kInt));
+    }
+
+    if (out.numel()) {
+        const auto xc = x.contiguous();
+        const auto wc = weight.contiguous();
+        const auto bc = bias.contiguous();
+        auto storage = at::empty(
+            {static_cast<int64_t>(sizeof(Packed))}, x.options().dtype(at::kByte));
+        auto* p = reinterpret_cast<Packed*>(storage.data_ptr<uint8_t>());
+        const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+
+        pack_weights<<<1, 256, 0, stream>>>(
+            wc.data_ptr<float>(), bc.data_ptr<float>(), p);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        const dim3 grid((g.ow + TX - 1) / TX, (g.oh + TY - 1) / TY, x.size(0));
+        if (save) {
+            screen_and_refine<true><<<grid, THREADS, 0, stream>>>(
+                xc.data_ptr<float>(), bc.data_ptr<float>(), p, out.data_ptr<float>(),
+                first.data_ptr<float>(), winners.data_ptr<int>(), g);
+        } else {
+            screen_and_refine<false><<<grid, THREADS, 0, stream>>>(
+                xc.data_ptr<float>(), bc.data_ptr<float>(), p, out.data_ptr<float>(),
+                nullptr, nullptr, g);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    if (save) return {out, first, winners};
+    return {out};
+}
+"""
+
+_report = os.environ.get("CONV_MIN_PTXAS_REPORT") == "1"
+_ext = load_inline(
+    name="conv_min_a100_screen_refine_v1",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["conv_min_screen"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"] + (["-Xptxas=-v"] if _report else []),
+    verbose=_report,
+)
+
+
+class _ScreenRefine(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias):
+        out, first, winners = _ext.conv_min_screen(x, weight, bias, True)
+        ctx.save_for_backward(x, weight, out, first, winners)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        x, weight, out, first, winners = ctx.saved_tensors
+        need_x, need_w, need_b = ctx.needs_input_grad
+
+        grad = torch.ops.aten.tanh_backward.default(grad_out, out)
+        grad = torch.ops.aten.tanh_backward.default(grad, first)
+        grad_conv = grad.new_zeros(
+            (x.shape[0], weight.shape[0], out.shape[2], out.shape[3])
+        )
+        grad_conv.scatter_(1, winners.to(torch.int64), grad)
+
+        grad_bias = grad_conv.sum((0, 2, 3)) if need_b else None
+        grad_x = grad_weight = None
+        if need_x or need_w:
+            grad_x, grad_weight, _ = torch.ops.aten.convolution_backward.default(
+                grad_conv, x, weight, None, (1, 1), (0, 0), (1, 1),
+                False, (0, 0), 1, (need_x, need_w, False),
+            )
+        return grad_x, grad_weight, grad_bias
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        c = self.conv
+        supported = (
+            x.is_cuda and x.ndim == 4 and x.dtype == torch.float32
+            and c.weight.dtype == torch.float32
+            and c.bias is not None and c.bias.dtype == torch.float32
+            and x.shape[1] == 16 and c.weight.shape == (64, 16, 3, 3)
+            and c.groups == 1 and c.stride == (1, 1)
+            and c.padding == (0, 0) and c.dilation == (1, 1)
+            and c.padding_mode == "zeros"
+            and x.shape[0] <= 65535
+            and 3 <= x.shape[2] <= 8 * 65535 + 2
+            and 3 <= x.shape[3] <= 2147483647 - 16
+        )
+        if not supported:
+            # General geometry uses the library convolution, not either of
+            # the old custom kernels.
+            with torch.backends.cudnn.flags(
+                enabled=torch.backends.cudnn.enabled,
+                benchmark=torch.backends.cudnn.benchmark,
+                deterministic=torch.backends.cudnn.deterministic,
+                allow_tf32=False,
+            ):
+                z = c(x)
+            return z.min(dim=1 if z.ndim == 4 else 0, keepdim=True).values.tanh().tanh()
+
+        args = (x, c.weight, c.bias)
+        if torch.is_grad_enabled() and any(t.requires_grad for t in args):
+            return _ScreenRefine.apply(*args)
+        return _ext.conv_min_screen(*args, False)[0]
+```
+
+Two details matter for correctness. First, screening discards a channel only when its proxy is worse by **more than twice** the per-tile error allowance. The final value and the saved backward index both come from FP32 refinement, which resolves ties by lowest channel index. Second, if any input in the tile or any packed parameter is nonfinite or outside the screening range, the **same refinement kernel** admits all 64 channels and skips screening. Neither case invokes the old split-product kernel.
+
+I would validate against the FP32 reference on the full benchmark shape, partial edge tiles, and duplicate or nearly duplicate filters. For performance, the comparison to make is whole-forward CUDA-event time against **3.22 ms**, with `screen_and_refine` timed separately against the old **2.93 ms** dominant kernel. The key diagnostic if the speedup is smaller than expected is how often a warp has to run a second or third FP32 refinement iteration.

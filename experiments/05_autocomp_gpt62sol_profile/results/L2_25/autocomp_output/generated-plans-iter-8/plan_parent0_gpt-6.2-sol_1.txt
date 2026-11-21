@@ -1,0 +1,60 @@
+### Selected optimization: #1 — replace the scalar fragment gather with `ldmatrix`
+
+Target `tensor_split16`, which accounts for 2.75 ms of the profiled forward pass. At each tap, `load_frag` gathers four shared-memory words per thread for each of `h0`, `h1`, `l0`, and `l1`. That is 16 scalar warp-load instructions at the source level. On the A100, a warp-cooperative `ldmatrix.m8n8.x4` can assemble each fragment in one instruction. This reduces fragment-load instruction count, not the number of bytes read or the number of Tensor Core operations.
+
+Keep the 3+3+2 schedule, FP16 split, MMA sequence, min reduction, and backward pass unchanged. The only layout change is the one needed to feed `ldmatrix`.
+
+### Edits inside the existing `_CUDA` string
+
+**1. Store the eight channel-pair words for each spatial position together.** Replace `kPitch` and the old row-stride definition with:
+
+```cpp
+constexpr int kStageX = kTileX + 2;
+constexpr int kRowWords = kStageX * kPairs;
+constexpr int kStageWords = kInputRows * kRowWords;
+
+__device__ __forceinline__ int stage_word(int y, int x, int pair) {
+    return y * kRowWords + x * kPairs + (pair ^ (x & 4));
+}
+```
+
+In `stage_tile`, use `stage_word(dy, dx, pair)` for the main-store destination and `stage_word(line >> 3, hx, line & 7)` for the halo-store destination. Leave the global reads and their thread mapping unchanged.
+
+The XOR swaps the two four-word channel halves when bit 2 of the **tile-local** x coordinate is set. This preserves the order within each 16-byte segment. It also makes eight consecutive spatial positions use distinct four-bank groups for a given logical channel half; without the swizzle, positions four apart would hit the same group.
+
+**2. Load the MMA operand with one warp instruction per fragment.** Give both shared arrays explicit 16-byte alignment:
+
+```cpp
+__shared__ __align__(16) unsigned sh_hi[kStageWords];
+__shared__ __align__(16) unsigned sh_lo[kStageWords];
+```
+
+Replace `load_frag` with this helper inside the existing SM80 code guard:
+
+```cpp
+__device__ __forceinline__ Frag load_frag(const unsigned* p) {
+    const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    Frag f;
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
+        "{%0, %1, %2, %3}, [%4];"
+        : "=r"(f.r0), "=r"(f.r1), "=r"(f.r2), "=r"(f.r3)
+        : "r"(addr)
+        : "memory");
+    return f;
+}
+```
+
+In `accumulate_panel`, remove the old `aoffset` and `arow` calculations. In the tap loop, replace `a = arow + s` with:
+
+```cpp
+const int a = stage_word(warp + r, (lane & 15) + s, (lane >> 4) * 4);
+```
+
+Keep the four `load_frag` calls and `second_row = kWarps * kRowWords`. The four eight-lane groups now supply addresses for `(x0–7, channels 0–7)`, `(x8–15, channels 0–7)`, `(x0–7, channels 8–15)`, and `(x8–15, channels 8–15)`, in that order. That is the existing MMA A-register order, so `mma16` does not change. Every supplied address is 16-byte aligned, including for taps `s=1` and `s=2`. Remove the now-unused `quad` argument from `accumulate_panel`, but keep `quad` in the kernel for output indexing.
+
+### Verify on the A100
+
+Keep the edits in the same Python file, retain the existing `load_inline` source split, and give the extension a new name. Run the existing parity tests and compare directly against the supplied version: finite fast-path outputs and saved first-tanh values should be bitwise identical, and winner indices should match exactly, because only operand loading changed. The existing geometry and range-check paths stay in place; no fallback is added.
+
+Compile for SM80 and use `--baseline` to compare both kernel and end-to-end times. Check SASS for `LDSM` in the tap loop and use the ptxas report to check for spills. The new layout can introduce two-way bank conflicts in the main staging stores, so the decision should come from measured `tensor_split16` latency, not the load-instruction count alone.

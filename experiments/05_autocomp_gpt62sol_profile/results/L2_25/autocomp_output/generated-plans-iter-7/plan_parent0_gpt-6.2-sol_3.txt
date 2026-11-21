@@ -1,0 +1,55 @@
+**Select optimization 7: vectorize the shared-memory loads and stores in `tensor_split16` to 128 bits.** The main kernel accounts for 2.93 ms of the 3.22 ms forward pass, while weight packing takes about 0.01 ms. I would target the instructions that feed the Tensor Cores, rather than the packing launch.
+
+### Change the shared-memory record, not the computation
+
+The current kernel loads four fragments per tap and panel: high and residual fragments for each of two output rows. Each fragment is assembled from four scalar shared-memory loads. Instead, store one `uint4` for each input row, X position, and K subgroup:
+
+```cpp
+{hi_k0, hi_k8, lo_k0, lo_k8}
+```
+
+Each component is the existing packed half pair. A lane then reads two records per output row, at `x` and `x + 8`, and extracts both fragments from those two records. That replaces **16 scalar shared loads with four 128-bit shared loads** per tap and panel, assuming the compiler emits the vector instructions. It does not reduce the bytes transferred or change the MMA count.
+
+### Implement it in the existing inline `_CUDA` source
+
+Replace `sh_hi` and `sh_lo` with the following array. Keep the 24-slot pitch, but stagger the four subgroup bases by two additional slots each:
+
+```cpp
+constexpr int kRowVecs = 4 * kPitch;
+constexpr int kStageVecs = kInputRows * kRowVecs;
+
+__device__ __forceinline__ int record_index(int row, int sub, int x) {
+    return row * kRowVecs + sub * (kPitch + 2) + x;
+}
+
+// In tensor_split16:
+__shared__ uint4 sh[kStageVecs];
+```
+
+This uses the same **15,360 bytes per block** as the two original arrays. The stagger matters: within an eight-lane `LDS.128` transaction, the lanes cover two consecutive X positions and four subgroups. The record index modulo eight is `(x + 2 * sub) & 7`, so those eight lanes touch eight distinct four-bank groups. The same property holds for the `x + 8` load.
+
+1. **Replace `stage_pair` and `stage_tile`.** Assign warp `w` to subgroup `w`. Each half-warp still loads 16 contiguous X positions, but the two halves now stage different input rows. For `dy = 0, 2, 4, 6, 8`, a lane stages local row `dy + (lane >> 4)` and X position `lane & 15`. It loads channels `2*w`, `2*w+1`, `2*w+8`, and `2*w+9`, runs the existing `split_ok` and `split_pair` logic, and writes one `uint4`. Stage the halo with threads `t < 80`, using `row = t >> 3`, `sub = (t >> 1) & 3`, and `x = 16 + (t & 1)`. Retain the existing checked and unchecked staging variants and the `__syncthreads_or(bad)` barrier.
+2. **Replace the four `load_frag` calls.** Keep the panel loop and all six `mma16` calls in their existing order. At each tap, construct the fragments as follows:
+
+   ```cpp
+   const int a = record_index(warp + r, sub, quad + s);
+   constexpr int second_row = kWarps * kRowVecs;
+
+   const uint4 u0 = sh[a];
+   const uint4 v0 = sh[a + 8];
+   const uint4 u1 = sh[a + second_row];
+   const uint4 v1 = sh[a + second_row + 8];
+
+   const Frag h0{u0.x, v0.x, u0.y, v0.y};
+   const Frag l0{u0.z, v0.z, u0.w, v0.w};
+   const Frag h1{u1.x, v1.x, u1.y, v1.y};
+   const Frag l1{u1.z, v1.z, u1.w, v1.w};
+   ```
+
+3. **Leave everything else unchanged.** Keep the weight packer, bias/min/tanh epilogue, saved winners, backward, and existing FP32 handling for unsupported geometries or out-of-range values. The vectorized loop replaces the old tiled loop; there is no new dispatch back to it. `ModelNew` continues to invoke the custom kernels through the same single-file `load_inline` extension, with declarations in `cpp_sources` and kernels in `cuda_sources`.
+
+### Verify on the A100
+
+Check the SM80 SASS for four `LDS.128` instructions per tap and panel and `STS.128` in staging. If CUDA 13 scalarizes the typed `uint4` accesses, use explicit `ld.shared.v4.u32` / `st.shared.v4.u32` wrappers for those accesses. Check register count and spills as well: fewer load instructions are not a win if they cause spilling or reduce occupancy.
+
+Because the packed values and arithmetic order are unchanged, compare the original and rewritten kernels bitwise for finite inputs, including saved winners and partial tiles. Then time both the main kernel and the whole forward on the supplied `128 × 16 × 256 × 256` workload. The expected gain is lower shared-memory **instruction issue** pressure, not lower shared-memory traffic; its size needs to be measured.

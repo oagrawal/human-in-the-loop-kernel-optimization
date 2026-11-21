@@ -1,0 +1,1528 @@
+{'correct': False}
+Prev latency: 16.2
+New latency: N/A
+Plan: **Select optimization 8: autotune the cuDNN convolution algorithm for the actual input shape.** The convolution takes 13.91 ms out of 15.23 ms of GPU time. Even eliminating the epilogue entirely would save only 1.32 ms, so this phase should target the convolution and leave the custom CUDA kernel unchanged.
+
+Enable `torch.backends.cudnn.benchmark` around the existing bias-free `F.conv2d` call. This lets cuDNN time eligible execution plans on the A100 rather than forcing an algorithm based on kernel size alone. Preserve the current precision and determinism settings, and keep bias addition in the epilogue.
+
+**Validate in fresh processes.** Warm up each evaluated shape with the tuned model before timing it, and run the baseline in a separate process: an already-cached heuristic plan can prevent a new search. Compare steady-state CUDA-event latency and the convolution kernel time, and check outputs and first-order gradients within tolerance. Report cold-start search cost separately. A speedup is not guaranteed if cuDNN already chose the fastest eligible plan.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <vector>
+
+std::vector<torch::Tensor> fused_epilogue(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux);
+"""
+
+_CUDA = r"""
+#include <torch/extension.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr int kWarp = 32;
+constexpr int kGroups = 4;
+
+// Keep the first index on ties, including when several channels are NaN.
+__device__ __forceinline__ bool wins(float candidate, float best) {
+    return !(best <= candidate) && !isnan(best);
+}
+
+template <int V, bool Save, bool Fixed64>
+__global__ void epilogue_kernel(
+    const float* __restrict__ z,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first_tanh,
+    int* __restrict__ argmin,
+    int channels,
+    int64_t spatial,
+    unsigned int tiles)
+{
+    const int lane = threadIdx.x;
+    const int group = threadIdx.y;
+    const unsigned int n = blockIdx.x / tiles;
+    const unsigned int tile = blockIdx.x - n * tiles;
+    const int64_t p = (static_cast<int64_t>(tile) * kWarp + lane) * V;
+    const bool active = p < spatial;
+
+    const int span = Fixed64 ? 16 : (channels + kGroups - 1) / kGroups;
+    const int lo = group * span;
+    const int count = Fixed64 ? 16 : min(span, channels - lo);
+
+    __shared__ float partial[(kGroups - 1) * V * kWarp];
+    __shared__ int partial_index[Save ? (kGroups - 1) * V * kWarp : 1];
+
+    float best[V];
+    int index[V];
+    #pragma unroll
+    for (int j = 0; j < V; ++j) {
+        best[j] = CUDART_INF_F;
+        if constexpr (Save) index[j] = lo;
+    }
+
+    if (active) {
+        const float* base =
+            z + (static_cast<int64_t>(n) * channels) * spatial + p;
+
+        #pragma unroll 4
+        for (int k = 0; k < count; ++k) {
+            const int c = lo + k;
+            const float* src = base + static_cast<int64_t>(c) * spatial;
+            const float b = bias[c];
+            float values[V];
+
+            if constexpr (V == 4) {
+                const float4 v = *reinterpret_cast<const float4*>(src);
+                values[0] = v.x;
+                values[1] = v.y;
+                values[2] = v.z;
+                values[3] = v.w;
+            } else {
+                values[0] = *src;
+            }
+
+            #pragma unroll
+            for (int j = 0; j < V; ++j) {
+                const float value = values[j] + b;
+                if (wins(value, best[j])) {
+                    best[j] = value;
+                    if constexpr (Save) index[j] = c;
+                }
+            }
+        }
+
+        if (group != 0) {
+            #pragma unroll
+            for (int j = 0; j < V; ++j) {
+                const int slot = ((group - 1) * V + j) * kWarp + lane;
+                partial[slot] = best[j];
+                if constexpr (Save) partial_index[slot] = index[j];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (group == 0 && active) {
+        const int64_t dst = static_cast<int64_t>(n) * spatial + p;
+        float first[V];
+        float result[V];
+
+        #pragma unroll
+        for (int j = 0; j < V; ++j) {
+            // Merge contiguous channel groups in channel order.
+            #pragma unroll
+            for (int g = 0; g < kGroups - 1; ++g) {
+                const int slot = (g * V + j) * kWarp + lane;
+                const float value = partial[slot];
+                if (wins(value, best[j])) {
+                    best[j] = value;
+                    if constexpr (Save) index[j] = partial_index[slot];
+                }
+            }
+
+            first[j] = tanhf(best[j]);
+            result[j] = tanhf(first[j]);
+        }
+
+        if constexpr (V == 4) {
+            *reinterpret_cast<float4*>(out + dst) =
+                make_float4(result[0], result[1], result[2], result[3]);
+            if constexpr (Save) {
+                *reinterpret_cast<float4*>(first_tanh + dst) =
+                    make_float4(first[0], first[1], first[2], first[3]);
+                *reinterpret_cast<int4*>(argmin + dst) =
+                    make_int4(index[0], index[1], index[2], index[3]);
+            }
+        } else {
+            out[dst] = result[0];
+            if constexpr (Save) {
+                first_tanh[dst] = first[0];
+                argmin[dst] = index[0];
+            }
+        }
+    }
+}
+
+template <int V, bool Save, bool Fixed64 = false>
+void launch(
+    const torch::Tensor& z,
+    const torch::Tensor& bias,
+    torch::Tensor& out,
+    torch::Tensor& first,
+    torch::Tensor& indices,
+    cudaStream_t stream)
+{
+    const int64_t spatial = z.size(2) * z.size(3);
+    const int64_t tiles = (spatial - 1) / (kWarp * V) + 1;
+    const int64_t blocks = z.size(0) * tiles;
+    TORCH_CHECK(blocks <= std::numeric_limits<int>::max(),
+                "epilogue grid is too large");
+
+    float* first_ptr = nullptr;
+    int* index_ptr = nullptr;
+    if constexpr (Save) {
+        first_ptr = first.data_ptr<float>();
+        index_ptr = indices.data_ptr<int>();
+    }
+
+    epilogue_kernel<V, Save, Fixed64>
+        <<<static_cast<unsigned int>(blocks), dim3(kWarp, kGroups), 0, stream>>>(
+            z.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(),
+            first_ptr, index_ptr, static_cast<int>(z.size(1)), spatial,
+            static_cast<unsigned int>(tiles));
+}
+
+template <bool Save>
+void dispatch(
+    const torch::Tensor& z,
+    const torch::Tensor& bias,
+    torch::Tensor& out,
+    torch::Tensor& first,
+    torch::Tensor& indices,
+    cudaStream_t stream)
+{
+    const int64_t spatial = z.size(2) * z.size(3);
+    const bool vectorized =
+        spatial % 4 == 0 &&
+        reinterpret_cast<std::uintptr_t>(z.data_ptr<float>()) % 16 == 0;
+
+    if (vectorized && z.size(1) == 64) {
+        launch<4, Save, true>(z, bias, out, first, indices, stream);
+    } else if (vectorized) {
+        launch<4, Save>(z, bias, out, first, indices, stream);
+    } else {
+        launch<1, Save>(z, bias, out, first, indices, stream);
+    }
+}
+
+}  // namespace
+
+std::vector<torch::Tensor> fused_epilogue(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux)
+{
+    TORCH_CHECK(z.is_cuda() && bias.device() == z.device(),
+                "expected z and bias on the same CUDA device");
+    TORCH_CHECK(z.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "the fused epilogue expects FP32 tensors");
+    TORCH_CHECK(z.dim() == 4 && bias.dim() == 1 &&
+                z.size(1) > 0 && bias.size(0) == z.size(1) &&
+                z.size(1) <= std::numeric_limits<int>::max() - (kGroups - 1),
+                "invalid NCHW output or channel bias shape");
+    TORCH_CHECK(z.is_contiguous() && bias.is_contiguous(),
+                "expected contiguous NCHW output and contiguous bias");
+
+    const c10::cuda::CUDAGuard guard(z.device());
+    auto out = torch::empty({z.size(0), 1, z.size(2), z.size(3)}, z.options());
+    torch::Tensor first, indices;
+    if (save_aux) {
+        first = torch::empty_like(out);
+        indices = torch::empty(out.sizes(), out.options().dtype(at::kInt));
+    }
+
+    if (out.numel() != 0) {
+        const auto stream =
+            c10::cuda::getCurrentCUDAStream(z.get_device()).stream();
+        if (save_aux) {
+            dispatch<true>(z, bias, out, first, indices, stream);
+        } else {
+            dispatch<false>(z, bias, out, first, indices, stream);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    if (save_aux) return {out, first, indices};
+    return {out};
+}
+"""
+
+_EXT = load_inline(
+    name="conv_bias_min_tanh2_autotuned_fp32_cuda",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["fused_epilogue"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class _FusedEpilogue(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, z, bias):
+        out, first, indices = _EXT.fused_epilogue(z, bias, True)
+        ctx.save_for_backward(out, first, indices)
+        ctx.conv_shape = z.shape
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        out, first, indices = ctx.saved_tensors
+        grad_min = grad_out * (1 - out.square()) * (1 - first.square())
+
+        grad_z = grad_min.new_zeros(ctx.conv_shape)
+        grad_z.scatter_(1, indices.to(torch.long), grad_min)
+        grad_bias = grad_z.sum(dim=(0, 2, 3)) if ctx.needs_input_grad[1] else None
+        return grad_z if ctx.needs_input_grad[0] else None, grad_bias
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        conv = self.conv
+        cudnn = torch.backends.cudnn
+
+        # Change only plan selection. Restoring this process-wide flag
+        # does not clear the cuDNN execution-plan cache.
+        previous_benchmark = cudnn.benchmark
+        try:
+            cudnn.benchmark = True
+            z = F.conv2d(
+                x, conv.weight, None,
+                conv.stride, conv.padding, conv.dilation, conv.groups,
+            )
+        finally:
+            cudnn.benchmark = previous_benchmark
+
+        z = z.contiguous()
+        bias = conv.bias.contiguous()
+        if torch.is_grad_enabled() and (z.requires_grad or bias.requires_grad):
+            return _FusedEpilogue.apply(z, bias)
+        return _EXT.fused_epilogue(z, bias, False)[0]
+```
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, applies minimum operation, Tanh, and another Tanh.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = torch.min(x, dim=1, keepdim=True)[0] # Apply minimum operation along the channel dimension
+        x = torch.tanh(x)
+        x = torch.tanh(x)
+        return x
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]''',
+score=19.3,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 18.54 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 13.95 ms (75%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 2.87 ms (16%); void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::MinOps<float>, unsigned int,... 1.64 ms (9%); void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{l... 0.08 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 13.95 ms (75%); aten::add_ 2.87 ms (16%); aten::min 1.64 ms (9%); aten::tanh 0.08 ms (0%)'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''**Use one optimization: replace the bias add, channel minimum, and two `tanh` calls with one inline CUDA kernel.** Keep the convolution in cuDNN, but call it without bias. The CUDA kernel adds each channel’s bias **before** comparing values, then applies both `tanh` operations to the winning value.
+
+The convolution produces a 2.11 GB FP32 tensor at the supplied shape. The separate bias kernel reads and rewrites that tensor; fusion removes those two full-tensor transfers while retaining the read needed for the reduction. The kernel maps adjacent threads to adjacent spatial positions for coalesced NCHW loads, uses four warps per block to split the channel reduction, and uses `float4` loads for the supplied `254 × 254` output planes. It writes no argmin tensor during inference.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <vector>
+
+std::vector<torch::Tensor> fused_epilogue(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux);
+"""
+
+_CUDA = r"""
+#include <torch/extension.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <cstdint>
+#include <vector>
+
+namespace {
+constexpr int WARP = 32;
+constexpr int GROUPS = 4;
+
+// Strict comparison preserves the first index on ties. The first NaN,
+// if any, replaces a numeric minimum and is never replaced afterward.
+__device__ __forceinline__ bool wins(float candidate, float best) {
+    return !(best <= candidate) && !isnan(best);
+}
+
+template <int V, bool SAVE_AUX>
+__global__ void epilogue_kernel(
+    const float* __restrict__ z,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first_tanh,
+    int* __restrict__ argmin,
+    int channels, int64_t spatial, int64_t tiles)
+{
+    const int lane = threadIdx.x;
+    const int group = threadIdx.y;
+    const int64_t n = blockIdx.x / tiles;
+    const int64_t tile = blockIdx.x - n * tiles;
+    const int64_t p = (tile * WARP + lane) * V;
+    const bool active = p < spatial;
+
+    const int per_group = (channels + GROUPS - 1) / GROUPS;
+    const int lo = group * per_group;
+    const int hi = min(lo + per_group, channels);
+
+    __shared__ float partial[GROUPS][V][WARP];
+    __shared__ int partial_index[GROUPS][V][WARP];
+
+    float best[V];
+    int index[V];
+    #pragma unroll
+    for (int j = 0; j < V; ++j) {
+        best[j] = CUDART_INF_F;
+        index[j] = lo;
+    }
+
+    if (active) {
+        const float* src = z + n * channels * spatial + p;
+        for (int c = lo; c < hi; ++c) {
+            const float* ptr = src + c * spatial;
+            float values[V];
+            if constexpr (V == 4) {
+                const float4 v = *reinterpret_cast<const float4*>(ptr);
+                values[0] = v.x;
+                values[1] = v.y;
+                values[2] = v.z;
+                values[3] = v.w;
+            } else {
+                values[0] = *ptr;
+            }
+
+            const float b = bias[c];
+            #pragma unroll
+            for (int j = 0; j < V; ++j) {
+                const float value = values[j] + b;
+                if (wins(value, best[j])) {
+                    best[j] = value;
+                    if constexpr (SAVE_AUX) index[j] = c;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < V; ++j) {
+            partial[group][j][lane] = best[j];
+            if constexpr (SAVE_AUX) partial_index[group][j][lane] = index[j];
+        }
+    }
+    __syncthreads();
+
+    if (group == 0 && active) {
+        const int64_t dst = n * spatial + p;
+        float result[V];
+
+        #pragma unroll
+        for (int j = 0; j < V; ++j) {
+            // Each group owns a contiguous channel range. Merging in
+            // channel order preserves the first winning index globally.
+            #pragma unroll
+            for (int g = 1; g < GROUPS; ++g) {
+                const float value = partial[g][j][lane];
+                if (wins(value, best[j])) {
+                    best[j] = value;
+                    if constexpr (SAVE_AUX) {
+                        index[j] = partial_index[g][j][lane];
+                    }
+                }
+            }
+            const float t = tanhf(best[j]);
+            result[j] = tanhf(t);
+            if constexpr (SAVE_AUX) {
+                first_tanh[dst + j] = t;
+                argmin[dst + j] = index[j];
+            }
+        }
+
+        if constexpr (V == 4) {
+            *reinterpret_cast<float4*>(out + dst) =
+                make_float4(result[0], result[1], result[2], result[3]);
+        } else {
+            out[dst] = result[0];
+        }
+    }
+}
+
+template <int V, bool SAVE_AUX>
+void launch(
+    const torch::Tensor& z, const torch::Tensor& bias,
+    torch::Tensor& out, torch::Tensor& first, torch::Tensor& indices,
+    cudaStream_t stream)
+{
+    const int64_t spatial = z.size(2) * z.size(3);
+    const int64_t tiles = (spatial + WARP * V - 1) / (WARP * V);
+    float* first_ptr = nullptr;
+    int* index_ptr = nullptr;
+    if constexpr (SAVE_AUX) {
+        first_ptr = first.data_ptr<float>();
+        index_ptr = indices.data_ptr<int>();
+    }
+    epilogue_kernel<V, SAVE_AUX>
+        <<<static_cast<unsigned int>(z.size(0) * tiles),
+           dim3(WARP, GROUPS), 0, stream>>>(
+            z.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(),
+            first_ptr, index_ptr, static_cast<int>(z.size(1)), spatial, tiles);
+}
+}  // namespace
+
+std::vector<torch::Tensor> fused_epilogue(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux)
+{
+    TORCH_CHECK(z.is_cuda() && bias.device() == z.device(),
+                "expected convolution output and bias on the same CUDA device");
+    TORCH_CHECK(z.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "this kernel is specialized for FP32");
+    TORCH_CHECK(z.is_contiguous() && bias.is_contiguous(),
+                "expected contiguous NCHW output and contiguous bias");
+
+    const c10::cuda::CUDAGuard guard(z.device());
+    auto out = torch::empty({z.size(0), 1, z.size(2), z.size(3)}, z.options());
+    torch::Tensor first, indices;
+    if (save_aux) {
+        first = torch::empty_like(out);
+        indices = torch::empty(out.sizes(), z.options().dtype(at::kInt));
+    }
+
+    if (out.numel() != 0) {
+        const auto stream = c10::cuda::getCurrentCUDAStream(z.get_device()).stream();
+        const int64_t spatial = z.size(2) * z.size(3);
+        const bool vectorized = spatial % 4 == 0 &&
+            reinterpret_cast<std::uintptr_t>(z.data_ptr<float>()) % 16 == 0;
+
+        if (save_aux) {
+            if (vectorized) launch<4, true>(z, bias, out, first, indices, stream);
+            else launch<1, true>(z, bias, out, first, indices, stream);
+        } else {
+            if (vectorized) launch<4, false>(z, bias, out, first, indices, stream);
+            else launch<1, false>(z, bias, out, first, indices, stream);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    if (save_aux) return {out, first, indices};
+    return {out};
+}
+"""
+
+_EXT = load_inline(
+    name="conv_min_double_tanh_epilogue_fp32",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["fused_epilogue"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class _FusedEpilogue(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, z, bias):
+        out, first, indices = _EXT.fused_epilogue(z, bias, True)
+        ctx.save_for_backward(out, first, indices)
+        ctx.conv_shape = z.shape
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        out, first, indices = ctx.saved_tensors
+        grad_min = grad_out * (1 - out.square()) * (1 - first.square())
+        grad_z = grad_min.new_zeros(ctx.conv_shape)
+        grad_z.scatter_(1, indices.to(torch.long), grad_min)
+        grad_bias = grad_z.sum(dim=(0, 2, 3)) if ctx.needs_input_grad[1] else None
+        return grad_z if ctx.needs_input_grad[0] else None, grad_bias
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        conv = self.conv
+        z = F.conv2d(
+            x, conv.weight, None, conv.stride, conv.padding,
+            conv.dilation, conv.groups,
+        ).contiguous()
+        bias = conv.bias.contiguous()
+
+        if torch.is_grad_enabled() and (z.requires_grad or bias.requires_grad):
+            return _FusedEpilogue.apply(z, bias)
+        return _EXT.fused_epilogue(z, bias, False)[0]
+```
+
+The scalar-width specialization handles other output plane sizes with the same fused CUDA kernel; it does not revert to PyTorch operators. The rewrite keeps the original parameters and convolution precision settings, and supports first-order gradients when enabled.
+
+Validate with identical weights and inputs, then time warmed-up forwards with CUDA events, excluding extension compilation and using the same grad mode for both versions. The profiler should show the convolution followed by one epilogue kernel. The unchanged convolution still accounts for about **14 ms** in the supplied profile, so the measured gain will come from replacing the roughly **4.6 ms** of post-convolution GPU work, not eliminating it entirely.''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <vector>
+
+std::vector<torch::Tensor> fused_epilogue(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux);
+"""
+
+_CUDA = r"""
+#include <torch/extension.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr int kWarp = 32;
+constexpr int kGroups = 4;
+
+// Equal values keep the earlier channel. The first NaN wins over every
+// numeric value and is retained over any subsequent NaN.
+__device__ __forceinline__ bool wins(float candidate, float best) {
+    return !(best <= candidate) && !isnan(best);
+}
+
+template <int V, bool Save, bool Fixed64>
+__global__ void epilogue_kernel(
+    const float* __restrict__ z,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first_tanh,
+    int* __restrict__ argmin,
+    int channels,
+    int64_t spatial,
+    unsigned int tiles)
+{
+    const int lane = threadIdx.x;
+    const int group = threadIdx.y;
+    const unsigned int n = blockIdx.x / tiles;
+    const unsigned int tile = blockIdx.x - n * tiles;
+    const int64_t p = (static_cast<int64_t>(tile) * kWarp + lane) * V;
+    const bool active = p < spatial;
+
+    const int span = Fixed64 ? 16 : (channels + kGroups - 1) / kGroups;
+    const int lo = group * span;
+    const int count = Fixed64 ? 16 : min(span, channels - lo);
+
+    // Warp zero retains its own partial minimum in registers.
+    __shared__ float partial[(kGroups - 1) * V * kWarp];
+    __shared__ int partial_index[Save ? (kGroups - 1) * V * kWarp : 1];
+
+    float best[V];
+    int index[V];
+    #pragma unroll
+    for (int j = 0; j < V; ++j) {
+        best[j] = CUDART_INF_F;
+        if constexpr (Save) index[j] = lo;
+    }
+
+    if (active) {
+        const float* base = z + (static_cast<int64_t>(n) * channels) * spatial + p;
+
+        #pragma unroll 4
+        for (int k = 0; k < count; ++k) {
+            const int c = lo + k;
+            const float* src = base + static_cast<int64_t>(c) * spatial;
+            const float b = bias[c];
+            float values[V];
+
+            if constexpr (V == 4) {
+                const float4 v = *reinterpret_cast<const float4*>(src);
+                values[0] = v.x;
+                values[1] = v.y;
+                values[2] = v.z;
+                values[3] = v.w;
+            } else {
+                values[0] = *src;
+            }
+
+            #pragma unroll
+            for (int j = 0; j < V; ++j) {
+                const float value = values[j] + b;
+                if (wins(value, best[j])) {
+                    best[j] = value;
+                    if constexpr (Save) index[j] = c;
+                }
+            }
+        }
+
+        if (group != 0) {
+            #pragma unroll
+            for (int j = 0; j < V; ++j) {
+                const int slot = ((group - 1) * V + j) * kWarp + lane;
+                partial[slot] = best[j];
+                if constexpr (Save) partial_index[slot] = index[j];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (group == 0 && active) {
+        const int64_t dst = static_cast<int64_t>(n) * spatial + p;
+        float first[V];
+        float result[V];
+
+        #pragma unroll
+        for (int j = 0; j < V; ++j) {
+            // Groups own contiguous channel ranges, so merging them in
+            // order preserves torch.min\'s first-index tie behavior.
+            #pragma unroll
+            for (int g = 0; g < kGroups - 1; ++g) {
+                const int slot = (g * V + j) * kWarp + lane;
+                const float value = partial[slot];
+                if (wins(value, best[j])) {
+                    best[j] = value;
+                    if constexpr (Save) index[j] = partial_index[slot];
+                }
+            }
+
+            first[j] = tanhf(best[j]);
+            result[j] = tanhf(first[j]);
+        }
+
+        if constexpr (V == 4) {
+            *reinterpret_cast<float4*>(out + dst) =
+                make_float4(result[0], result[1], result[2], result[3]);
+            if constexpr (Save) {
+                *reinterpret_cast<float4*>(first_tanh + dst) =
+                    make_float4(first[0], first[1], first[2], first[3]);
+                *reinterpret_cast<int4*>(argmin + dst) =
+                    make_int4(index[0], index[1], index[2], index[3]);
+            }
+        } else {
+            out[dst] = result[0];
+            if constexpr (Save) {
+                first_tanh[dst] = first[0];
+                argmin[dst] = index[0];
+            }
+        }
+    }
+}
+
+template <int V, bool Save, bool Fixed64 = false>
+void launch(
+    const torch::Tensor& z,
+    const torch::Tensor& bias,
+    torch::Tensor& out,
+    torch::Tensor& first,
+    torch::Tensor& indices,
+    cudaStream_t stream)
+{
+    const int64_t spatial = z.size(2) * z.size(3);
+    const int64_t tiles = (spatial - 1) / (kWarp * V) + 1;
+    const int64_t blocks = z.size(0) * tiles;
+    TORCH_CHECK(blocks <= std::numeric_limits<int>::max(),
+                "epilogue grid is too large");
+
+    float* first_ptr = nullptr;
+    int* index_ptr = nullptr;
+    if constexpr (Save) {
+        first_ptr = first.data_ptr<float>();
+        index_ptr = indices.data_ptr<int>();
+    }
+
+    epilogue_kernel<V, Save, Fixed64>
+        <<<static_cast<unsigned int>(blocks), dim3(kWarp, kGroups), 0, stream>>>(
+            z.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(),
+            first_ptr, index_ptr, static_cast<int>(z.size(1)), spatial,
+            static_cast<unsigned int>(tiles));
+}
+
+template <bool Save>
+void dispatch(
+    const torch::Tensor& z,
+    const torch::Tensor& bias,
+    torch::Tensor& out,
+    torch::Tensor& first,
+    torch::Tensor& indices,
+    cudaStream_t stream)
+{
+    const int64_t spatial = z.size(2) * z.size(3);
+    const bool vectorized =
+        spatial % 4 == 0 &&
+        reinterpret_cast<std::uintptr_t>(z.data_ptr<float>()) % 16 == 0;
+
+    if (vectorized && z.size(1) == 64) {
+        launch<4, Save, true>(z, bias, out, first, indices, stream);
+    } else if (vectorized) {
+        launch<4, Save>(z, bias, out, first, indices, stream);
+    } else {
+        launch<1, Save>(z, bias, out, first, indices, stream);
+    }
+}
+
+}  // namespace
+
+std::vector<torch::Tensor> fused_epilogue(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux)
+{
+    TORCH_CHECK(z.is_cuda() && bias.device() == z.device(),
+                "expected z and bias on the same CUDA device");
+    TORCH_CHECK(z.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "the fused epilogue expects FP32 tensors");
+    TORCH_CHECK(z.dim() == 4 && bias.dim() == 1 &&
+                z.size(1) > 0 && bias.size(0) == z.size(1) &&
+                z.size(1) <= std::numeric_limits<int>::max() - (kGroups - 1),
+                "invalid NCHW output or channel bias shape");
+    TORCH_CHECK(z.is_contiguous() && bias.is_contiguous(),
+                "expected contiguous NCHW output and contiguous bias");
+
+    const c10::cuda::CUDAGuard guard(z.device());
+    auto out = torch::empty({z.size(0), 1, z.size(2), z.size(3)}, z.options());
+    torch::Tensor first, indices;
+    if (save_aux) {
+        first = torch::empty_like(out);
+        indices = torch::empty(out.sizes(), out.options().dtype(at::kInt));
+    }
+
+    if (out.numel() != 0) {
+        const auto stream = c10::cuda::getCurrentCUDAStream(z.get_device()).stream();
+        if (save_aux) {
+            dispatch<true>(z, bias, out, first, indices, stream);
+        } else {
+            dispatch<false>(z, bias, out, first, indices, stream);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    if (save_aux) return {out, first, indices};
+    return {out};
+}
+"""
+
+_EXT = load_inline(
+    name="conv_bias_min_tanh2_fp32_cuda",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["fused_epilogue"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class _FusedEpilogue(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, z, bias):
+        out, first, indices = _EXT.fused_epilogue(z, bias, True)
+        ctx.save_for_backward(out, first, indices)
+        ctx.conv_shape = z.shape
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        out, first, indices = ctx.saved_tensors
+        grad_min = grad_out * (1 - out.square()) * (1 - first.square())
+
+        grad_z = grad_min.new_zeros(ctx.conv_shape)
+        grad_z.scatter_(1, indices.to(torch.long), grad_min)
+        grad_bias = grad_z.sum(dim=(0, 2, 3)) if ctx.needs_input_grad[1] else None
+        return grad_z if ctx.needs_input_grad[0] else None, grad_bias
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        conv = self.conv
+        z = F.conv2d(
+            x, conv.weight, None,
+            conv.stride, conv.padding, conv.dilation, conv.groups,
+        ).contiguous()
+        bias = conv.bias.contiguous()
+
+        if torch.is_grad_enabled() and (z.requires_grad or bias.requires_grad):
+            return _FusedEpilogue.apply(z, bias)
+        return _EXT.fused_epilogue(z, bias, False)[0]
+''',
+score=16.2,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 15.23 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 13.91 ms (91%); void (anonymous namespace)::epilogue_kernel<4, false, true>(float const*, float const*, float*, float*, int... 1.32 ms (9%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 13.91 ms (91%)'],
+plan_gen_model='gpt-6.2-sol',
+code_gen_model='gpt-6.2-sol',
+stdout=None,
+stderr=None),
+plan='''**Select optimization 8: autotune the cuDNN convolution algorithm for the actual input shape.** The convolution takes 13.91 ms out of 15.23 ms of GPU time. Even eliminating the epilogue entirely would save only 1.32 ms, so this phase should target the convolution and leave the custom CUDA kernel unchanged.
+
+Enable `torch.backends.cudnn.benchmark` around the existing bias-free `F.conv2d` call. This lets cuDNN time eligible execution plans on the A100 rather than forcing an algorithm based on kernel size alone. Preserve the current precision and determinism settings, and keep bias addition in the epilogue.
+
+**Validate in fresh processes.** Warm up each evaluated shape with the tuned model before timing it, and run the baseline in a separate process: an already-cached heuristic plan can prevent a new search. Compare steady-state CUDA-event latency and the convolution kernel time, and check outputs and first-order gradients within tolerance. Report cold-start search cost separately. A speedup is not guaranteed if cuDNN already chose the fastest eligible plan.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <vector>
+
+std::vector<torch::Tensor> fused_epilogue(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux);
+"""
+
+_CUDA = r"""
+#include <torch/extension.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr int kWarp = 32;
+constexpr int kGroups = 4;
+
+// Keep the first index on ties, including when several channels are NaN.
+__device__ __forceinline__ bool wins(float candidate, float best) {
+    return !(best <= candidate) && !isnan(best);
+}
+
+template <int V, bool Save, bool Fixed64>
+__global__ void epilogue_kernel(
+    const float* __restrict__ z,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first_tanh,
+    int* __restrict__ argmin,
+    int channels,
+    int64_t spatial,
+    unsigned int tiles)
+{
+    const int lane = threadIdx.x;
+    const int group = threadIdx.y;
+    const unsigned int n = blockIdx.x / tiles;
+    const unsigned int tile = blockIdx.x - n * tiles;
+    const int64_t p = (static_cast<int64_t>(tile) * kWarp + lane) * V;
+    const bool active = p < spatial;
+
+    const int span = Fixed64 ? 16 : (channels + kGroups - 1) / kGroups;
+    const int lo = group * span;
+    const int count = Fixed64 ? 16 : min(span, channels - lo);
+
+    __shared__ float partial[(kGroups - 1) * V * kWarp];
+    __shared__ int partial_index[Save ? (kGroups - 1) * V * kWarp : 1];
+
+    float best[V];
+    int index[V];
+    #pragma unroll
+    for (int j = 0; j < V; ++j) {
+        best[j] = CUDART_INF_F;
+        if constexpr (Save) index[j] = lo;
+    }
+
+    if (active) {
+        const float* base =
+            z + (static_cast<int64_t>(n) * channels) * spatial + p;
+
+        #pragma unroll 4
+        for (int k = 0; k < count; ++k) {
+            const int c = lo + k;
+            const float* src = base + static_cast<int64_t>(c) * spatial;
+            const float b = bias[c];
+            float values[V];
+
+            if constexpr (V == 4) {
+                const float4 v = *reinterpret_cast<const float4*>(src);
+                values[0] = v.x;
+                values[1] = v.y;
+                values[2] = v.z;
+                values[3] = v.w;
+            } else {
+                values[0] = *src;
+            }
+
+            #pragma unroll
+            for (int j = 0; j < V; ++j) {
+                const float value = values[j] + b;
+                if (wins(value, best[j])) {
+                    best[j] = value;
+                    if constexpr (Save) index[j] = c;
+                }
+            }
+        }
+
+        if (group != 0) {
+            #pragma unroll
+            for (int j = 0; j < V; ++j) {
+                const int slot = ((group - 1) * V + j) * kWarp + lane;
+                partial[slot] = best[j];
+                if constexpr (Save) partial_index[slot] = index[j];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (group == 0 && active) {
+        const int64_t dst = static_cast<int64_t>(n) * spatial + p;
+        float first[V];
+        float result[V];
+
+        #pragma unroll
+        for (int j = 0; j < V; ++j) {
+            // Merge contiguous channel groups in channel order.
+            #pragma unroll
+            for (int g = 0; g < kGroups - 1; ++g) {
+                const int slot = (g * V + j) * kWarp + lane;
+                const float value = partial[slot];
+                if (wins(value, best[j])) {
+                    best[j] = value;
+                    if constexpr (Save) index[j] = partial_index[slot];
+                }
+            }
+
+            first[j] = tanhf(best[j]);
+            result[j] = tanhf(first[j]);
+        }
+
+        if constexpr (V == 4) {
+            *reinterpret_cast<float4*>(out + dst) =
+                make_float4(result[0], result[1], result[2], result[3]);
+            if constexpr (Save) {
+                *reinterpret_cast<float4*>(first_tanh + dst) =
+                    make_float4(first[0], first[1], first[2], first[3]);
+                *reinterpret_cast<int4*>(argmin + dst) =
+                    make_int4(index[0], index[1], index[2], index[3]);
+            }
+        } else {
+            out[dst] = result[0];
+            if constexpr (Save) {
+                first_tanh[dst] = first[0];
+                argmin[dst] = index[0];
+            }
+        }
+    }
+}
+
+template <int V, bool Save, bool Fixed64 = false>
+void launch(
+    const torch::Tensor& z,
+    const torch::Tensor& bias,
+    torch::Tensor& out,
+    torch::Tensor& first,
+    torch::Tensor& indices,
+    cudaStream_t stream)
+{
+    const int64_t spatial = z.size(2) * z.size(3);
+    const int64_t tiles = (spatial - 1) / (kWarp * V) + 1;
+    const int64_t blocks = z.size(0) * tiles;
+    TORCH_CHECK(blocks <= std::numeric_limits<int>::max(),
+                "epilogue grid is too large");
+
+    float* first_ptr = nullptr;
+    int* index_ptr = nullptr;
+    if constexpr (Save) {
+        first_ptr = first.data_ptr<float>();
+        index_ptr = indices.data_ptr<int>();
+    }
+
+    epilogue_kernel<V, Save, Fixed64>
+        <<<static_cast<unsigned int>(blocks), dim3(kWarp, kGroups), 0, stream>>>(
+            z.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(),
+            first_ptr, index_ptr, static_cast<int>(z.size(1)), spatial,
+            static_cast<unsigned int>(tiles));
+}
+
+template <bool Save>
+void dispatch(
+    const torch::Tensor& z,
+    const torch::Tensor& bias,
+    torch::Tensor& out,
+    torch::Tensor& first,
+    torch::Tensor& indices,
+    cudaStream_t stream)
+{
+    const int64_t spatial = z.size(2) * z.size(3);
+    const bool vectorized =
+        spatial % 4 == 0 &&
+        reinterpret_cast<std::uintptr_t>(z.data_ptr<float>()) % 16 == 0;
+
+    if (vectorized && z.size(1) == 64) {
+        launch<4, Save, true>(z, bias, out, first, indices, stream);
+    } else if (vectorized) {
+        launch<4, Save>(z, bias, out, first, indices, stream);
+    } else {
+        launch<1, Save>(z, bias, out, first, indices, stream);
+    }
+}
+
+}  // namespace
+
+std::vector<torch::Tensor> fused_epilogue(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux)
+{
+    TORCH_CHECK(z.is_cuda() && bias.device() == z.device(),
+                "expected z and bias on the same CUDA device");
+    TORCH_CHECK(z.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "the fused epilogue expects FP32 tensors");
+    TORCH_CHECK(z.dim() == 4 && bias.dim() == 1 &&
+                z.size(1) > 0 && bias.size(0) == z.size(1) &&
+                z.size(1) <= std::numeric_limits<int>::max() - (kGroups - 1),
+                "invalid NCHW output or channel bias shape");
+    TORCH_CHECK(z.is_contiguous() && bias.is_contiguous(),
+                "expected contiguous NCHW output and contiguous bias");
+
+    const c10::cuda::CUDAGuard guard(z.device());
+    auto out = torch::empty({z.size(0), 1, z.size(2), z.size(3)}, z.options());
+    torch::Tensor first, indices;
+    if (save_aux) {
+        first = torch::empty_like(out);
+        indices = torch::empty(out.sizes(), out.options().dtype(at::kInt));
+    }
+
+    if (out.numel() != 0) {
+        const auto stream =
+            c10::cuda::getCurrentCUDAStream(z.get_device()).stream();
+        if (save_aux) {
+            dispatch<true>(z, bias, out, first, indices, stream);
+        } else {
+            dispatch<false>(z, bias, out, first, indices, stream);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    if (save_aux) return {out, first, indices};
+    return {out};
+}
+"""
+
+_EXT = load_inline(
+    name="conv_bias_min_tanh2_autotuned_fp32_cuda",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["fused_epilogue"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class _FusedEpilogue(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, z, bias):
+        out, first, indices = _EXT.fused_epilogue(z, bias, True)
+        ctx.save_for_backward(out, first, indices)
+        ctx.conv_shape = z.shape
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        out, first, indices = ctx.saved_tensors
+        grad_min = grad_out * (1 - out.square()) * (1 - first.square())
+
+        grad_z = grad_min.new_zeros(ctx.conv_shape)
+        grad_z.scatter_(1, indices.to(torch.long), grad_min)
+        grad_bias = grad_z.sum(dim=(0, 2, 3)) if ctx.needs_input_grad[1] else None
+        return grad_z if ctx.needs_input_grad[0] else None, grad_bias
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        conv = self.conv
+        cudnn = torch.backends.cudnn
+
+        # Change only plan selection. Restoring this process-wide flag
+        # does not clear the cuDNN execution-plan cache.
+        previous_benchmark = cudnn.benchmark
+        try:
+            cudnn.benchmark = True
+            z = F.conv2d(
+                x, conv.weight, None,
+                conv.stride, conv.padding, conv.dilation, conv.groups,
+            )
+        finally:
+            cudnn.benchmark = previous_benchmark
+
+        z = z.contiguous()
+        bias = conv.bias.contiguous()
+        if torch.is_grad_enabled() and (z.requires_grad or bias.requires_grad):
+            return _FusedEpilogue.apply(z, bias)
+        return _EXT.fused_epilogue(z, bias, False)[0]
+```''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <vector>
+
+std::vector<torch::Tensor> fused_epilogue(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux);
+"""
+
+_CUDA = r"""
+#include <torch/extension.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr int kWarp = 32;
+constexpr int kGroups = 4;
+
+// Equal values keep the earlier channel. The first NaN wins over every
+// numeric value and is retained over any subsequent NaN.
+__device__ __forceinline__ bool wins(float candidate, float best) {
+    return !(best <= candidate) && !isnan(best);
+}
+
+template <int V, bool Save, bool Fixed64>
+__global__ void epilogue_kernel(
+    const float* __restrict__ z,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first_tanh,
+    int* __restrict__ argmin,
+    int channels,
+    int64_t spatial,
+    unsigned int tiles)
+{
+    const int lane = threadIdx.x;
+    const int group = threadIdx.y;
+    const unsigned int n = blockIdx.x / tiles;
+    const unsigned int tile = blockIdx.x - n * tiles;
+    const int64_t p = (static_cast<int64_t>(tile) * kWarp + lane) * V;
+    const bool active = p < spatial;
+
+    const int span = Fixed64 ? 16 : (channels + kGroups - 1) / kGroups;
+    const int lo = group * span;
+    const int count = Fixed64 ? 16 : min(span, channels - lo);
+
+    // Warp zero retains its own partial minimum in registers.
+    __shared__ float partial[(kGroups - 1) * V * kWarp];
+    __shared__ int partial_index[Save ? (kGroups - 1) * V * kWarp : 1];
+
+    float best[V];
+    int index[V];
+    #pragma unroll
+    for (int j = 0; j < V; ++j) {
+        best[j] = CUDART_INF_F;
+        if constexpr (Save) index[j] = lo;
+    }
+
+    if (active) {
+        const float* base = z + (static_cast<int64_t>(n) * channels) * spatial + p;
+
+        #pragma unroll 4
+        for (int k = 0; k < count; ++k) {
+            const int c = lo + k;
+            const float* src = base + static_cast<int64_t>(c) * spatial;
+            const float b = bias[c];
+            float values[V];
+
+            if constexpr (V == 4) {
+                const float4 v = *reinterpret_cast<const float4*>(src);
+                values[0] = v.x;
+                values[1] = v.y;
+                values[2] = v.z;
+                values[3] = v.w;
+            } else {
+                values[0] = *src;
+            }
+
+            #pragma unroll
+            for (int j = 0; j < V; ++j) {
+                const float value = values[j] + b;
+                if (wins(value, best[j])) {
+                    best[j] = value;
+                    if constexpr (Save) index[j] = c;
+                }
+            }
+        }
+
+        if (group != 0) {
+            #pragma unroll
+            for (int j = 0; j < V; ++j) {
+                const int slot = ((group - 1) * V + j) * kWarp + lane;
+                partial[slot] = best[j];
+                if constexpr (Save) partial_index[slot] = index[j];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (group == 0 && active) {
+        const int64_t dst = static_cast<int64_t>(n) * spatial + p;
+        float first[V];
+        float result[V];
+
+        #pragma unroll
+        for (int j = 0; j < V; ++j) {
+            // Groups own contiguous channel ranges, so merging them in
+            // order preserves torch.min\'s first-index tie behavior.
+            #pragma unroll
+            for (int g = 0; g < kGroups - 1; ++g) {
+                const int slot = (g * V + j) * kWarp + lane;
+                const float value = partial[slot];
+                if (wins(value, best[j])) {
+                    best[j] = value;
+                    if constexpr (Save) index[j] = partial_index[slot];
+                }
+            }
+
+            first[j] = tanhf(best[j]);
+            result[j] = tanhf(first[j]);
+        }
+
+        if constexpr (V == 4) {
+            *reinterpret_cast<float4*>(out + dst) =
+                make_float4(result[0], result[1], result[2], result[3]);
+            if constexpr (Save) {
+                *reinterpret_cast<float4*>(first_tanh + dst) =
+                    make_float4(first[0], first[1], first[2], first[3]);
+                *reinterpret_cast<int4*>(argmin + dst) =
+                    make_int4(index[0], index[1], index[2], index[3]);
+            }
+        } else {
+            out[dst] = result[0];
+            if constexpr (Save) {
+                first_tanh[dst] = first[0];
+                argmin[dst] = index[0];
+            }
+        }
+    }
+}
+
+template <int V, bool Save, bool Fixed64 = false>
+void launch(
+    const torch::Tensor& z,
+    const torch::Tensor& bias,
+    torch::Tensor& out,
+    torch::Tensor& first,
+    torch::Tensor& indices,
+    cudaStream_t stream)
+{
+    const int64_t spatial = z.size(2) * z.size(3);
+    const int64_t tiles = (spatial - 1) / (kWarp * V) + 1;
+    const int64_t blocks = z.size(0) * tiles;
+    TORCH_CHECK(blocks <= std::numeric_limits<int>::max(),
+                "epilogue grid is too large");
+
+    float* first_ptr = nullptr;
+    int* index_ptr = nullptr;
+    if constexpr (Save) {
+        first_ptr = first.data_ptr<float>();
+        index_ptr = indices.data_ptr<int>();
+    }
+
+    epilogue_kernel<V, Save, Fixed64>
+        <<<static_cast<unsigned int>(blocks), dim3(kWarp, kGroups), 0, stream>>>(
+            z.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(),
+            first_ptr, index_ptr, static_cast<int>(z.size(1)), spatial,
+            static_cast<unsigned int>(tiles));
+}
+
+template <bool Save>
+void dispatch(
+    const torch::Tensor& z,
+    const torch::Tensor& bias,
+    torch::Tensor& out,
+    torch::Tensor& first,
+    torch::Tensor& indices,
+    cudaStream_t stream)
+{
+    const int64_t spatial = z.size(2) * z.size(3);
+    const bool vectorized =
+        spatial % 4 == 0 &&
+        reinterpret_cast<std::uintptr_t>(z.data_ptr<float>()) % 16 == 0;
+
+    if (vectorized && z.size(1) == 64) {
+        launch<4, Save, true>(z, bias, out, first, indices, stream);
+    } else if (vectorized) {
+        launch<4, Save>(z, bias, out, first, indices, stream);
+    } else {
+        launch<1, Save>(z, bias, out, first, indices, stream);
+    }
+}
+
+}  // namespace
+
+std::vector<torch::Tensor> fused_epilogue(
+    const torch::Tensor& z, const torch::Tensor& bias, bool save_aux)
+{
+    TORCH_CHECK(z.is_cuda() && bias.device() == z.device(),
+                "expected z and bias on the same CUDA device");
+    TORCH_CHECK(z.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "the fused epilogue expects FP32 tensors");
+    TORCH_CHECK(z.dim() == 4 && bias.dim() == 1 &&
+                z.size(1) > 0 && bias.size(0) == z.size(1) &&
+                z.size(1) <= std::numeric_limits<int>::max() - (kGroups - 1),
+                "invalid NCHW output or channel bias shape");
+    TORCH_CHECK(z.is_contiguous() && bias.is_contiguous(),
+                "expected contiguous NCHW output and contiguous bias");
+
+    const c10::cuda::CUDAGuard guard(z.device());
+    auto out = torch::empty({z.size(0), 1, z.size(2), z.size(3)}, z.options());
+    torch::Tensor first, indices;
+    if (save_aux) {
+        first = torch::empty_like(out);
+        indices = torch::empty(out.sizes(), out.options().dtype(at::kInt));
+    }
+
+    if (out.numel() != 0) {
+        const auto stream = c10::cuda::getCurrentCUDAStream(z.get_device()).stream();
+        if (save_aux) {
+            dispatch<true>(z, bias, out, first, indices, stream);
+        } else {
+            dispatch<false>(z, bias, out, first, indices, stream);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    if (save_aux) return {out, first, indices};
+    return {out};
+}
+"""
+
+_EXT = load_inline(
+    name="conv_bias_min_tanh2_autotuned_fp32_cuda",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["fused_epilogue"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class _FusedEpilogue(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, z, bias):
+        out, first, indices = _EXT.fused_epilogue(z, bias, True)
+        ctx.save_for_backward(out, first, indices)
+        ctx.conv_shape = z.shape
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        out, first, indices = ctx.saved_tensors
+        grad_min = grad_out * (1 - out.square()) * (1 - first.square())
+
+        grad_z = grad_min.new_zeros(ctx.conv_shape)
+        grad_z.scatter_(1, indices.to(torch.long), grad_min)
+        grad_bias = grad_z.sum(dim=(0, 2, 3)) if ctx.needs_input_grad[1] else None
+        return grad_z if ctx.needs_input_grad[0] else None, grad_bias
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        conv = self.conv
+        cudnn = torch.backends.cudnn
+
+        # Scope the process-wide benchmark flag to the bias-free convolution.
+        # Restoring it leaves the plan cache intact. Use separate processes
+        # for baseline and tuned timings so they cannot reuse each other\'s plans.
+        previous_benchmark = cudnn.benchmark
+        try:
+            cudnn.benchmark = True
+            z = F.conv2d(
+                x, conv.weight, None,
+                conv.stride, conv.padding, conv.dilation, conv.groups,
+            )
+        finally:
+            cudnn.benchmark = previous_benchmark
+
+        z = z.contiguous()
+        bias = conv.bias.contiguous()
+        if torch.is_grad_enabled() and (z.requires_grad or bias.requires_grad):
+            return _FusedEpilogue.apply(z, bias)
+        return _EXT.fused_epilogue(z, bias, False)[0]
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6.2-sol',
+code_gen_model='gpt-6.2-sol',
+stdout=None,
+stderr=None)

@@ -1,0 +1,3239 @@
+{'correct': True, 'latency': 6.87}
+Prev latency: 6.72
+New latency: 6.87
+Plan: The optimization is to replace the direct \(3\times3\) convolution with a **Winograd \(F(2\times2,3\times3)\) factorization**. The profile shows that filter packing is not the bottleneck. The expensive part is the 18 Tensor Core K steps needed to evaluate 144 input-channel/tap products per output channel and site.
+
+Winograd computes four neighboring outputs with 16 transform-domain products per input/output channel pair, instead of 36 direct products. This implementation keeps the original three-product TF32 compensation scheme, so the reduction in Tensor Core work comes from the factorization, not from dropping a precision term. A CTA produces up to 64 output sites. It transforms the input in shared memory, performs the inverse transform in registers, then applies bias, channel minimum, and both `tanh` operations. It never writes a transform-domain intermediate or a full convolution output to global memory.
+
+For the profiled shape, this changes the Tensor Core work from **1,728 to 768 warp-level MMA instructions per full CTA**. The input and inverse transforms add work, so that ratio is not an end-to-end speedup prediction. I have not measured the rewritten kernel on the target A100.
+
+```python
+import torch
+import torch.nn as nn
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <cstdint>
+#include <vector>
+
+std::vector<at::Tensor> winograd_forward(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups,
+    bool save);
+"""
+
+
+_CUDA = r"""
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr int Threads = 128;
+constexpr int TilesX = 16;          // Sixteen 2x2 Winograd tiles per CTA.
+constexpr int SitesX = 2 * TilesX;
+constexpr int CoTiles = 8;          // 64 output channels, eight per MMA tile.
+constexpr int DomainSize = 16;
+constexpr int PackStride = 2 * CoTiles * 32;
+constexpr int PackCount = DomainSize * PackStride;
+
+struct Geometry {
+    int n, ci, ih, iw, co, kh, kw, oh, ow;
+    int sy, sx, py, px, dy, dx, groups;
+};
+
+struct Pick {
+    float value;
+    int channel;
+};
+
+__device__ __forceinline__ Pick empty_pick() {
+    return {CUDART_INF_F, 0x7fffffff};
+}
+
+__device__ __forceinline__ Pick merge(Pick a, Pick b) {
+    const bool an = isnan(a.value);
+    const bool bn = isnan(b.value);
+    const bool take =
+        (bn && !an) || b.value < a.value ||
+        (((an && bn) || b.value == a.value) && b.channel < a.channel);
+    return take ? b : a;
+}
+
+__device__ __forceinline__ void write_site(
+    Pick p, int64_t i, float* out, float* first, int* winners) {
+    const float t = tanhf(p.value);
+    out[i] = tanhf(t);
+    if (first != nullptr) {
+        first[i] = t;
+        winners[i] = p.channel;
+    }
+}
+
+// One thread evaluates one site. This handles geometries outside F(2,3)
+// and repairs exceptional Winograd results without invoking the old kernel.
+__device__ __noinline__ Pick scalar_site(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ bias,
+    const Geometry& g, int n, int oy, int ox) {
+    const int cin = g.ci / g.groups;
+    const int cout = g.co / g.groups;
+    const int64_t in_plane = int64_t(g.ih) * g.iw;
+    const int64_t filter_plane = int64_t(g.kh) * g.kw;
+    const int64_t y0 = int64_t(oy) * g.sy - g.py;
+    const int64_t x0 = int64_t(ox) * g.sx - g.px;
+    Pick best = empty_pick();
+
+    for (int oc = 0; oc < g.co; ++oc) {
+        const int cbase = (oc / cout) * cin;
+        const float* image = x + (int64_t(n) * g.ci + cbase) * in_plane;
+        const float* filter = w + int64_t(oc) * cin * filter_plane;
+        float v = 0.0f;
+        for (int ic = 0; ic < cin; ++ic) {
+            for (int r = 0; r < g.kh; ++r) {
+                const int64_t iy = y0 + int64_t(r) * g.dy;
+                if (iy < 0 || iy >= g.ih) continue;
+                for (int s = 0; s < g.kw; ++s) {
+                    const int64_t ix = x0 + int64_t(s) * g.dx;
+                    if (ix >= 0 && ix < g.iw) {
+                        v = __fmaf_rn(
+                            image[int64_t(ic) * in_plane + iy * g.iw + ix],
+                            filter[int64_t(ic) * filter_plane +
+                                   int64_t(r) * g.kw + s],
+                            v);
+                    }
+                }
+            }
+        }
+        best = merge(best, {__fadd_rn(v, bias[oc]), oc});
+    }
+    return best;
+}
+
+__global__ void generic_sites(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    Geometry g) {
+    const int64_t plane = int64_t(g.oh) * g.ow;
+    const int64_t count = int64_t(g.n) * plane;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += int64_t(gridDim.x) * blockDim.x) {
+        const int n = i / plane;
+        const int64_t spatial = i - int64_t(n) * plane;
+        const int oy = spatial / g.ow;
+        const int ox = spatial - int64_t(oy) * g.ow;
+        write_site(scalar_site(x, w, bias, g, n, oy, ox),
+                   i, out, first, winners);
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+__device__ __forceinline__ unsigned tf32(float x) {
+    unsigned h;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(h) : "f"(x));
+    return h;
+}
+
+__device__ __forceinline__ unsigned lo_tf32(float x, unsigned h) {
+    return tf32(__fsub_rn(x, __uint_as_float(h)));
+}
+
+__device__ __forceinline__ void mma(
+    float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+    unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Row r of G * g * G^T, where g is one 3x3 filter.
+__device__ __forceinline__ float4 filter_row(const float* g, int r) {
+    float a, b, c;
+    if (r == 0 || r == 3) {
+        const float* p = g + (r == 0 ? 0 : 6);
+        a = p[0]; b = p[1]; c = p[2];
+    } else if (r == 1) {
+        a = 0.5f * ((g[0] + g[3]) + g[6]);
+        b = 0.5f * ((g[1] + g[4]) + g[7]);
+        c = 0.5f * ((g[2] + g[5]) + g[8]);
+    } else {
+        a = 0.5f * ((g[0] - g[3]) + g[6]);
+        b = 0.5f * ((g[1] - g[4]) + g[7]);
+        c = 0.5f * ((g[2] - g[5]) + g[8]);
+    }
+    return make_float4(a, 0.5f * ((a + b) + c),
+                       0.5f * ((a - b) + c), c);
+}
+
+__device__ __forceinline__ void put_filter(uint4* dst, float a, float b) {
+    const unsigned ah = tf32(a);
+    const unsigned bh = tf32(b);
+    *dst = make_uint4(ah, bh, lo_tf32(a, ah), lo_tf32(b, bh));
+}
+
+#endif
+
+__global__ void transform_filters(
+    const float* __restrict__ weight, uint4* __restrict__ packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 4 * PackStride) return;
+    const int r = i / PackStride;
+    const int reg = i % PackStride;
+    const int lane = reg & 31;
+    const int j = (reg >> 5) & 7;
+    const int k = reg >> 8;
+    const int oc = j * 8 + (lane >> 2);
+    const int ic = k * 8 + (lane & 3);
+    const float* w = weight + (oc * 16 + ic) * 9;
+    const float4 a = filter_row(w, r);
+    const float4 b = filter_row(w + 4 * 9, r);
+    uint4* dst = packed + (r * 4) * PackStride + reg;
+    put_filter(dst + 0 * PackStride, a.x, b.x);
+    put_filter(dst + 1 * PackStride, a.y, b.y);
+    put_filter(dst + 2 * PackStride, a.z, b.z);
+    put_filter(dst + 3 * PackStride, a.w, b.w);
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+template <bool Vec>
+__device__ __forceinline__ float4 load_row(
+    const float* image, int y, int x, int ih, int iw) {
+    if (y >= ih || x >= iw) return make_float4(0, 0, 0, 0);
+    const float* p = image + int64_t(y) * iw + x;
+    if constexpr (Vec) {
+        // x and iw are even, and the input base is 8-byte aligned.
+        const float2* vp = reinterpret_cast<const float2*>(p);
+        const float2 a = vp[0];
+        const float2 b = x + 2 < iw ? vp[1] : make_float2(0, 0);
+        return make_float4(a.x, a.y, b.x, b.y);
+    } else {
+        return make_float4(
+            p[0], x + 1 < iw ? p[1] : 0.0f,
+            x + 2 < iw ? p[2] : 0.0f, x + 3 < iw ? p[3] : 0.0f);
+    }
+}
+
+__device__ __forceinline__ float4 add4(float4 a, float4 b) {
+    return make_float4(a.x+b.x, a.y+b.y, a.z+b.z, a.w+b.w);
+}
+
+__device__ __forceinline__ float4 sub4(float4 a, float4 b) {
+    return make_float4(a.x-b.x, a.y-b.y, a.z-b.z, a.w-b.w);
+}
+
+// For an MMA A fragment, each of the four K lanes reads a different
+// eight-bank group. The XOR also preserves coalesced producer stores.
+__device__ __forceinline__ int a_index(int ic, int tile) {
+    return ic * TilesX + (tile ^ ((ic & 2) * 4));
+}
+
+__device__ __forceinline__ void put_input(
+    unsigned* hi, unsigned* lo, int f, int pos, float v) {
+    const int i = f * 16 * TilesX + pos;
+    const unsigned h = tf32(v);
+    hi[i] = h;
+    lo[i] = lo_tf32(v, h);
+}
+
+// One transform component: 16 spatial tiles x 16 output channels per warp.
+__device__ __forceinline__ void domain_product(
+    const unsigned* hi, const unsigned* lo,
+    const uint4* packed, int f, int warp, int lane,
+    float (&out)[2][4]) {
+    const unsigned* ah = hi + f * 16 * TilesX;
+    const unsigned* al = lo + f * 16 * TilesX;
+    const int t = lane >> 2;
+    const int sub = lane & 3;
+    float acc[2][4] = {};
+    float correction[2][4] = {};
+
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int ic = 8 * k + sub;
+        const int a0 = a_index(ic, t);
+        const int a1 = a_index(ic, t + 8);
+        const int a2 = a_index(ic + 4, t);
+        const int a3 = a_index(ic + 4, t + 8);
+        const unsigned h0 = ah[a0], h1 = ah[a1], h2 = ah[a2], h3 = ah[a3];
+        const unsigned l0 = al[a0], l1 = al[a1], l2 = al[a2], l3 = al[a3];
+        const uint4* bp = packed + f * PackStride +
+                        (k * CoTiles + 2 * warp) * 32 + lane;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint4 b = __ldg(bp + j * 32);
+            mma(acc[j],        h0, h1, h2, h3, b.x, b.y);
+            mma(correction[j], h0, h1, h2, h3, b.z, b.w);
+            mma(correction[j], l0, l1, l2, l3, b.x, b.y);
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (int e = 0; e < 4; ++e)
+            out[j][e] = acc[j][e] + correction[j][e];
+    }
+}
+
+__device__ __forceinline__ Pick quad_min(Pick p) {
+    #pragma unroll
+    for (int d = 2; d > 0; d >>= 1) {
+        const Pick q{
+            __shfl_down_sync(0xffffffffu, p.value, d, 4),
+            __shfl_down_sync(0xffffffffu, p.channel, d, 4)
+        };
+        p = merge(p, q);
+    }
+    return p;
+}
+
+#endif
+
+template <bool Vec>
+__global__ __launch_bounds__(Threads, 4) void winograd_sites(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ bias,
+    const uint4* __restrict__ packed,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    Geometry g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ unsigned hi[DomainSize * 16 * TilesX];
+    __shared__ unsigned lo[DomainSize * 16 * TilesX];
+    __shared__ Pick partial[4][2 * SitesX];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int tile = tid & 15;
+    const int n = blockIdx.z;
+    const int y = 2 * blockIdx.y;
+    const int xbase = SitesX * blockIdx.x;
+    const int in_x = xbase + 2 * tile;
+
+    // B^T d B: first transform down the four input rows, then across.
+    #pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        const int ic = (tid >> 4) + 8 * part;
+        const float* image = x + (int64_t(n) * 16 + ic) * g.ih * g.iw;
+        const float4 a = load_row<Vec>(image, y + 0, in_x, g.ih, g.iw);
+        const float4 b = load_row<Vec>(image, y + 1, in_x, g.ih, g.iw);
+        const float4 c = load_row<Vec>(image, y + 2, in_x, g.ih, g.iw);
+        const float4 d = load_row<Vec>(image, y + 3, in_x, g.ih, g.iw);
+        const float4 rows[4] = {sub4(a,c), add4(b,c), sub4(c,b), sub4(b,d)};
+        const int pos = a_index(ic, tile);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float4 v = rows[r];
+            put_input(hi, lo, 4*r + 0, pos, v.x - v.z);
+            put_input(hi, lo, 4*r + 1, pos, v.y + v.z);
+            put_input(hi, lo, 4*r + 2, pos, v.z - v.y);
+            put_input(hi, lo, 4*r + 3, pos, v.y - v.w);
+        }
+    }
+    __syncthreads();
+
+    // A^T M A, streamed one transform row at a time. For each row:
+    // left = m0 + m1 + m2, right = m1 - m2 - m3.
+    // Apply the same pattern vertically to produce the four output sites.
+    float spatial[4][2][4] = {};
+    #pragma unroll 1
+    for (int r = 0; r < 4; ++r) {
+        float left[2][4], right[2][4], m[2][4];
+        domain_product(hi, lo, packed, 4*r + 0, warp, lane, left);
+        domain_product(hi, lo, packed, 4*r + 1, warp, lane, right);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) left[j][e] += right[j][e];
+        }
+        domain_product(hi, lo, packed, 4*r + 2, warp, lane, m);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                left[j][e] += m[j][e];
+                right[j][e] -= m[j][e];
+            }
+        }
+        domain_product(hi, lo, packed, 4*r + 3, warp, lane, m);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                right[j][e] -= m[j][e];
+                if (r != 3) {
+                    spatial[0][j][e] += left[j][e];
+                    spatial[1][j][e] += right[j][e];
+                }
+                if (r == 1) {
+                    spatial[2][j][e] = left[j][e];
+                    spatial[3][j][e] = right[j][e];
+                } else if (r >= 2) {
+                    spatial[2][j][e] -= left[j][e];
+                    spatial[3][j][e] -= right[j][e];
+                }
+            }
+        }
+    }
+
+    const int sub = lane & 3;
+    const int quad = lane >> 2;
+    const int c0 = 16 * warp + 2 * sub;
+    const float b00 = bias[c0],     b01 = bias[c0 + 1];
+    const float b10 = bias[c0 + 8], b11 = bias[c0 + 9];
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        Pick p{spatial[s][0][0] + b00, c0};
+        p = merge(p, {spatial[s][0][1] + b01, c0 + 1});
+        p = merge(p, {spatial[s][1][0] + b10, c0 + 8});
+        p = quad_min(merge(p, {spatial[s][1][1] + b11, c0 + 9}));
+        Pick q{spatial[s][0][2] + b00, c0};
+        q = merge(q, {spatial[s][0][3] + b01, c0 + 1});
+        q = merge(q, {spatial[s][1][2] + b10, c0 + 8});
+        q = quad_min(merge(q, {spatial[s][1][3] + b11, c0 + 9}));
+        if (sub == 0) {
+            const int index = (s >> 1) * SitesX + 2 * quad + (s & 1);
+            partial[warp][index] = p;
+            partial[warp][index + 16] = q;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 2 * SitesX) {
+        const int oy = y + tid / SitesX;
+        const int ox = xbase + tid % SitesX;
+        if (oy < g.oh && ox < g.ow) {
+            Pick p = merge(merge(partial[0][tid], partial[1][tid]),
+                           merge(partial[2][tid], partial[3][tid]));
+            // Transform arithmetic can spread NaN/Inf within a tile.
+            if (!isfinite(p.value))
+                p = scalar_site(x, w, bias, g, n, oy, ox);
+            const int64_t i = (int64_t(n) * g.oh + oy) * g.ow + ox;
+            write_site(p, i, out, first, winners);
+        }
+    }
+#endif
+}
+
+}  // namespace
+
+std::vector<at::Tensor> winograd_forward(
+    const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups, bool save) {
+    TORCH_CHECK(x.is_cuda() && weight.device() == x.device() &&
+                bias.device() == x.device(), "expected tensors on the same CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat && weight.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat, "expected FP32 tensors");
+    TORCH_CHECK(x.dim() == 4 && weight.dim() == 4 && bias.dim() == 1,
+                "expected NCHW input, OIHW weight, and 1-D bias");
+    TORCH_CHECK(stride.size() == 2 && padding.size() == 2 && dilation.size() == 2,
+                "expected two spatial convolution parameters");
+
+    constexpr int64_t imax = std::numeric_limits<int>::max();
+    for (auto d : x.sizes()) TORCH_CHECK(d <= imax, "input dimension too large");
+    for (auto d : weight.sizes()) TORCH_CHECK(d <= imax, "weight dimension too large");
+    for (int j = 0; j < 2; ++j) {
+        TORCH_CHECK(stride[j] > 0 && stride[j] <= imax &&
+                    dilation[j] > 0 && dilation[j] <= imax &&
+                    padding[j] >= 0 && padding[j] <= imax,
+                    "invalid convolution geometry");
+    }
+    TORCH_CHECK(groups > 0 && groups <= imax && x.size(1) > 0 &&
+                weight.size(0) > 0 && x.size(1) == weight.size(1) * groups &&
+                weight.size(0) % groups == 0 && bias.size(0) == weight.size(0),
+                "invalid convolution channels");
+    TORCH_CHECK(x.size(2) > 0 && x.size(3) > 0 &&
+                weight.size(2) > 0 && weight.size(3) > 0, "empty spatial dimension");
+
+    const int64_t nh = x.size(2) + 2 * padding[0] -
+                       dilation[0] * (weight.size(2) - 1) - 1;
+    const int64_t nw = x.size(3) + 2 * padding[1] -
+                       dilation[1] * (weight.size(3) - 1) - 1;
+    TORCH_CHECK(nh >= 0 && nw >= 0, "kernel exceeds padded input");
+    const int64_t oh = nh / stride[0] + 1;
+    const int64_t ow = nw / stride[1] + 1;
+    TORCH_CHECK(oh <= imax && ow <= imax, "output dimension too large");
+
+    const Geometry g{
+        int(x.size(0)), int(x.size(1)), int(x.size(2)), int(x.size(3)),
+        int(weight.size(0)), int(weight.size(2)), int(weight.size(3)),
+        int(oh), int(ow), int(stride[0]), int(stride[1]),
+        int(padding[0]), int(padding[1]), int(dilation[0]), int(dilation[1]),
+        int(groups)
+    };
+
+    const c10::cuda::CUDAGuard guard(x.device());
+    const std::vector<int64_t> shape{x.size(0), 1, oh, ow};
+    auto out = at::empty(shape, x.options());
+    at::Tensor first, winners;
+    if (save) {
+        first = at::empty(shape, x.options());
+        winners = at::empty(shape, x.options().dtype(at::kInt));
+    }
+
+    if (out.numel() != 0) {
+        const auto xc = x.contiguous();
+        const auto wc = weight.contiguous();
+        const auto bc = bias.contiguous();
+        const float* xp = xc.data_ptr<float>();
+        const float* wp = wc.data_ptr<float>();
+        const float* bp = bc.data_ptr<float>();
+        float* op = out.data_ptr<float>();
+        float* fp = save ? first.data_ptr<float>() : nullptr;
+        int* ip = save ? winners.data_ptr<int>() : nullptr;
+        const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+
+        const bool use_winograd =
+            g.ci == 16 && g.co == 64 && g.kh == 3 && g.kw == 3 &&
+            g.groups == 1 && g.sy == 1 && g.sx == 1 &&
+            g.py == 0 && g.px == 0 && g.dy == 1 && g.dx == 1 &&
+            g.n <= 65535 && (oh + 1) / 2 <= 65535 && ow <= imax - SitesX &&
+            at::cuda::getCurrentDeviceProperties()->major >= 8;
+
+        if (use_winograd) {
+            auto storage = at::empty({PackCount, 4}, x.options().dtype(at::kInt));
+            auto* packed = reinterpret_cast<uint4*>(storage.data_ptr<int>());
+            transform_filters<<<4 * PackStride / Threads, Threads, 0, stream>>>(
+                wp, packed);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+            const dim3 grid((g.ow + SitesX - 1) / SitesX, (g.oh + 1) / 2, g.n);
+            const bool vec = (g.iw % 2 == 0) &&
+                             (reinterpret_cast<std::uintptr_t>(xp) % 8 == 0);
+            if (vec) {
+                winograd_sites<true><<<grid, Threads, 0, stream>>>(
+                    xp, wp, bp, packed, op, fp, ip, g);
+            } else {
+                winograd_sites<false><<<grid, Threads, 0, stream>>>(
+                    xp, wp, bp, packed, op, fp, ip, g);
+            }
+        } else {
+            const int blocks = int(std::min<int64_t>(
+                (out.numel() - 1) / Threads + 1, 65535));
+            generic_sites<<<blocks, Threads, 0, stream>>>(xp, wp, bp, op, fp, ip, g);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    if (save) return {out, first, winners};
+    return {out};
+}
+"""
+
+
+_ext = load_inline(
+    name="fused_winograd23_conv_min_tanh_a100",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["winograd_forward"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class _WinogradMinTanh(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias, stride, padding, dilation, groups):
+        out, first, winners = _ext.winograd_forward(
+            x, weight, bias, stride, padding, dilation, groups, True
+        )
+        ctx.save_for_backward(x, weight, out, first, winners)
+        ctx.geometry = (stride, padding, dilation, groups)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        x, weight, out, first, winners = ctx.saved_tensors
+        stride, padding, dilation, groups = ctx.geometry
+        need_x, need_w, need_b = ctx.needs_input_grad[:3]
+
+        grad = torch.ops.aten.tanh_backward.default(grad_out, out)
+        grad = torch.ops.aten.tanh_backward.default(grad, first)
+        grad_conv = grad.new_zeros(
+            (x.shape[0], weight.shape[0], out.shape[2], out.shape[3])
+        )
+        grad_conv.scatter_(1, winners.to(torch.int64), grad)
+        grad_bias = grad_conv.sum(dim=(0, 2, 3)) if need_b else None
+
+        grad_x = grad_weight = None
+        if need_x or need_w:
+            grad_x, grad_weight, _ = torch.ops.aten.convolution_backward.default(
+                grad_conv, x, weight, None, stride, padding, dilation,
+                False, (0, 0), groups, (need_x, need_w, False),
+            )
+        return grad_x, grad_weight, grad_bias, None, None, None
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        c = self.conv
+        args = (x, c.weight, c.bias, c.stride, c.padding, c.dilation, c.groups)
+        if torch.is_grad_enabled() and (
+            x.requires_grad or c.weight.requires_grad or c.bias.requires_grad
+        ):
+            return _WinogradMinTanh.apply(*args)
+        return _ext.winograd_forward(*args, False)[0]
+```
+
+For validation, use the original full-FP32 cuDNN reference and tolerance, and time the whole forward including `transform_filters`. Winograd changes the order of floating-point operations, so nearly tied channels can select different winners even when the forward values agree within tolerance. Exact ties in the values computed by the kernel still select the lowest channel index.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, applies minimum operation, Tanh, and another Tanh.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = torch.min(x, dim=1, keepdim=True)[0] # Apply minimum operation along the channel dimension
+        x = torch.tanh(x)
+        x = torch.tanh(x)
+        return x
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]''',
+score=19.3,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 18.54 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 13.95 ms (75%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 2.87 ms (16%); void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::MinOps<float>, unsigned int,... 1.64 ms (9%); void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{l... 0.08 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 13.95 ms (75%); aten::add_ 2.87 ms (16%); aten::min 1.64 ms (9%); aten::tanh 0.08 ms (0%)'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''**Phase 1 plan: replace the post-convolution operations with one inline CUDA kernel.** Keep the cuDNN convolution in FP32, but call `F.conv2d` with `bias=None`. Pass its output and `self.conv.bias` to the custom kernel, which applies the bias, reduces across channels, and evaluates both `tanh` operations. Keep `self.conv` as the parameter holder so initialization and state-dict keys stay unchanged.
+
+The convolution produces a `[128, 64, 254, 254]` tensor containing **2.11 GB** of FP32 values. The standalone bias addition reads and writes that entire tensor—about **4.23 GB** of traffic—before the minimum reduction reads it again. Applying bias as each value is loaded for the reduction eliminates that full-tensor pass.
+
+1. **Map CUDA threads to spatial positions.** Launch blocks over batch items and tiles of the flattened `H × W` plane. For the target shape, each thread loads four adjacent positions with `float4` and keeps four running minima in registers. At each channel, neighboring threads read contiguous addresses, so the loads are coalesced. Each thread handles all 64 channels for its positions; no cross-thread reduction is needed. Start with 128 threads per block and guard the last tile.
+2. **Preserve the operation order.** Add `bias[c]` to each loaded value *before* comparing it with the running minimum. Traverse channels in order, keeping the first equal minimum and propagating NaNs as `torch.min` does. After the reduction, apply `tanhf` twice and write directly to `[N, 1, H, W]`. Do not use `--use_fast_math`. If gradients are needed, save the winning channel and the first `tanh` result for a custom autograd backward; inference does not need to write either.
+3. **Build and call the extension from the same Python file.** Put the binding and launcher declaration in `cpp_sources`, and the launcher and `__global__` kernel in `cuda_sources`. Compile with `load_inline` outside the timed forward path and launch on PyTorch’s current CUDA stream. `ModelNew.forward` always uses the fused kernel after the bias-free convolution; there is no fallback to the original sequence.
+
+Validate against the original model with identical weights, then benchmark warmed-up forwards on the A100. The profiler should show the standalone `aten::add_`, `aten::min`, and `aten::tanh` kernels replaced by one launch. The **4.59 ms** spent in those operations is the optimization target, not the expected savings: the fused kernel still has to read the convolution output, and the **13.95 ms** convolution is unchanged.''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <vector>
+
+std::vector<at::Tensor> bias_min_tanh_cuda(
+    const at::Tensor& x, const at::Tensor& bias, bool save);
+"""
+
+_CUDA = r"""
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <cstdint>
+#include <vector>
+
+constexpr int kThreads = 128;
+
+template <bool Save>
+__device__ __forceinline__ void update_min(
+    float value, int channel, float& best, int& winner) {
+    // Strict comparison retains the first tie, including signed zeros.
+    // An unordered comparison selects the first NaN and then keeps it.
+    const bool take = !(value >= best) && !isnan(best);
+    best = take ? value : best;
+    if constexpr (Save) {
+        winner = take ? channel : winner;
+    }
+}
+
+template <bool Save, int StaticChannels>
+__global__ __launch_bounds__(kThreads)
+void reduce_vec4(
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    int channels,
+    int64_t plane) {
+    const int64_t s = 4 * (int64_t(blockIdx.x) * kThreads + threadIdx.x);
+    if (s >= plane) return;
+
+    const int64_t dst = int64_t(blockIdx.y) * plane + s;
+    const float* row = x + int64_t(blockIdx.y) * channels * plane + s;
+    const int count = StaticChannels == 0 ? channels : StaticChannels;
+
+    float4 m = make_float4(
+        CUDART_INF_F, CUDART_INF_F, CUDART_INF_F, CUDART_INF_F);
+    int4 w = make_int4(0, 0, 0, 0);
+
+    #pragma unroll 4
+    for (int c = 0; c < count; ++c) {
+        const float4 v =
+            *reinterpret_cast<const float4*>(row + int64_t(c) * plane);
+        const float b = bias[c];
+        update_min<Save>(__fadd_rn(v.x, b), c, m.x, w.x);
+        update_min<Save>(__fadd_rn(v.y, b), c, m.y, w.y);
+        update_min<Save>(__fadd_rn(v.z, b), c, m.z, w.z);
+        update_min<Save>(__fadd_rn(v.w, b), c, m.w, w.w);
+    }
+
+    const float4 t = make_float4(
+        tanhf(m.x), tanhf(m.y), tanhf(m.z), tanhf(m.w));
+    *reinterpret_cast<float4*>(out + dst) = make_float4(
+        tanhf(t.x), tanhf(t.y), tanhf(t.z), tanhf(t.w));
+
+    if constexpr (Save) {
+        *reinterpret_cast<float4*>(first + dst) = t;
+        *reinterpret_cast<int4*>(winners + dst) = w;
+    }
+}
+
+// Handles unaligned spatial planes and strided convolution outputs without
+// materializing a contiguous copy of the convolution output.
+template <bool Save>
+__global__ __launch_bounds__(kThreads)
+void reduce_strided(
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    int channels,
+    int64_t plane,
+    int64_t width,
+    int64_t sn, int64_t sc, int64_t sh, int64_t sw) {
+    const int64_t s = int64_t(blockIdx.x) * kThreads + threadIdx.x;
+    if (s >= plane) return;
+
+    const int64_t n = blockIdx.y;
+    const int64_t h = s / width;
+    const int64_t col = s - h * width;
+    const float* row = x + n * sn + h * sh + col * sw;
+
+    float best = CUDART_INF_F;
+    int winner = 0;
+    #pragma unroll 4
+    for (int c = 0; c < channels; ++c) {
+        update_min<Save>(
+            __fadd_rn(row[int64_t(c) * sc], bias[c]), c, best, winner);
+    }
+
+    const int64_t dst = n * plane + s;
+    const float t = tanhf(best);
+    out[dst] = tanhf(t);
+    if constexpr (Save) {
+        first[dst] = t;
+        winners[dst] = winner;
+    }
+}
+
+template <bool Save>
+void launch_reduce(
+    const at::Tensor& x,
+    const at::Tensor& bias,
+    at::Tensor& out,
+    at::Tensor& first,
+    at::Tensor& winners,
+    cudaStream_t stream) {
+    const int channels = static_cast<int>(x.size(1));
+    const int64_t plane = x.size(2) * x.size(3);
+    const float* xp = x.data_ptr<float>();
+    const float* bp = bias.data_ptr<float>();
+    float* op = out.data_ptr<float>();
+    float* tp = Save ? first.data_ptr<float>() : nullptr;
+    int* wp = Save ? winners.data_ptr<int>() : nullptr;
+
+    const bool vectorized =
+        x.is_contiguous() && plane % 4 == 0 &&
+        (reinterpret_cast<std::uintptr_t>(xp) & 15) == 0;
+
+    const int tile = vectorized ? 4 * kThreads : kThreads;
+    const dim3 grid(
+        static_cast<unsigned>((plane + tile - 1) / tile),
+        static_cast<unsigned>(x.size(0)));
+
+    if (vectorized) {
+        if (channels == 64) {
+            reduce_vec4<Save, 64><<<grid, kThreads, 0, stream>>>(
+                xp, bp, op, tp, wp, channels, plane);
+        } else {
+            reduce_vec4<Save, 0><<<grid, kThreads, 0, stream>>>(
+                xp, bp, op, tp, wp, channels, plane);
+        }
+    } else {
+        reduce_strided<Save><<<grid, kThreads, 0, stream>>>(
+            xp, bp, op, tp, wp, channels, plane, x.size(3),
+            x.stride(0), x.stride(1), x.stride(2), x.stride(3));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+std::vector<at::Tensor> bias_min_tanh_cuda(
+    const at::Tensor& x, const at::Tensor& bias, bool save) {
+    TORCH_CHECK(x.is_cuda() && bias.device() == x.device(),
+                "expected convolution output and bias on the same CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "expected FP32 convolution output and bias");
+    TORCH_CHECK(x.dim() == 4 && x.size(1) > 0 &&
+                bias.dim() == 1 && bias.size(0) == x.size(1),
+                "expected NCHW input and one bias per channel");
+    TORCH_CHECK(x.size(0) <= 65535, "batch exceeds the CUDA grid y limit");
+
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto shape = {x.size(0), int64_t(1), x.size(2), x.size(3)};
+    auto out = at::empty(shape, x.options());
+    at::Tensor first, winners;
+    if (save) {
+        first = at::empty(shape, x.options());
+        winners = at::empty(shape, x.options().dtype(at::kInt));
+    }
+
+    if (out.numel() != 0) {
+        const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device());
+        const auto bias_contiguous = bias.contiguous();
+        if (save) {
+            launch_reduce<true>(x, bias_contiguous, out, first, winners, stream.stream());
+        } else {
+            launch_reduce<false>(x, bias_contiguous, out, first, winners, stream.stream());
+        }
+    }
+
+    if (save) return {out, first, winners};
+    return {out};
+}
+"""
+
+_ext = load_inline(
+    name="fused_conv_bias_min_double_tanh_fp32",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["bias_min_tanh_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class _BiasMinTanh(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, bias):
+        out, first, winners = _ext.bias_min_tanh_cuda(x, bias, True)
+        ctx.save_for_backward(out, first, winners)
+        ctx.conv_shape = x.shape
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        out, first, winners = ctx.saved_tensors
+        grad = torch.ops.aten.tanh_backward.default(grad_out, out)
+        grad = torch.ops.aten.tanh_backward.default(grad, first)
+
+        # torch.min(dim=...) routes the gradient to the first winning channel.
+        grad_conv = grad.new_zeros(ctx.conv_shape)
+        grad_conv.scatter_(1, winners.to(torch.int64), grad)
+        grad_bias = (
+            grad_conv.sum(dim=(0, 2, 3)) if ctx.needs_input_grad[1] else None
+        )
+        return grad_conv if ctx.needs_input_grad[0] else None, grad_bias
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        conv = self.conv
+        y = F.conv2d(
+            x, conv.weight, None, conv.stride, conv.padding,
+            conv.dilation, conv.groups,
+        )
+        if torch.is_grad_enabled() and (y.requires_grad or conv.bias.requires_grad):
+            return _BiasMinTanh.apply(y, conv.bias)
+        return _ext.bias_min_tanh_cuda(y, conv.bias, False)[0]
+
+
+if __name__ == "__main__":
+    # Optional correctness check and warmed-up benchmark. Extension compilation
+    # happens before timing, and both paths use the same convolution parameters.
+    torch.manual_seed(0)
+    model = ModelNew(16, 64, 3).cuda().eval()
+    x = torch.rand(128, 16, 256, 256, device="cuda")
+
+    with torch.inference_mode():
+        expected = model.conv(x).min(dim=1, keepdim=True).values.tanh().tanh()
+        torch.testing.assert_close(model(x), expected, rtol=1e-5, atol=2e-6)
+        del expected
+
+        warmup, iterations = 8, 30
+        for fused in (False, True):
+            start = torch.cuda.Event(enable_timing=True)
+            stop = torch.cuda.Event(enable_timing=True)
+            for i in range(warmup + iterations):
+                if i == warmup:
+                    start.record()
+                if fused:
+                    result = model(x)
+                else:
+                    result = model.conv(x).min(dim=1, keepdim=True).values.tanh().tanh()
+            stop.record()
+            stop.synchronize()
+            print(f"{\'fused\' if fused else \'reference\'}: "
+                  f"{start.elapsed_time(stop) / iterations:.3f} ms/forward")
+            del result
+''',
+score=16.3,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 15.16 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 13.87 ms (92%); void reduce_vec4<false, 64>(float const*, float const*, float*, float*, int*, int, long) 1.29 ms (8%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 13.87 ms (92%)'],
+plan_gen_model='gpt-6.2-sol',
+code_gen_model='gpt-6.2-sol',
+stdout=None,
+stderr=None),
+plan='''**Selected optimization: replace the forward `F.conv2d` call with an inline CUDA convolution.** The profile puts 92% of GPU time in the convolution, so tuning the existing reduction alone cannot materially improve the 16.3 ms latency. At the benchmark shape, the convolution also writes a 2.11 GB tensor that the reduction immediately reads.
+
+The replacement uses an A100 Tensor Core kernel specialized for the `16 → 64`, `3×3`, stride-one convolution. Each block stages the input patch for 64 adjacent output positions, and each warp computes all 64 channels for its 16 positions. Because the warp owns the entire channel reduction, it can apply the existing bias–min–double-tanh epilogue before storing anything. The kernel uses **three-product TF32 compensation**, not plain TF32: it accumulates the high × high product and both high × residual cross terms. Other convolution geometries use a general CUDA kernel, not the original PyTorch forward. Training keeps the original gradient routing and uses PyTorch for the convolution backward.
+
+Here is the single-file implementation:
+
+```python
+import torch
+import torch.nn as nn
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <vector>
+
+std::vector<at::Tensor> conv_min_forward(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups,
+    bool save);
+"""
+
+_CUDA = r"""
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+namespace {
+
+constexpr int kThreads = 128;
+constexpr int kPacked = 18 * 8 * 32;
+constexpr int kPitch = 72;
+
+struct Geometry {
+    int n, ci, ih, iw, co, kh, kw, oh, ow;
+    int sy, sx, py, px, dy, dx, groups;
+};
+
+struct Pick {
+    float value;
+    int channel;
+};
+
+// Candidates within one lane are visited in ascending channel order.
+__device__ __forceinline__ Pick next_pick(Pick p, float value, int channel) {
+    return (!(value >= p.value) && !isnan(p.value))
+        ? Pick{value, channel} : p;
+}
+
+// Across lanes, break equal-value and NaN ties by channel index.
+__device__ __forceinline__ Pick merge_pick(Pick a, Pick b) {
+    const bool an = isnan(a.value);
+    const bool bn = isnan(b.value);
+    const bool take = (bn && !an) || (b.value < a.value) ||
+        (((an && bn) || b.value == a.value) && b.channel < a.channel);
+    return take ? b : a;
+}
+
+template <int Width>
+__device__ __forceinline__ Pick warp_min(Pick p) {
+    #pragma unroll
+    for (int d = Width / 2; d > 0; d >>= 1) {
+        Pick q{
+            __shfl_down_sync(0xffffffffu, p.value, d, Width),
+            __shfl_down_sync(0xffffffffu, p.channel, d, Width)
+        };
+        p = merge_pick(p, q);
+    }
+    return p;
+}
+
+template <bool Save>
+__device__ __forceinline__ void store_result(
+    Pick p, int64_t i, float* out, float* first, int* winners) {
+    const float t = tanhf(p.value);
+    out[i] = tanhf(t);
+    if constexpr (Save) {
+        first[i] = t;
+        winners[i] = p.channel;
+    }
+}
+
+__device__ __forceinline__ float conv_one(
+    const float* x, const float* w, Geometry g,
+    int n, int oy, int ox, int oc) {
+    const int cin = g.ci / g.groups;
+    const int cbase = (oc / (g.co / g.groups)) * cin;
+    const float* filter = w + int64_t(oc) * cin * g.kh * g.kw;
+    float sum = 0.0f;
+    for (int ic = 0; ic < cin; ++ic) {
+        for (int r = 0; r < g.kh; ++r) {
+            const int iy = oy * g.sy - g.py + r * g.dy;
+            if (static_cast<unsigned>(iy) >= static_cast<unsigned>(g.ih))
+                continue;
+            const float* row =
+                x + ((int64_t(n) * g.ci + cbase + ic) * g.ih + iy) * g.iw;
+            for (int s = 0; s < g.kw; ++s) {
+                const int ix = ox * g.sx - g.px + s * g.dx;
+                if (static_cast<unsigned>(ix) < static_cast<unsigned>(g.iw)) {
+                    sum = __fmaf_rn(
+                        row[ix], filter[(int64_t(ic) * g.kh + r) * g.kw + s],
+                        sum);
+                }
+            }
+        }
+    }
+    return sum;
+}
+
+template <bool Save>
+__global__ void general_conv(
+    const float* x, const float* w, const float* bias,
+    float* out, float* first, int* winners, Geometry g) {
+    constexpr int warps = kThreads / 32;
+    const int lane = threadIdx.x & 31;
+    const int64_t plane = int64_t(g.oh) * g.ow;
+    const int64_t sites = int64_t(g.n) * plane;
+    for (int64_t i = int64_t(blockIdx.x) * warps + threadIdx.x / 32;
+         i < sites; i += int64_t(gridDim.x) * warps) {
+        const int n = i / plane;
+        const int64_t s = i - int64_t(n) * plane;
+        const int oy = s / g.ow;
+        const int ox = s - int64_t(oy) * g.ow;
+        Pick p{CUDART_INF_F, lane};
+        for (int oc = lane; oc < g.co; oc += 32) {
+            const float value =
+                __fadd_rn(conv_one(x, w, g, n, oy, ox, oc), bias[oc]);
+            p = next_pick(p, value, oc);
+        }
+        p = warp_min<32>(p);
+        if (lane == 0) store_result<Save>(p, i, out, first, winners);
+    }
+}
+
+__device__ __forceinline__ unsigned to_tf32(float x) {
+    unsigned bits;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(bits) : "f"(x));
+    return bits;
+}
+
+__device__ __forceinline__ unsigned residual(float x, unsigned hi) {
+    return to_tf32(__fsub_rn(x, __uint_as_float(hi)));
+}
+
+// Pack exactly the B registers consumed by each lane:
+// [K tile][8-channel tile][lane] -> {hi0, hi1, lo0, lo1}.
+__global__ void pack_filters(const float* w, uint4* packed) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kPacked) return;
+    const int lane = i & 31;
+    const int j = (i >> 5) & 7;
+    const int k = i >> 8;
+    const int oc = j * 8 + (lane >> 2);
+    const int ic = (k & 1) * 8 + (lane & 3);
+    const int tap = k >> 1;
+    const float v0 = w[(oc * 16 + ic) * 9 + tap];
+    const float v1 = w[(oc * 16 + ic + 4) * 9 + tap];
+    const unsigned h0 = to_tf32(v0);
+    const unsigned h1 = to_tf32(v1);
+    packed[i] = make_uint4(h0, h1, residual(v0, h0), residual(v1, h1));
+}
+
+__device__ __forceinline__ void mma(
+    float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+    unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// An exceptional result can arise from the split itself (e.g. Inf - Inf).
+// Recompute that site directly rather than treating it as a split-TF32 result.
+__device__ __noinline__ Pick recompute_site(
+    const float* x, const float* w, const float* bias, Geometry g,
+    int n, int oy, int ox) {
+    Pick p{CUDART_INF_F, 0};
+    for (int oc = 0; oc < g.co; ++oc) {
+        const float v =
+            __fadd_rn(conv_one(x, w, g, n, oy, ox, oc), bias[oc]);
+        p = next_pick(p, v, oc);
+    }
+    return p;
+}
+
+template <bool Save>
+__global__ __launch_bounds__(kThreads) void tensor_conv(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const uint4* __restrict__ packed,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    Geometry g) {
+    __shared__ unsigned sh_hi[48 * kPitch];
+    __shared__ unsigned sh_lo[48 * kPitch];
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int quad = lane >> 2;
+    const int sub = lane & 3;
+    const int n = blockIdx.z;
+    const int oy = blockIdx.y;
+    const int bx = 64 * blockIdx.x;
+
+    // Three input rows, 16 channels, and 64 output columns plus halo.
+    // A pitch of 72 shifts successive channel rows by eight shared banks.
+    for (int line = warp; line < 48; line += 4) {
+        const int r = line >> 4;
+        const int ic = line & 15;
+        const float* row = x + ((int64_t(n) * 16 + ic) * g.ih + oy + r) * g.iw;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int col = lane + 32 * j;
+            if (col < 66) {
+                const float v = bx + col < g.iw ? row[bx + col] : 0.0f;
+                const unsigned h = to_tf32(v);
+                sh_hi[line * kPitch + col] = h;
+                sh_lo[line * kPitch + col] = residual(v, h);
+            }
+        }
+    }
+    __syncthreads();
+
+    float main[8][4] = {};
+    float corr[8][4] = {};
+    const int p0 = 16 * warp + quad;
+
+    #pragma unroll 1
+    for (int k = 0; k < 18; ++k) {
+        const int tap = k >> 1;
+        const int r = tap / 3;
+        const int s = tap - 3 * r;
+        const int ic = (k & 1) * 8 + sub;
+        const int a = (r * 16 + ic) * kPitch + p0 + s;
+
+        const unsigned h0 = sh_hi[a];
+        const unsigned h1 = sh_hi[a + 8];
+        const unsigned h2 = sh_hi[a + 4 * kPitch];
+        const unsigned h3 = sh_hi[a + 4 * kPitch + 8];
+        const unsigned l0 = sh_lo[a];
+        const unsigned l1 = sh_lo[a + 8];
+        const unsigned l2 = sh_lo[a + 4 * kPitch];
+        const unsigned l3 = sh_lo[a + 4 * kPitch + 8];
+
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint4 b = __ldg(packed + (k * 8 + j) * 32 + lane);
+            mma(main[j], h0, h1, h2, h3, b.x, b.y);
+            mma(corr[j], h0, h1, h2, h3, b.z, b.w);
+            mma(corr[j], l0, l1, l2, l3, b.x, b.y);
+        }
+    }
+
+    Pick p{CUDART_INF_F, sub * 2};
+    Pick q{CUDART_INF_F, sub * 2};
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int c = j * 8 + sub * 2;
+        const float b0 = bias[c];
+        const float b1 = bias[c + 1];
+        p = next_pick(p, __fadd_rn(__fadd_rn(main[j][0], corr[j][0]), b0), c);
+        p = next_pick(p, __fadd_rn(__fadd_rn(main[j][1], corr[j][1]), b1), c + 1);
+        q = next_pick(q, __fadd_rn(__fadd_rn(main[j][2], corr[j][2]), b0), c);
+        q = next_pick(q, __fadd_rn(__fadd_rn(main[j][3], corr[j][3]), b1), c + 1);
+    }
+
+    p = warp_min<4>(p);
+    q = warp_min<4>(q);
+    const int ox = bx + p0;
+    const int64_t base = (int64_t(n) * g.oh + oy) * g.ow;
+    if (sub == 0) {
+        if (ox < g.ow) {
+            if (!isfinite(p.value))
+                p = recompute_site(x, weight, bias, g, n, oy, ox);
+            store_result<Save>(p, base + ox, out, first, winners);
+        }
+        if (ox + 8 < g.ow) {
+            if (!isfinite(q.value))
+                q = recompute_site(x, weight, bias, g, n, oy, ox + 8);
+            store_result<Save>(q, base + ox + 8, out, first, winners);
+        }
+    }
+}
+
+}  // namespace
+
+std::vector<at::Tensor> conv_min_forward(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups,
+    bool save) {
+    TORCH_CHECK(x.is_cuda() && weight.device() == x.device() &&
+                bias.device() == x.device(), "expected one CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat &&
+                weight.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat, "expected FP32 tensors");
+    TORCH_CHECK(x.dim() == 4 && weight.dim() == 4 && bias.dim() == 1,
+                "expected NCHW input, OIHW weights, and 1-D bias");
+    TORCH_CHECK(groups > 0 && x.size(1) > 0 && weight.size(0) > 0 &&
+                x.size(1) == weight.size(1) * groups &&
+                weight.size(0) % groups == 0 && bias.size(0) == weight.size(0),
+                "invalid convolution channels");
+    TORCH_CHECK(stride.size() == 2 && padding.size() == 2 && dilation.size() == 2 &&
+                stride[0] > 0 && stride[1] > 0 &&
+                padding[0] >= 0 && padding[1] >= 0 &&
+                dilation[0] > 0 && dilation[1] > 0,
+                "invalid convolution geometry");
+
+    const int64_t nh =
+        x.size(2) + 2 * padding[0] - dilation[0] * (weight.size(2) - 1) - 1;
+    const int64_t nw =
+        x.size(3) + 2 * padding[1] - dilation[1] * (weight.size(3) - 1) - 1;
+    TORCH_CHECK(nh >= 0 && nw >= 0, "kernel exceeds padded input");
+    const int64_t oh = nh / stride[0] + 1;
+    const int64_t ow = nw / stride[1] + 1;
+    const Geometry g{
+        int(x.size(0)), int(x.size(1)), int(x.size(2)), int(x.size(3)),
+        int(weight.size(0)), int(weight.size(2)), int(weight.size(3)),
+        int(oh), int(ow),
+        int(stride[0]), int(stride[1]), int(padding[0]), int(padding[1]),
+        int(dilation[0]), int(dilation[1]), int(groups)
+    };
+
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto shape = {x.size(0), int64_t(1), oh, ow};
+    auto out = at::empty(shape, x.options());
+    at::Tensor first, winners;
+    if (save) {
+        first = at::empty(shape, x.options());
+        winners = at::empty(shape, x.options().dtype(at::kInt));
+    }
+    if (out.numel() != 0) {
+        const auto xc = x.contiguous();
+        const auto wc = weight.contiguous();
+        const auto bc = bias.contiguous();
+        const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+        const float* xp = xc.data_ptr<float>();
+        const float* wp = wc.data_ptr<float>();
+        const float* bp = bc.data_ptr<float>();
+        float* op = out.data_ptr<float>();
+        float* fp = save ? first.data_ptr<float>() : nullptr;
+        int* ip = save ? winners.data_ptr<int>() : nullptr;
+
+        const bool tiled =
+            g.ci == 16 && g.co == 64 && g.kh == 3 && g.kw == 3 &&
+            g.groups == 1 && g.sy == 1 && g.sx == 1 &&
+            g.py == 0 && g.px == 0 && g.dy == 1 && g.dx == 1 &&
+            g.n <= 65535 && g.oh <= 65535;
+
+        if (tiled) {
+            auto storage = at::empty({kPacked, 4}, x.options().dtype(at::kInt));
+            auto* packed = reinterpret_cast<uint4*>(storage.data_ptr<int>());
+            pack_filters<<<(kPacked + 127) / 128, 128, 0, stream>>>(wp, packed);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            const dim3 grid((ow + 63) / 64, oh, g.n);
+            if (save) {
+                tensor_conv<true><<<grid, kThreads, 0, stream>>>(
+                    xp, wp, bp, packed, op, fp, ip, g);
+            } else {
+                tensor_conv<false><<<grid, kThreads, 0, stream>>>(
+                    xp, wp, bp, packed, op, fp, ip, g);
+            }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            const int blocks = static_cast<int>(
+                std::min<int64_t>((out.numel() + 3) / 4, 65535));
+            if (save) {
+                general_conv<true><<<blocks, kThreads, 0, stream>>>(
+                    xp, wp, bp, op, fp, ip, g);
+            } else {
+                general_conv<false><<<blocks, kThreads, 0, stream>>>(
+                    xp, wp, bp, op, fp, ip, g);
+            }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        }
+    }
+    if (save) return {out, first, winners};
+    return {out};
+}
+"""
+
+_ext = load_inline(
+    name="a100_inline_conv_min_tanh_v1",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["conv_min_forward"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class _ConvMinTanh(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias, stride, padding, dilation, groups):
+        out, first, winners = _ext.conv_min_forward(
+            x, weight, bias, stride, padding, dilation, groups, True
+        )
+        ctx.save_for_backward(x, weight, out, first, winners)
+        ctx.params = (stride, padding, dilation, groups)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        x, weight, out, first, winners = ctx.saved_tensors
+        stride, padding, dilation, groups = ctx.params
+        need_x, need_w, need_b = ctx.needs_input_grad[:3]
+
+        grad = torch.ops.aten.tanh_backward.default(grad_out, out)
+        grad = torch.ops.aten.tanh_backward.default(grad, first)
+        grad_conv = grad.new_zeros(
+            (x.shape[0], weight.shape[0], out.shape[2], out.shape[3])
+        )
+        grad_conv.scatter_(1, winners.to(torch.int64), grad)
+
+        grad_bias = grad_conv.sum((0, 2, 3)) if need_b else None
+        grad_x = grad_weight = None
+        if need_x or need_w:
+            grad_x, grad_weight, _ = torch.ops.aten.convolution_backward.default(
+                grad_conv, x, weight, None, stride, padding, dilation,
+                False, (0, 0), groups, (need_x, need_w, False)
+            )
+        return grad_x, grad_weight, grad_bias, None, None, None, None
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        c = self.conv
+        args = (x, c.weight, c.bias, c.stride, c.padding, c.dilation, c.groups)
+        if torch.is_grad_enabled() and (
+            x.requires_grad or c.weight.requires_grad or c.bias.requires_grad
+        ):
+            return _ConvMinTanh.apply(*args)
+        return _ext.conv_min_forward(*args, False)[0]
+```
+
+Validate the replacement with the original `rtol=1e-5, atol=2e-6` check before timing. Then use warmed-up CUDA events around the **whole forward**, including filter packing. The profiler should show `pack_filters` and `tensor_conv` in place of both `aten::cudnn_convolution` and `reduce_vec4`. The new accumulation order is not bitwise equivalent to cuDNN: exact ties among the computed values still select the first channel, but a sufficiently close pair can change order. I have not measured the resulting latency on the target A100.''',
+code='''import torch
+import torch.nn as nn
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <cstdint>
+#include <vector>
+
+std::vector<at::Tensor> fused_conv_min_forward(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups,
+    bool save);
+"""
+
+
+_CUDA = r"""
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr int kThreads = 128;
+constexpr int kWarps = kThreads / 32;
+constexpr int kTileX = 64;
+constexpr int kKTiles = 18;
+constexpr int kNTiles = 8;
+constexpr int kPacked = kKTiles * kNTiles * 32;
+constexpr int kPitch = 72;
+
+struct Geometry {
+    int n, ci, ih, iw, co, kh, kw, oh, ow;
+    int sy, sx, py, px, dy, dx, groups;
+};
+
+struct Pick {
+    float value;
+    int channel;
+};
+
+// Each lane visits its channels in ascending order.
+__device__ __forceinline__ Pick update_pick(Pick p, float value, int channel) {
+    return (!(value >= p.value) && !isnan(p.value))
+        ? Pick{value, channel} : p;
+}
+
+// Between lanes, use the channel index to break ties, including NaN ties.
+__device__ __forceinline__ Pick merge_pick(Pick a, Pick b) {
+    const bool an = isnan(a.value);
+    const bool bn = isnan(b.value);
+    const bool take = (bn && !an) || (b.value < a.value) ||
+        (((an && bn) || b.value == a.value) && b.channel < a.channel);
+    return take ? b : a;
+}
+
+template <int Width>
+__device__ __forceinline__ Pick warp_min(Pick p) {
+    #pragma unroll
+    for (int d = Width / 2; d > 0; d /= 2) {
+        Pick q{
+            __shfl_down_sync(0xffffffffu, p.value, d, Width),
+            __shfl_down_sync(0xffffffffu, p.channel, d, Width)
+        };
+        p = merge_pick(p, q);
+    }
+    return p;
+}
+
+template <bool Save>
+__device__ __forceinline__ void store_result(
+    Pick p, int64_t i, float* out, float* first, int* winners) {
+    const float t = tanhf(p.value);
+    out[i] = tanhf(t);
+    if constexpr (Save) {
+        first[i] = t;
+        winners[i] = p.channel;
+    }
+}
+
+__device__ __forceinline__ float conv_one(
+    const float* x, const float* w, const Geometry& g,
+    int n, int oy, int ox, int oc) {
+    const int cin = g.ci / g.groups;
+    const int cbase = (oc / (g.co / g.groups)) * cin;
+    const float* filter = w + int64_t(oc) * cin * g.kh * g.kw;
+    const int64_t y0 = int64_t(oy) * g.sy - g.py;
+    const int64_t x0 = int64_t(ox) * g.sx - g.px;
+    float sum = 0.0f;
+
+    for (int ic = 0; ic < cin; ++ic) {
+        const float* image = x + (int64_t(n) * g.ci + cbase + ic) * g.ih * g.iw;
+        const float* kernel = filter + int64_t(ic) * g.kh * g.kw;
+        for (int r = 0; r < g.kh; ++r) {
+            const int64_t iy = y0 + int64_t(r) * g.dy;
+            if (iy < 0 || iy >= g.ih) continue;
+            const float* row = image + iy * g.iw;
+            for (int s = 0; s < g.kw; ++s) {
+                const int64_t ix = x0 + int64_t(s) * g.dx;
+                if (ix >= 0 && ix < g.iw) {
+                    sum = __fmaf_rn(row[ix], kernel[int64_t(r) * g.kw + s], sum);
+                }
+            }
+        }
+    }
+    return sum;
+}
+
+// Direct FP32 convolution for geometries not covered by the Tensor Core tile.
+// It still fuses the reduction and activations and never writes an NCHW result.
+template <bool Save>
+__global__ void general_conv(
+    const float* __restrict__ x, const float* __restrict__ w,
+    const float* __restrict__ bias, float* __restrict__ out,
+    float* __restrict__ first, int* __restrict__ winners, Geometry g) {
+    const int lane = threadIdx.x & 31;
+    const int64_t plane = int64_t(g.oh) * g.ow;
+    const int64_t sites = int64_t(g.n) * plane;
+    for (int64_t i = int64_t(blockIdx.x) * kWarps + threadIdx.x / 32;
+         i < sites; i += int64_t(gridDim.x) * kWarps) {
+        const int n = i / plane;
+        const int64_t s = i - int64_t(n) * plane;
+        const int oy = s / g.ow;
+        const int ox = s - int64_t(oy) * g.ow;
+        Pick p{CUDART_INF_F, lane};
+        for (int64_t oc = lane; oc < g.co; oc += 32) {
+            const float v = __fadd_rn(conv_one(x, w, g, n, oy, ox, int(oc)), bias[oc]);
+            p = update_pick(p, v, int(oc));
+        }
+        p = warp_min<32>(p);
+        if (lane == 0) store_result<Save>(p, i, out, first, winners);
+    }
+}
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+
+__device__ __forceinline__ unsigned to_tf32(float x) {
+    unsigned bits;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(bits) : "f"(x));
+    return bits;
+}
+
+__device__ __forceinline__ unsigned residual(float x, unsigned hi) {
+    return to_tf32(__fsub_rn(x, __uint_as_float(hi)));
+}
+
+#endif
+
+// Store the two high and two residual B registers for each MMA lane.
+__global__ void pack_filters(const float* __restrict__ w, uint4* __restrict__ packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kPacked) return;
+    const int lane = i & 31;
+    const int j = (i >> 5) & 7;
+    const int k = i >> 8;
+    const int oc = j * 8 + (lane >> 2);
+    const int ic = (k & 1) * 8 + (lane & 3);
+    const int tap = k >> 1;
+    const float v0 = w[(oc * 16 + ic) * 9 + tap];
+    const float v1 = w[(oc * 16 + ic + 4) * 9 + tap];
+    const unsigned h0 = to_tf32(v0);
+    const unsigned h1 = to_tf32(v1);
+    packed[i] = make_uint4(h0, h1, residual(v0, h0), residual(v1, h1));
+#endif
+}
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+
+__device__ __forceinline__ void mma(
+    float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+    unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Splitting a non-finite operand can introduce a NaN (e.g. Inf - Inf).
+// Recompute only the affected output site using direct FP32 arithmetic.
+__device__ __noinline__ Pick recompute_site(
+    const float* x, const float* w, const float* bias,
+    const Geometry& g, int n, int oy, int ox) {
+    Pick p{CUDART_INF_F, 0};
+    for (int oc = 0; oc < 64; ++oc) {
+        const float v = __fadd_rn(conv_one(x, w, g, n, oy, ox, oc), bias[oc]);
+        p = update_pick(p, v, oc);
+    }
+    return p;
+}
+
+#endif
+
+template <bool Save>
+__global__ __launch_bounds__(kThreads, 4) void tensor_conv(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const uint4* __restrict__ packed,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    Geometry g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ unsigned sh_hi[48 * kPitch];
+    __shared__ unsigned sh_lo[48 * kPitch];
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int quad = lane >> 2;
+    const int sub = lane & 3;
+    const int n = blockIdx.z;
+    const int oy = blockIdx.y;
+    const int bx = kTileX * blockIdx.x;
+
+    // Stage three rows for each input channel, including the two-column halo.
+    // The 72-word pitch gives the four K lanes distinct shared-memory banks.
+    for (int line = warp; line < 48; line += kWarps) {
+        const int r = line >> 4;
+        const int ic = line & 15;
+        const float* row = x + ((int64_t(n) * 16 + ic) * g.ih + oy + r) * g.iw;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int col = lane + 32 * j;
+            if (col < kTileX + 2) {
+                const float v = bx + col < g.iw ? row[bx + col] : 0.0f;
+                const unsigned h = to_tf32(v);
+                sh_hi[line * kPitch + col] = h;
+                sh_lo[line * kPitch + col] = residual(v, h);
+            }
+        }
+    }
+    __syncthreads();
+
+    float main[kNTiles][4] = {};
+    float corr[kNTiles][4] = {};
+    const int p0 = 16 * warp + quad;
+
+    #pragma unroll 1
+    for (int k = 0; k < kKTiles; ++k) {
+        const int tap = k >> 1;
+        const int r = tap / 3;
+        const int s = tap - 3 * r;
+        const int ic = (k & 1) * 8 + sub;
+        const int a = (r * 16 + ic) * kPitch + p0 + s;
+
+        const unsigned h0 = sh_hi[a];
+        const unsigned h1 = sh_hi[a + 8];
+        const unsigned h2 = sh_hi[a + 4 * kPitch];
+        const unsigned h3 = sh_hi[a + 4 * kPitch + 8];
+        const unsigned l0 = sh_lo[a];
+        const unsigned l1 = sh_lo[a + 8];
+        const unsigned l2 = sh_lo[a + 4 * kPitch];
+        const unsigned l3 = sh_lo[a + 4 * kPitch + 8];
+
+        #pragma unroll
+        for (int j = 0; j < kNTiles; ++j) {
+            const uint4 b = __ldg(packed + (k * kNTiles + j) * 32 + lane);
+            mma(main[j], h0, h1, h2, h3, b.x, b.y);
+            mma(corr[j], h0, h1, h2, h3, b.z, b.w);
+            mma(corr[j], l0, l1, l2, l3, b.x, b.y);
+        }
+    }
+
+    // Each group of four lanes owns two spatial positions. Reduce the full
+    // channel dimension in registers before writing either position.
+    Pick p{CUDART_INF_F, sub * 2};
+    Pick q{CUDART_INF_F, sub * 2};
+    #pragma unroll
+    for (int j = 0; j < kNTiles; ++j) {
+        const int c = j * 8 + sub * 2;
+        const float b0 = bias[c];
+        const float b1 = bias[c + 1];
+        p = update_pick(p, __fadd_rn(__fadd_rn(main[j][0], corr[j][0]), b0), c);
+        p = update_pick(p, __fadd_rn(__fadd_rn(main[j][1], corr[j][1]), b1), c + 1);
+        q = update_pick(q, __fadd_rn(__fadd_rn(main[j][2], corr[j][2]), b0), c);
+        q = update_pick(q, __fadd_rn(__fadd_rn(main[j][3], corr[j][3]), b1), c + 1);
+    }
+    p = warp_min<4>(p);
+    q = warp_min<4>(q);
+
+    const int ox = bx + p0;
+    const int64_t base = (int64_t(n) * g.oh + oy) * g.ow;
+    if (sub == 0) {
+        if (ox < g.ow) {
+            if (!isfinite(p.value)) p = recompute_site(x, weight, bias, g, n, oy, ox);
+            store_result<Save>(p, base + ox, out, first, winners);
+        }
+        if (ox + 8 < g.ow) {
+            if (!isfinite(q.value)) q = recompute_site(x, weight, bias, g, n, oy, ox + 8);
+            store_result<Save>(q, base + ox + 8, out, first, winners);
+        }
+    }
+#endif
+}
+
+template <bool Save>
+void launch(
+    const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias,
+    at::Tensor& out, at::Tensor& first, at::Tensor& winners, Geometry g,
+    bool tiled, cudaStream_t stream) {
+    const float* xp = x.data_ptr<float>();
+    const float* wp = weight.data_ptr<float>();
+    const float* bp = bias.data_ptr<float>();
+    float* op = out.data_ptr<float>();
+    float* fp = Save ? first.data_ptr<float>() : nullptr;
+    int* ip = Save ? winners.data_ptr<int>() : nullptr;
+
+    if (tiled) {
+        // Pack on the current stream, so the launch always sees current weights.
+        auto storage = at::empty({kPacked, 4}, x.options().dtype(at::kInt));
+        auto* packed = reinterpret_cast<uint4*>(storage.data_ptr<int>());
+        pack_filters<<<(kPacked + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+            wp, packed);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        const dim3 grid((g.ow + kTileX - 1) / kTileX, g.oh, g.n);
+        tensor_conv<Save><<<grid, kThreads, 0, stream>>>(
+            xp, wp, bp, packed, op, fp, ip, g);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+        const int blocks = static_cast<int>(
+            std::min<int64_t>((out.numel() - 1) / kWarps + 1, 65535));
+        general_conv<Save><<<blocks, kThreads, 0, stream>>>(
+            xp, wp, bp, op, fp, ip, g);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+}
+
+} // namespace
+
+std::vector<at::Tensor> fused_conv_min_forward(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups,
+    bool save) {
+    TORCH_CHECK(x.is_cuda() && weight.device() == x.device() && bias.device() == x.device(),
+                "expected input, weight, and bias on the same CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat && weight.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat, "expected FP32 input, weight, and bias");
+    TORCH_CHECK(x.dim() == 4 && weight.dim() == 4 && bias.dim() == 1,
+                "expected NCHW input, OIHW weight, and 1-D bias");
+    TORCH_CHECK(stride.size() == 2 && padding.size() == 2 && dilation.size() == 2 &&
+                stride[0] > 0 && stride[1] > 0 && padding[0] >= 0 && padding[1] >= 0 &&
+                dilation[0] > 0 && dilation[1] > 0, "invalid convolution geometry");
+
+    const auto imax = std::numeric_limits<int>::max();
+    for (auto d : x.sizes()) TORCH_CHECK(d <= imax, "input dimension too large");
+    for (auto d : weight.sizes()) TORCH_CHECK(d <= imax, "weight dimension too large");
+    TORCH_CHECK(groups > 0 && groups <= imax && x.size(1) > 0 &&
+                weight.size(0) > 0 && x.size(1) == weight.size(1) * groups &&
+                weight.size(0) % groups == 0 && bias.size(0) == weight.size(0),
+                "invalid convolution channels");
+    TORCH_CHECK(x.size(2) > 0 && x.size(3) > 0 &&
+                weight.size(2) > 0 && weight.size(3) > 0, "empty spatial dimension");
+    for (int i = 0; i < 2; ++i) {
+        TORCH_CHECK(stride[i] <= imax && padding[i] <= imax && dilation[i] <= imax,
+                    "convolution parameter too large");
+    }
+
+    const int64_t nh =
+        x.size(2) + 2 * padding[0] - dilation[0] * (weight.size(2) - 1) - 1;
+    const int64_t nw =
+        x.size(3) + 2 * padding[1] - dilation[1] * (weight.size(3) - 1) - 1;
+    TORCH_CHECK(nh >= 0 && nw >= 0, "kernel exceeds padded input");
+    const int64_t oh = nh / stride[0] + 1;
+    const int64_t ow = nw / stride[1] + 1;
+    TORCH_CHECK(oh <= imax && ow <= imax, "output dimension too large");
+
+    const Geometry g{
+        int(x.size(0)), int(x.size(1)), int(x.size(2)), int(x.size(3)),
+        int(weight.size(0)), int(weight.size(2)), int(weight.size(3)),
+        int(oh), int(ow), int(stride[0]), int(stride[1]),
+        int(padding[0]), int(padding[1]), int(dilation[0]), int(dilation[1]), int(groups)
+    };
+
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto shape = {x.size(0), int64_t(1), oh, ow};
+    auto out = at::empty(shape, x.options());
+    at::Tensor first, winners;
+    if (save) {
+        first = at::empty(shape, x.options());
+        winners = at::empty(shape, x.options().dtype(at::kInt));
+    }
+
+    if (out.numel() != 0) {
+        const bool tiled =
+            g.ci == 16 && g.co == 64 && g.kh == 3 && g.kw == 3 &&
+            g.groups == 1 && g.sy == 1 && g.sx == 1 &&
+            g.py == 0 && g.px == 0 && g.dy == 1 && g.dx == 1 &&
+            g.n <= 65535 && g.oh <= 65535 && g.ow <= imax - kTileX &&
+            at::cuda::getCurrentDeviceProperties()->major >= 8;
+        const auto xc = x.contiguous();
+        const auto wc = weight.contiguous();
+        const auto bc = bias.contiguous();
+        const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+
+        if (save) {
+            launch<true>(xc, wc, bc, out, first, winners, g, tiled, stream);
+        } else {
+            launch<false>(xc, wc, bc, out, first, winners, g, tiled, stream);
+        }
+    }
+
+    if (save) return {out, first, winners};
+    return {out};
+}
+"""
+
+
+_ext = load_inline(
+    name="fused_a100_conv_min_tanh_tf32x3",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["fused_conv_min_forward"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class _ConvMinTanh(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias, stride, padding, dilation, groups):
+        out, first, winners = _ext.fused_conv_min_forward(
+            x, weight, bias, stride, padding, dilation, groups, True
+        )
+        ctx.save_for_backward(x, weight, out, first, winners)
+        ctx.geometry = (stride, padding, dilation, groups)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        x, weight, out, first, winners = ctx.saved_tensors
+        stride, padding, dilation, groups = ctx.geometry
+        need_x, need_w, need_b = ctx.needs_input_grad[:3]
+
+        grad = torch.ops.aten.tanh_backward.default(grad_out, out)
+        grad = torch.ops.aten.tanh_backward.default(grad, first)
+        grad_conv = grad.new_zeros(
+            (x.shape[0], weight.shape[0], out.shape[2], out.shape[3])
+        )
+        grad_conv.scatter_(1, winners.to(torch.int64), grad)
+        grad_bias = grad_conv.sum(dim=(0, 2, 3)) if need_b else None
+
+        grad_x = grad_weight = None
+        if need_x or need_w:
+            grad_x, grad_weight, _ = torch.ops.aten.convolution_backward.default(
+                grad_conv, x, weight, None, stride, padding, dilation,
+                False, (0, 0), groups, (need_x, need_w, False),
+            )
+        return grad_x, grad_weight, grad_bias, None, None, None, None
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        c = self.conv
+        args = (x, c.weight, c.bias, c.stride, c.padding, c.dilation, c.groups)
+        if torch.is_grad_enabled() and (
+            x.requires_grad or c.weight.requires_grad or c.bias.requires_grad
+        ):
+            return _ConvMinTanh.apply(*args)
+        return _ext.fused_conv_min_forward(*args, False)[0]
+
+
+if __name__ == "__main__":
+    torch.manual_seed(0)
+    model = ModelNew(16, 64, 3).cuda().eval()
+    x = torch.rand(128, 16, 256, 256, device="cuda")
+
+    with torch.inference_mode():
+        # Compare against full FP32 rather than a plain-TF32 cuDNN reference.
+        # The fused kernel changes the accumulation order, so near ties can
+        # select a different winner even when the output passes this check.
+        with torch.backends.cudnn.flags(allow_tf32=False):
+            expected = model.conv(x).min(dim=1, keepdim=True).values.tanh().tanh()
+        torch.testing.assert_close(model(x), expected, rtol=1e-5, atol=2e-6)
+        del expected
+
+        for _ in range(8):
+            model(x)
+        torch.cuda.synchronize()
+
+        # Time the entire forward, including pack_filters on every iteration.
+        start = torch.cuda.Event(enable_timing=True)
+        stop = torch.cuda.Event(enable_timing=True)
+        iterations = 30
+        start.record()
+        for _ in range(iterations):
+            model(x)
+        stop.record()
+        stop.synchronize()
+        print(f"fused: {start.elapsed_time(stop) / iterations:.3f} ms/forward")
+''',
+score=6.72,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 6.68 ms):', 'GPU kernels: void (anonymous namespace)::tensor_conv<false>(float const*, float const*, float const*, uint4 const*, floa... 6.68 ms (100%); (anonymous namespace)::pack_filters(float const*, uint4*) 0.00 ms (0%)'],
+plan_gen_model='gpt-6.2-sol',
+code_gen_model='gpt-6.2-sol',
+stdout=None,
+stderr=None),
+plan='''The optimization is to replace the direct \(3\times3\) convolution with a **Winograd \(F(2\times2,3\times3)\) factorization**. The profile shows that filter packing is not the bottleneck. The expensive part is the 18 Tensor Core K steps needed to evaluate 144 input-channel/tap products per output channel and site.
+
+Winograd computes four neighboring outputs with 16 transform-domain products per input/output channel pair, instead of 36 direct products. This implementation keeps the original three-product TF32 compensation scheme, so the reduction in Tensor Core work comes from the factorization, not from dropping a precision term. A CTA produces up to 64 output sites. It transforms the input in shared memory, performs the inverse transform in registers, then applies bias, channel minimum, and both `tanh` operations. It never writes a transform-domain intermediate or a full convolution output to global memory.
+
+For the profiled shape, this changes the Tensor Core work from **1,728 to 768 warp-level MMA instructions per full CTA**. The input and inverse transforms add work, so that ratio is not an end-to-end speedup prediction. I have not measured the rewritten kernel on the target A100.
+
+```python
+import torch
+import torch.nn as nn
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <cstdint>
+#include <vector>
+
+std::vector<at::Tensor> winograd_forward(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups,
+    bool save);
+"""
+
+
+_CUDA = r"""
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr int Threads = 128;
+constexpr int TilesX = 16;          // Sixteen 2x2 Winograd tiles per CTA.
+constexpr int SitesX = 2 * TilesX;
+constexpr int CoTiles = 8;          // 64 output channels, eight per MMA tile.
+constexpr int DomainSize = 16;
+constexpr int PackStride = 2 * CoTiles * 32;
+constexpr int PackCount = DomainSize * PackStride;
+
+struct Geometry {
+    int n, ci, ih, iw, co, kh, kw, oh, ow;
+    int sy, sx, py, px, dy, dx, groups;
+};
+
+struct Pick {
+    float value;
+    int channel;
+};
+
+__device__ __forceinline__ Pick empty_pick() {
+    return {CUDART_INF_F, 0x7fffffff};
+}
+
+__device__ __forceinline__ Pick merge(Pick a, Pick b) {
+    const bool an = isnan(a.value);
+    const bool bn = isnan(b.value);
+    const bool take =
+        (bn && !an) || b.value < a.value ||
+        (((an && bn) || b.value == a.value) && b.channel < a.channel);
+    return take ? b : a;
+}
+
+__device__ __forceinline__ void write_site(
+    Pick p, int64_t i, float* out, float* first, int* winners) {
+    const float t = tanhf(p.value);
+    out[i] = tanhf(t);
+    if (first != nullptr) {
+        first[i] = t;
+        winners[i] = p.channel;
+    }
+}
+
+// One thread evaluates one site. This handles geometries outside F(2,3)
+// and repairs exceptional Winograd results without invoking the old kernel.
+__device__ __noinline__ Pick scalar_site(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ bias,
+    const Geometry& g, int n, int oy, int ox) {
+    const int cin = g.ci / g.groups;
+    const int cout = g.co / g.groups;
+    const int64_t in_plane = int64_t(g.ih) * g.iw;
+    const int64_t filter_plane = int64_t(g.kh) * g.kw;
+    const int64_t y0 = int64_t(oy) * g.sy - g.py;
+    const int64_t x0 = int64_t(ox) * g.sx - g.px;
+    Pick best = empty_pick();
+
+    for (int oc = 0; oc < g.co; ++oc) {
+        const int cbase = (oc / cout) * cin;
+        const float* image = x + (int64_t(n) * g.ci + cbase) * in_plane;
+        const float* filter = w + int64_t(oc) * cin * filter_plane;
+        float v = 0.0f;
+        for (int ic = 0; ic < cin; ++ic) {
+            for (int r = 0; r < g.kh; ++r) {
+                const int64_t iy = y0 + int64_t(r) * g.dy;
+                if (iy < 0 || iy >= g.ih) continue;
+                for (int s = 0; s < g.kw; ++s) {
+                    const int64_t ix = x0 + int64_t(s) * g.dx;
+                    if (ix >= 0 && ix < g.iw) {
+                        v = __fmaf_rn(
+                            image[int64_t(ic) * in_plane + iy * g.iw + ix],
+                            filter[int64_t(ic) * filter_plane +
+                                   int64_t(r) * g.kw + s],
+                            v);
+                    }
+                }
+            }
+        }
+        best = merge(best, {__fadd_rn(v, bias[oc]), oc});
+    }
+    return best;
+}
+
+__global__ void generic_sites(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    Geometry g) {
+    const int64_t plane = int64_t(g.oh) * g.ow;
+    const int64_t count = int64_t(g.n) * plane;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += int64_t(gridDim.x) * blockDim.x) {
+        const int n = i / plane;
+        const int64_t spatial = i - int64_t(n) * plane;
+        const int oy = spatial / g.ow;
+        const int ox = spatial - int64_t(oy) * g.ow;
+        write_site(scalar_site(x, w, bias, g, n, oy, ox),
+                   i, out, first, winners);
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+__device__ __forceinline__ unsigned tf32(float x) {
+    unsigned h;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(h) : "f"(x));
+    return h;
+}
+
+__device__ __forceinline__ unsigned lo_tf32(float x, unsigned h) {
+    return tf32(__fsub_rn(x, __uint_as_float(h)));
+}
+
+__device__ __forceinline__ void mma(
+    float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+    unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Row r of G * g * G^T, where g is one 3x3 filter.
+__device__ __forceinline__ float4 filter_row(const float* g, int r) {
+    float a, b, c;
+    if (r == 0 || r == 3) {
+        const float* p = g + (r == 0 ? 0 : 6);
+        a = p[0]; b = p[1]; c = p[2];
+    } else if (r == 1) {
+        a = 0.5f * ((g[0] + g[3]) + g[6]);
+        b = 0.5f * ((g[1] + g[4]) + g[7]);
+        c = 0.5f * ((g[2] + g[5]) + g[8]);
+    } else {
+        a = 0.5f * ((g[0] - g[3]) + g[6]);
+        b = 0.5f * ((g[1] - g[4]) + g[7]);
+        c = 0.5f * ((g[2] - g[5]) + g[8]);
+    }
+    return make_float4(a, 0.5f * ((a + b) + c),
+                       0.5f * ((a - b) + c), c);
+}
+
+__device__ __forceinline__ void put_filter(uint4* dst, float a, float b) {
+    const unsigned ah = tf32(a);
+    const unsigned bh = tf32(b);
+    *dst = make_uint4(ah, bh, lo_tf32(a, ah), lo_tf32(b, bh));
+}
+
+#endif
+
+__global__ void transform_filters(
+    const float* __restrict__ weight, uint4* __restrict__ packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 4 * PackStride) return;
+    const int r = i / PackStride;
+    const int reg = i % PackStride;
+    const int lane = reg & 31;
+    const int j = (reg >> 5) & 7;
+    const int k = reg >> 8;
+    const int oc = j * 8 + (lane >> 2);
+    const int ic = k * 8 + (lane & 3);
+    const float* w = weight + (oc * 16 + ic) * 9;
+    const float4 a = filter_row(w, r);
+    const float4 b = filter_row(w + 4 * 9, r);
+    uint4* dst = packed + (r * 4) * PackStride + reg;
+    put_filter(dst + 0 * PackStride, a.x, b.x);
+    put_filter(dst + 1 * PackStride, a.y, b.y);
+    put_filter(dst + 2 * PackStride, a.z, b.z);
+    put_filter(dst + 3 * PackStride, a.w, b.w);
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+template <bool Vec>
+__device__ __forceinline__ float4 load_row(
+    const float* image, int y, int x, int ih, int iw) {
+    if (y >= ih || x >= iw) return make_float4(0, 0, 0, 0);
+    const float* p = image + int64_t(y) * iw + x;
+    if constexpr (Vec) {
+        // x and iw are even, and the input base is 8-byte aligned.
+        const float2* vp = reinterpret_cast<const float2*>(p);
+        const float2 a = vp[0];
+        const float2 b = x + 2 < iw ? vp[1] : make_float2(0, 0);
+        return make_float4(a.x, a.y, b.x, b.y);
+    } else {
+        return make_float4(
+            p[0], x + 1 < iw ? p[1] : 0.0f,
+            x + 2 < iw ? p[2] : 0.0f, x + 3 < iw ? p[3] : 0.0f);
+    }
+}
+
+__device__ __forceinline__ float4 add4(float4 a, float4 b) {
+    return make_float4(a.x+b.x, a.y+b.y, a.z+b.z, a.w+b.w);
+}
+
+__device__ __forceinline__ float4 sub4(float4 a, float4 b) {
+    return make_float4(a.x-b.x, a.y-b.y, a.z-b.z, a.w-b.w);
+}
+
+// For an MMA A fragment, each of the four K lanes reads a different
+// eight-bank group. The XOR also preserves coalesced producer stores.
+__device__ __forceinline__ int a_index(int ic, int tile) {
+    return ic * TilesX + (tile ^ ((ic & 2) * 4));
+}
+
+__device__ __forceinline__ void put_input(
+    unsigned* hi, unsigned* lo, int f, int pos, float v) {
+    const int i = f * 16 * TilesX + pos;
+    const unsigned h = tf32(v);
+    hi[i] = h;
+    lo[i] = lo_tf32(v, h);
+}
+
+// One transform component: 16 spatial tiles x 16 output channels per warp.
+__device__ __forceinline__ void domain_product(
+    const unsigned* hi, const unsigned* lo,
+    const uint4* packed, int f, int warp, int lane,
+    float (&out)[2][4]) {
+    const unsigned* ah = hi + f * 16 * TilesX;
+    const unsigned* al = lo + f * 16 * TilesX;
+    const int t = lane >> 2;
+    const int sub = lane & 3;
+    float acc[2][4] = {};
+    float correction[2][4] = {};
+
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int ic = 8 * k + sub;
+        const int a0 = a_index(ic, t);
+        const int a1 = a_index(ic, t + 8);
+        const int a2 = a_index(ic + 4, t);
+        const int a3 = a_index(ic + 4, t + 8);
+        const unsigned h0 = ah[a0], h1 = ah[a1], h2 = ah[a2], h3 = ah[a3];
+        const unsigned l0 = al[a0], l1 = al[a1], l2 = al[a2], l3 = al[a3];
+        const uint4* bp = packed + f * PackStride +
+                        (k * CoTiles + 2 * warp) * 32 + lane;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint4 b = __ldg(bp + j * 32);
+            mma(acc[j],        h0, h1, h2, h3, b.x, b.y);
+            mma(correction[j], h0, h1, h2, h3, b.z, b.w);
+            mma(correction[j], l0, l1, l2, l3, b.x, b.y);
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (int e = 0; e < 4; ++e)
+            out[j][e] = acc[j][e] + correction[j][e];
+    }
+}
+
+__device__ __forceinline__ Pick quad_min(Pick p) {
+    #pragma unroll
+    for (int d = 2; d > 0; d >>= 1) {
+        const Pick q{
+            __shfl_down_sync(0xffffffffu, p.value, d, 4),
+            __shfl_down_sync(0xffffffffu, p.channel, d, 4)
+        };
+        p = merge(p, q);
+    }
+    return p;
+}
+
+#endif
+
+template <bool Vec>
+__global__ __launch_bounds__(Threads, 4) void winograd_sites(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ bias,
+    const uint4* __restrict__ packed,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    Geometry g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ unsigned hi[DomainSize * 16 * TilesX];
+    __shared__ unsigned lo[DomainSize * 16 * TilesX];
+    __shared__ Pick partial[4][2 * SitesX];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int tile = tid & 15;
+    const int n = blockIdx.z;
+    const int y = 2 * blockIdx.y;
+    const int xbase = SitesX * blockIdx.x;
+    const int in_x = xbase + 2 * tile;
+
+    // B^T d B: first transform down the four input rows, then across.
+    #pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        const int ic = (tid >> 4) + 8 * part;
+        const float* image = x + (int64_t(n) * 16 + ic) * g.ih * g.iw;
+        const float4 a = load_row<Vec>(image, y + 0, in_x, g.ih, g.iw);
+        const float4 b = load_row<Vec>(image, y + 1, in_x, g.ih, g.iw);
+        const float4 c = load_row<Vec>(image, y + 2, in_x, g.ih, g.iw);
+        const float4 d = load_row<Vec>(image, y + 3, in_x, g.ih, g.iw);
+        const float4 rows[4] = {sub4(a,c), add4(b,c), sub4(c,b), sub4(b,d)};
+        const int pos = a_index(ic, tile);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float4 v = rows[r];
+            put_input(hi, lo, 4*r + 0, pos, v.x - v.z);
+            put_input(hi, lo, 4*r + 1, pos, v.y + v.z);
+            put_input(hi, lo, 4*r + 2, pos, v.z - v.y);
+            put_input(hi, lo, 4*r + 3, pos, v.y - v.w);
+        }
+    }
+    __syncthreads();
+
+    // A^T M A, streamed one transform row at a time. For each row:
+    // left = m0 + m1 + m2, right = m1 - m2 - m3.
+    // Apply the same pattern vertically to produce the four output sites.
+    float spatial[4][2][4] = {};
+    #pragma unroll 1
+    for (int r = 0; r < 4; ++r) {
+        float left[2][4], right[2][4], m[2][4];
+        domain_product(hi, lo, packed, 4*r + 0, warp, lane, left);
+        domain_product(hi, lo, packed, 4*r + 1, warp, lane, right);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) left[j][e] += right[j][e];
+        }
+        domain_product(hi, lo, packed, 4*r + 2, warp, lane, m);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                left[j][e] += m[j][e];
+                right[j][e] -= m[j][e];
+            }
+        }
+        domain_product(hi, lo, packed, 4*r + 3, warp, lane, m);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                right[j][e] -= m[j][e];
+                if (r != 3) {
+                    spatial[0][j][e] += left[j][e];
+                    spatial[1][j][e] += right[j][e];
+                }
+                if (r == 1) {
+                    spatial[2][j][e] = left[j][e];
+                    spatial[3][j][e] = right[j][e];
+                } else if (r >= 2) {
+                    spatial[2][j][e] -= left[j][e];
+                    spatial[3][j][e] -= right[j][e];
+                }
+            }
+        }
+    }
+
+    const int sub = lane & 3;
+    const int quad = lane >> 2;
+    const int c0 = 16 * warp + 2 * sub;
+    const float b00 = bias[c0],     b01 = bias[c0 + 1];
+    const float b10 = bias[c0 + 8], b11 = bias[c0 + 9];
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        Pick p{spatial[s][0][0] + b00, c0};
+        p = merge(p, {spatial[s][0][1] + b01, c0 + 1});
+        p = merge(p, {spatial[s][1][0] + b10, c0 + 8});
+        p = quad_min(merge(p, {spatial[s][1][1] + b11, c0 + 9}));
+        Pick q{spatial[s][0][2] + b00, c0};
+        q = merge(q, {spatial[s][0][3] + b01, c0 + 1});
+        q = merge(q, {spatial[s][1][2] + b10, c0 + 8});
+        q = quad_min(merge(q, {spatial[s][1][3] + b11, c0 + 9}));
+        if (sub == 0) {
+            const int index = (s >> 1) * SitesX + 2 * quad + (s & 1);
+            partial[warp][index] = p;
+            partial[warp][index + 16] = q;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 2 * SitesX) {
+        const int oy = y + tid / SitesX;
+        const int ox = xbase + tid % SitesX;
+        if (oy < g.oh && ox < g.ow) {
+            Pick p = merge(merge(partial[0][tid], partial[1][tid]),
+                           merge(partial[2][tid], partial[3][tid]));
+            // Transform arithmetic can spread NaN/Inf within a tile.
+            if (!isfinite(p.value))
+                p = scalar_site(x, w, bias, g, n, oy, ox);
+            const int64_t i = (int64_t(n) * g.oh + oy) * g.ow + ox;
+            write_site(p, i, out, first, winners);
+        }
+    }
+#endif
+}
+
+}  // namespace
+
+std::vector<at::Tensor> winograd_forward(
+    const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups, bool save) {
+    TORCH_CHECK(x.is_cuda() && weight.device() == x.device() &&
+                bias.device() == x.device(), "expected tensors on the same CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat && weight.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat, "expected FP32 tensors");
+    TORCH_CHECK(x.dim() == 4 && weight.dim() == 4 && bias.dim() == 1,
+                "expected NCHW input, OIHW weight, and 1-D bias");
+    TORCH_CHECK(stride.size() == 2 && padding.size() == 2 && dilation.size() == 2,
+                "expected two spatial convolution parameters");
+
+    constexpr int64_t imax = std::numeric_limits<int>::max();
+    for (auto d : x.sizes()) TORCH_CHECK(d <= imax, "input dimension too large");
+    for (auto d : weight.sizes()) TORCH_CHECK(d <= imax, "weight dimension too large");
+    for (int j = 0; j < 2; ++j) {
+        TORCH_CHECK(stride[j] > 0 && stride[j] <= imax &&
+                    dilation[j] > 0 && dilation[j] <= imax &&
+                    padding[j] >= 0 && padding[j] <= imax,
+                    "invalid convolution geometry");
+    }
+    TORCH_CHECK(groups > 0 && groups <= imax && x.size(1) > 0 &&
+                weight.size(0) > 0 && x.size(1) == weight.size(1) * groups &&
+                weight.size(0) % groups == 0 && bias.size(0) == weight.size(0),
+                "invalid convolution channels");
+    TORCH_CHECK(x.size(2) > 0 && x.size(3) > 0 &&
+                weight.size(2) > 0 && weight.size(3) > 0, "empty spatial dimension");
+
+    const int64_t nh = x.size(2) + 2 * padding[0] -
+                       dilation[0] * (weight.size(2) - 1) - 1;
+    const int64_t nw = x.size(3) + 2 * padding[1] -
+                       dilation[1] * (weight.size(3) - 1) - 1;
+    TORCH_CHECK(nh >= 0 && nw >= 0, "kernel exceeds padded input");
+    const int64_t oh = nh / stride[0] + 1;
+    const int64_t ow = nw / stride[1] + 1;
+    TORCH_CHECK(oh <= imax && ow <= imax, "output dimension too large");
+
+    const Geometry g{
+        int(x.size(0)), int(x.size(1)), int(x.size(2)), int(x.size(3)),
+        int(weight.size(0)), int(weight.size(2)), int(weight.size(3)),
+        int(oh), int(ow), int(stride[0]), int(stride[1]),
+        int(padding[0]), int(padding[1]), int(dilation[0]), int(dilation[1]),
+        int(groups)
+    };
+
+    const c10::cuda::CUDAGuard guard(x.device());
+    const std::vector<int64_t> shape{x.size(0), 1, oh, ow};
+    auto out = at::empty(shape, x.options());
+    at::Tensor first, winners;
+    if (save) {
+        first = at::empty(shape, x.options());
+        winners = at::empty(shape, x.options().dtype(at::kInt));
+    }
+
+    if (out.numel() != 0) {
+        const auto xc = x.contiguous();
+        const auto wc = weight.contiguous();
+        const auto bc = bias.contiguous();
+        const float* xp = xc.data_ptr<float>();
+        const float* wp = wc.data_ptr<float>();
+        const float* bp = bc.data_ptr<float>();
+        float* op = out.data_ptr<float>();
+        float* fp = save ? first.data_ptr<float>() : nullptr;
+        int* ip = save ? winners.data_ptr<int>() : nullptr;
+        const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+
+        const bool use_winograd =
+            g.ci == 16 && g.co == 64 && g.kh == 3 && g.kw == 3 &&
+            g.groups == 1 && g.sy == 1 && g.sx == 1 &&
+            g.py == 0 && g.px == 0 && g.dy == 1 && g.dx == 1 &&
+            g.n <= 65535 && (oh + 1) / 2 <= 65535 && ow <= imax - SitesX &&
+            at::cuda::getCurrentDeviceProperties()->major >= 8;
+
+        if (use_winograd) {
+            auto storage = at::empty({PackCount, 4}, x.options().dtype(at::kInt));
+            auto* packed = reinterpret_cast<uint4*>(storage.data_ptr<int>());
+            transform_filters<<<4 * PackStride / Threads, Threads, 0, stream>>>(
+                wp, packed);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+            const dim3 grid((g.ow + SitesX - 1) / SitesX, (g.oh + 1) / 2, g.n);
+            const bool vec = (g.iw % 2 == 0) &&
+                             (reinterpret_cast<std::uintptr_t>(xp) % 8 == 0);
+            if (vec) {
+                winograd_sites<true><<<grid, Threads, 0, stream>>>(
+                    xp, wp, bp, packed, op, fp, ip, g);
+            } else {
+                winograd_sites<false><<<grid, Threads, 0, stream>>>(
+                    xp, wp, bp, packed, op, fp, ip, g);
+            }
+        } else {
+            const int blocks = int(std::min<int64_t>(
+                (out.numel() - 1) / Threads + 1, 65535));
+            generic_sites<<<blocks, Threads, 0, stream>>>(xp, wp, bp, op, fp, ip, g);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    if (save) return {out, first, winners};
+    return {out};
+}
+"""
+
+
+_ext = load_inline(
+    name="fused_winograd23_conv_min_tanh_a100",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["winograd_forward"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class _WinogradMinTanh(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias, stride, padding, dilation, groups):
+        out, first, winners = _ext.winograd_forward(
+            x, weight, bias, stride, padding, dilation, groups, True
+        )
+        ctx.save_for_backward(x, weight, out, first, winners)
+        ctx.geometry = (stride, padding, dilation, groups)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        x, weight, out, first, winners = ctx.saved_tensors
+        stride, padding, dilation, groups = ctx.geometry
+        need_x, need_w, need_b = ctx.needs_input_grad[:3]
+
+        grad = torch.ops.aten.tanh_backward.default(grad_out, out)
+        grad = torch.ops.aten.tanh_backward.default(grad, first)
+        grad_conv = grad.new_zeros(
+            (x.shape[0], weight.shape[0], out.shape[2], out.shape[3])
+        )
+        grad_conv.scatter_(1, winners.to(torch.int64), grad)
+        grad_bias = grad_conv.sum(dim=(0, 2, 3)) if need_b else None
+
+        grad_x = grad_weight = None
+        if need_x or need_w:
+            grad_x, grad_weight, _ = torch.ops.aten.convolution_backward.default(
+                grad_conv, x, weight, None, stride, padding, dilation,
+                False, (0, 0), groups, (need_x, need_w, False),
+            )
+        return grad_x, grad_weight, grad_bias, None, None, None
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        c = self.conv
+        args = (x, c.weight, c.bias, c.stride, c.padding, c.dilation, c.groups)
+        if torch.is_grad_enabled() and (
+            x.requires_grad or c.weight.requires_grad or c.bias.requires_grad
+        ):
+            return _WinogradMinTanh.apply(*args)
+        return _ext.winograd_forward(*args, False)[0]
+```
+
+For validation, use the original full-FP32 cuDNN reference and tolerance, and time the whole forward including `transform_filters`. Winograd changes the order of floating-point operations, so nearly tied channels can select different winners even when the forward values agree within tolerance. Exact ties in the values computed by the kernel still select the lowest channel index.''',
+code='''import torch
+import torch.nn as nn
+from torch.autograd.function import once_differentiable
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <cstdint>
+#include <vector>
+
+std::vector<at::Tensor> winograd_min_forward(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups,
+    bool save);
+"""
+
+
+_CUDA = r"""
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+namespace {
+
+constexpr int kThreads = 128;
+constexpr int kTilesX = 16;
+constexpr int kSitesX = 2 * kTilesX;
+constexpr int kCoeffs = 16;
+constexpr int kChannels = 16;
+constexpr int kATile = kChannels * kTilesX;
+constexpr int kNTiles = 8;
+constexpr int kBStride = 2 * kNTiles * 32;
+constexpr int kPacked = kCoeffs * kBStride;
+
+struct Geometry {
+    int n, ci, ih, iw, co, kh, kw, oh, ow;
+    int sy, sx, py, px, dy, dx, groups;
+};
+
+struct alignas(8) Pick {
+    float value;
+    int channel;
+};
+
+__device__ __forceinline__ Pick choose(Pick a, Pick b) {
+    const bool an = isnan(a.value), bn = isnan(b.value);
+    const bool take = (bn && !an) || b.value < a.value ||
+        (((an && bn) || b.value == a.value) && b.channel < a.channel);
+    return take ? b : a;
+}
+
+template <bool Save>
+__device__ __forceinline__ void store_site(
+    Pick p, int64_t i, float* out, float* first, int* winners) {
+    const float t = tanhf(p.value);
+    out[i] = tanhf(t);
+    if constexpr (Save) {
+        first[i] = t;
+        winners[i] = p.channel;
+    }
+}
+
+// A thread owns one spatial site. Used for other convolution geometries
+// and to repair sites affected by non-finite Winograd arithmetic.
+__device__ __noinline__ Pick direct_site(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ bias,
+    const Geometry& g, int n, int oy, int ox) {
+    const int cin = g.ci / g.groups;
+    const int cout = g.co / g.groups;
+    const int64_t plane = int64_t(g.ih) * g.iw;
+    const int64_t filter_plane = int64_t(g.kh) * g.kw;
+    const int64_t y0 = int64_t(oy) * g.sy - g.py;
+    const int64_t x0 = int64_t(ox) * g.sx - g.px;
+    Pick best{CUDART_INF_F, 0x7fffffff};
+
+    for (int oc = 0; oc < g.co; ++oc) {
+        const int c0 = (oc / cout) * cin;
+        const float* image = x + (int64_t(n) * g.ci + c0) * plane;
+        const float* filter = w + int64_t(oc) * cin * filter_plane;
+        float v = 0.0f;
+        for (int ic = 0; ic < cin; ++ic) {
+            for (int r = 0; r < g.kh; ++r) {
+                const int64_t iy = y0 + int64_t(r) * g.dy;
+                if (iy < 0 || iy >= g.ih) continue;
+                for (int s = 0; s < g.kw; ++s) {
+                    const int64_t ix = x0 + int64_t(s) * g.dx;
+                    if (ix >= 0 && ix < g.iw) {
+                        v = __fmaf_rn(
+                            image[int64_t(ic) * plane + iy * g.iw + ix],
+                            filter[int64_t(ic) * filter_plane +
+                                   int64_t(r) * g.kw + s],
+                            v);
+                    }
+                }
+            }
+        }
+        best = choose(best, {__fadd_rn(v, bias[oc]), oc});
+    }
+    return best;
+}
+
+template <bool Save>
+__global__ void direct_sites(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    Geometry g) {
+    const int64_t plane = int64_t(g.oh) * g.ow;
+    const int64_t count = int64_t(g.n) * plane;
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += int64_t(gridDim.x) * blockDim.x) {
+        const int n = i / plane;
+        const int64_t p = i - int64_t(n) * plane;
+        const int oy = p / g.ow;
+        const int ox = p - int64_t(oy) * g.ow;
+        store_site<Save>(direct_site(x, w, bias, g, n, oy, ox),
+                         i, out, first, winners);
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+__device__ __forceinline__ unsigned tf32(float x) {
+    unsigned bits;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(bits) : "f"(x));
+    return bits;
+}
+
+__device__ __forceinline__ uint2 split_tf32(float x) {
+    const unsigned h = tf32(x);
+    return make_uint2(h, tf32(__fsub_rn(x, __uint_as_float(h))));
+}
+
+__device__ __forceinline__ void mma(
+    float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+    unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+        "{%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// One row of G * filter * G^T.
+__device__ __forceinline__ float4 filter_row(const float* f, int r) {
+    float a, b, c;
+    if (r == 0 || r == 3) {
+        const float* p = f + (r == 0 ? 0 : 6);
+        a = p[0];
+        b = p[1];
+        c = p[2];
+    } else if (r == 1) {
+        a = 0.5f * ((f[0] + f[3]) + f[6]);
+        b = 0.5f * ((f[1] + f[4]) + f[7]);
+        c = 0.5f * ((f[2] + f[5]) + f[8]);
+    } else {
+        a = 0.5f * ((f[0] - f[3]) + f[6]);
+        b = 0.5f * ((f[1] - f[4]) + f[7]);
+        c = 0.5f * ((f[2] - f[5]) + f[8]);
+    }
+    return make_float4(a, 0.5f * ((a + b) + c),
+                       0.5f * ((a - b) + c), c);
+}
+
+__device__ __forceinline__ uint4 pack_pair(float x, float y) {
+    const uint2 a = split_tf32(x);
+    const uint2 b = split_tf32(y);
+    return make_uint4(a.x, b.x, a.y, b.y);
+}
+
+#endif
+
+__global__ void transform_filters(
+    const float* __restrict__ weight, uint4* __restrict__ packed) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = i / kBStride;
+    const int reg = i % kBStride;
+    const int lane = reg & 31;
+    const int j = (reg >> 5) & 7;
+    const int k = reg >> 8;
+    const int oc = j * 8 + (lane >> 2);
+    const int ic = k * 8 + (lane & 3);
+
+    const float* f = weight + (oc * kChannels + ic) * 9;
+    const float4 a = filter_row(f, r);
+    const float4 b = filter_row(f + 4 * 9, r);
+    uint4* dst = packed + (4 * r) * kBStride + reg;
+    dst[0 * kBStride] = pack_pair(a.x, b.x);
+    dst[1 * kBStride] = pack_pair(a.y, b.y);
+    dst[2 * kBStride] = pack_pair(a.z, b.z);
+    dst[3 * kBStride] = pack_pair(a.w, b.w);
+#endif
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+template <bool Vec>
+__device__ __forceinline__ float4 full_row(const float* p) {
+    if constexpr (Vec) {
+        const float2* q = reinterpret_cast<const float2*>(p);
+        const float2 a = q[0], b = q[1];
+        return make_float4(a.x, a.y, b.x, b.y);
+    } else {
+        return make_float4(p[0], p[1], p[2], p[3]);
+    }
+}
+
+template <bool Vec>
+__device__ __forceinline__ float4 edge_row(
+    const float* image, int y, int x, int ih, int iw) {
+    if (y >= ih || x >= iw) return make_float4(0, 0, 0, 0);
+    const float* p = image + int64_t(y) * iw + x;
+    if constexpr (Vec) {
+        // Even row pitch and tile origin, with an aligned image base.
+        const float2* q = reinterpret_cast<const float2*>(p);
+        const float2 a = q[0];
+        const float2 b = x + 2 < iw ? q[1] : make_float2(0, 0);
+        return make_float4(a.x, a.y, b.x, b.y);
+    } else {
+        return make_float4(p[0], x + 1 < iw ? p[1] : 0.0f,
+                           x + 2 < iw ? p[2] : 0.0f,
+                           x + 3 < iw ? p[3] : 0.0f);
+    }
+}
+
+__device__ __forceinline__ float4 add4(float4 a, float4 b) {
+    return make_float4(a.x+b.x, a.y+b.y, a.z+b.z, a.w+b.w);
+}
+
+__device__ __forceinline__ float4 sub4(float4 a, float4 b) {
+    return make_float4(a.x-b.x, a.y-b.y, a.z-b.z, a.w-b.w);
+}
+
+// Store high and residual together. For each half warp loading an A
+// fragment, the XOR maps the 16 uint2 reads onto distinct bank pairs.
+// For a producer half warp it just permutes 16 consecutive stores.
+__device__ __forceinline__ int a_index(int ic, int tile) {
+    return ic * kTilesX + (tile ^ ((ic & 3) * 4));
+}
+
+template <bool Vec>
+__device__ __forceinline__ void transform_input(
+    const float* image, uint2* a_sh, int pos,
+    int y, int x, int ih, int iw, bool interior) {
+    float4 a, b, c, d;
+    if (interior) {
+        const float* p = image + int64_t(y) * iw + x;
+        a = full_row<Vec>(p);
+        b = full_row<Vec>(p + iw);
+        c = full_row<Vec>(p + int64_t(2) * iw);
+        d = full_row<Vec>(p + int64_t(3) * iw);
+    } else {
+        a = edge_row<Vec>(image, y,     x, ih, iw);
+        b = edge_row<Vec>(image, y + 1, x, ih, iw);
+        c = edge_row<Vec>(image, y + 2, x, ih, iw);
+        d = edge_row<Vec>(image, y + 3, x, ih, iw);
+    }
+
+    // B^T * patch * B.
+    const float4 rows[4] = {sub4(a,c), add4(b,c), sub4(c,b), sub4(b,d)};
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const float4 v = rows[r];
+        uint2* dst = a_sh + (4 * r) * kATile + pos;
+        dst[0 * kATile] = split_tf32(v.x - v.z);
+        dst[1 * kATile] = split_tf32(v.y + v.z);
+        dst[2 * kATile] = split_tf32(v.z - v.y);
+        dst[3 * kATile] = split_tf32(v.y - v.w);
+    }
+}
+
+// One warp computes 16 spatial tiles by 16 output channels for a
+// transform coefficient. K=16 uses two m16n8k8 steps per channel tile.
+__device__ __forceinline__ void domain_product(
+    const uint2* a_sh, const uint4* packed,
+    int f, int warp, int lane, float (&out)[2][4]) {
+    const uint2* a = a_sh + f * kATile;
+    const uint4* b = packed + f * kBStride + 2 * warp * 32 + lane;
+    const int tile = lane >> 2;
+    const int sub = lane & 3;
+    float main[2][4] = {};
+    float correction[2][4] = {};
+
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = a_index(8 * k + sub, tile);
+        const uint2 a0 = a[i];
+        const uint2 a1 = a[i ^ 8];
+        const uint2 a2 = a[i + 4 * kTilesX];
+        const uint2 a3 = a[(i ^ 8) + 4 * kTilesX];
+
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint4 v = __ldg(b + (k * kNTiles + j) * 32);
+            mma(main[j],       a0.x, a1.x, a2.x, a3.x, v.x, v.y);
+            mma(correction[j], a0.x, a1.x, a2.x, a3.x, v.z, v.w);
+            mma(correction[j], a0.y, a1.y, a2.y, a3.y, v.x, v.y);
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (int e = 0; e < 4; ++e)
+            out[j][e] = main[j][e] + correction[j][e];
+    }
+}
+
+__device__ __forceinline__ Pick quad_min(Pick p) {
+    #pragma unroll
+    for (int d = 2; d > 0; d >>= 1) {
+        const Pick q{
+            __shfl_down_sync(0xffffffffu, p.value, d, 4),
+            __shfl_down_sync(0xffffffffu, p.channel, d, 4)
+        };
+        p = choose(p, q);
+    }
+    return p;
+}
+
+#endif
+
+template <bool Vec, bool Save>
+__global__ __launch_bounds__(kThreads, 4) void winograd_sites(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ bias,
+    const uint4* __restrict__ packed,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    Geometry g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ uint2 a_sh[kCoeffs * kATile];
+    __shared__ Pick partial[4][2 * kSitesX];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int tile = tid & 15;
+    const int n = blockIdx.z;
+    const int y = 2 * blockIdx.y;
+    const int xbase = kSitesX * blockIdx.x;
+    const int in_x = xbase + 2 * tile;
+    const bool interior = y + 3 < g.ih && xbase + kSitesX + 1 < g.iw;
+
+    // Each thread transforms two patches, one per input channel.
+    #pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        const int ic = (tid >> 4) + 8 * part;
+        const float* image = x + (int64_t(n) * kChannels + ic) * g.ih * g.iw;
+        transform_input<Vec>(image, a_sh, a_index(ic, tile),
+                             y, in_x, g.ih, g.iw, interior);
+    }
+    __syncthreads();
+
+    // Stream one transform row at a time through A^T * M * A.
+    // A full CTA executes 4 warps * 16 coefficients * 2 K steps *
+    // 2 channel tiles * 3 compensated products = 768 warp MMAs.
+    float spatial[4][2][4] = {};
+    #pragma unroll 1
+    for (int r = 0; r < 4; ++r) {
+        float left[2][4], right[2][4], m[2][4];
+        domain_product(a_sh, packed, 4 * r,     warp, lane, left);
+        domain_product(a_sh, packed, 4 * r + 1, warp, lane, right);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) left[j][e] += right[j][e];
+        }
+        domain_product(a_sh, packed, 4 * r + 2, warp, lane, m);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                left[j][e] += m[j][e];
+                right[j][e] -= m[j][e];
+            }
+        }
+        domain_product(a_sh, packed, 4 * r + 3, warp, lane, m);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                right[j][e] -= m[j][e];
+                if (r < 3) {
+                    spatial[0][j][e] += left[j][e];
+                    spatial[1][j][e] += right[j][e];
+                }
+                if (r == 1) {
+                    spatial[2][j][e] = left[j][e];
+                    spatial[3][j][e] = right[j][e];
+                } else if (r > 1) {
+                    spatial[2][j][e] -= left[j][e];
+                    spatial[3][j][e] -= right[j][e];
+                }
+            }
+        }
+    }
+
+    const int quad = lane >> 2;
+    const int sub = lane & 3;
+    const int c = 16 * warp + 2 * sub;
+    const float b00 = bias[c],     b01 = bias[c + 1];
+    const float b10 = bias[c + 8], b11 = bias[c + 9];
+
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        Pick p = choose({spatial[s][0][0] + b00, c},
+                        {spatial[s][0][1] + b01, c + 1});
+        p = choose(p, {spatial[s][1][0] + b10, c + 8});
+        p = quad_min(choose(p, {spatial[s][1][1] + b11, c + 9}));
+
+        Pick q = choose({spatial[s][0][2] + b00, c},
+                        {spatial[s][0][3] + b01, c + 1});
+        q = choose(q, {spatial[s][1][2] + b10, c + 8});
+        q = quad_min(choose(q, {spatial[s][1][3] + b11, c + 9}));
+
+        if (sub == 0) {
+            const int i = (s >> 1) * kSitesX + 2 * quad + (s & 1);
+            partial[warp][i] = p;
+            partial[warp][i + 16] = q;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 2 * kSitesX) {
+        const int oy = y + tid / kSitesX;
+        const int ox = xbase + tid % kSitesX;
+        if (oy < g.oh && ox < g.ow) {
+            Pick p = choose(choose(partial[0][tid], partial[1][tid]),
+                            choose(partial[2][tid], partial[3][tid]));
+            // An exceptional operand can contaminate neighboring outputs
+            // through the transform. Evaluate affected sites directly.
+            if (!isfinite(p.value)) p = direct_site(x, w, bias, g, n, oy, ox);
+            const int64_t i = (int64_t(n) * g.oh + oy) * g.ow + ox;
+            store_site<Save>(p, i, out, first, winners);
+        }
+    }
+#endif
+}
+
+template <bool Save>
+void launch_forward(
+    const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias,
+    at::Tensor& out, at::Tensor& first, at::Tensor& winners,
+    Geometry g, bool winograd, cudaStream_t stream) {
+    const float* xp = x.data_ptr<float>();
+    const float* wp = weight.data_ptr<float>();
+    const float* bp = bias.data_ptr<float>();
+    float* op = out.data_ptr<float>();
+    float* fp = Save ? first.data_ptr<float>() : nullptr;
+    int* ip = Save ? winners.data_ptr<int>() : nullptr;
+
+    if (winograd) {
+        auto buf = at::empty({kPacked, 4}, x.options().dtype(at::kInt));
+        auto* packed = reinterpret_cast<uint4*>(buf.data_ptr<int>());
+        // Repack on the caller\'s stream so parameter updates are visible.
+        transform_filters<<<4 * kBStride / kThreads, kThreads, 0, stream>>>(
+            wp, packed);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        const dim3 grid((g.ow + kSitesX - 1) / kSitesX, (g.oh + 1) / 2, g.n);
+        const bool vec = (g.iw & 1) == 0 &&
+                         (reinterpret_cast<std::uintptr_t>(xp) & 7) == 0;
+        if (vec) {
+            winograd_sites<true, Save><<<grid, kThreads, 0, stream>>>(
+                xp, wp, bp, packed, op, fp, ip, g);
+        } else {
+            winograd_sites<false, Save><<<grid, kThreads, 0, stream>>>(
+                xp, wp, bp, packed, op, fp, ip, g);
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+        const int blocks = int(std::min<int64_t>(
+            (out.numel() - 1) / kThreads + 1, 65535));
+        direct_sites<Save><<<blocks, kThreads, 0, stream>>>(
+            xp, wp, bp, op, fp, ip, g);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+}
+
+} // namespace
+
+std::vector<at::Tensor> winograd_min_forward(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups, bool save) {
+    TORCH_CHECK(x.is_cuda() && weight.device() == x.device() &&
+                bias.device() == x.device(), "expected tensors on one CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat &&
+                weight.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat, "expected FP32 tensors");
+    TORCH_CHECK(x.dim() == 4 && weight.dim() == 4 && bias.dim() == 1,
+                "expected NCHW input, OIHW weight, and 1-D bias");
+    TORCH_CHECK(stride.size() == 2 && padding.size() == 2 && dilation.size() == 2,
+                "expected two spatial convolution parameters");
+
+    constexpr int64_t imax = std::numeric_limits<int>::max();
+    for (auto d : x.sizes()) TORCH_CHECK(d <= imax, "input dimension too large");
+    for (auto d : weight.sizes()) TORCH_CHECK(d <= imax, "weight dimension too large");
+    for (int j = 0; j < 2; ++j) {
+        TORCH_CHECK(stride[j] > 0 && stride[j] <= imax &&
+                    dilation[j] > 0 && dilation[j] <= imax &&
+                    padding[j] >= 0 && padding[j] <= imax,
+                    "invalid convolution geometry");
+    }
+    TORCH_CHECK(groups > 0 && groups <= imax && x.size(1) > 0 &&
+                weight.size(0) > 0 && x.size(1) == weight.size(1) * groups &&
+                weight.size(0) % groups == 0 && bias.size(0) == weight.size(0),
+                "invalid convolution channels");
+    TORCH_CHECK(x.size(2) > 0 && x.size(3) > 0 &&
+                weight.size(2) > 0 && weight.size(3) > 0,
+                "empty spatial dimension");
+
+    const int64_t nh = x.size(2) + 2 * padding[0] -
+                       dilation[0] * (weight.size(2) - 1) - 1;
+    const int64_t nw = x.size(3) + 2 * padding[1] -
+                       dilation[1] * (weight.size(3) - 1) - 1;
+    TORCH_CHECK(nh >= 0 && nw >= 0, "kernel exceeds padded input");
+    const int64_t oh = nh / stride[0] + 1;
+    const int64_t ow = nw / stride[1] + 1;
+    TORCH_CHECK(oh <= imax && ow <= imax, "output dimension too large");
+
+    const Geometry g{
+        int(x.size(0)), int(x.size(1)), int(x.size(2)), int(x.size(3)),
+        int(weight.size(0)), int(weight.size(2)), int(weight.size(3)),
+        int(oh), int(ow), int(stride[0]), int(stride[1]),
+        int(padding[0]), int(padding[1]), int(dilation[0]), int(dilation[1]),
+        int(groups)
+    };
+
+    const c10::cuda::CUDAGuard guard(x.device());
+    const std::vector<int64_t> shape{x.size(0), 1, oh, ow};
+    auto out = at::empty(shape, x.options());
+    at::Tensor first, winners;
+    if (save) {
+        first = at::empty(shape, x.options());
+        winners = at::empty(shape, x.options().dtype(at::kInt));
+    }
+
+    if (out.numel()) {
+        const bool winograd =
+            g.ci == 16 && g.co == 64 && g.kh == 3 && g.kw == 3 &&
+            g.groups == 1 && g.sy == 1 && g.sx == 1 &&
+            g.py == 0 && g.px == 0 && g.dy == 1 && g.dx == 1 &&
+            g.n <= 65535 && (oh + 1) / 2 <= 65535 && ow <= imax - kSitesX &&
+            at::cuda::getCurrentDeviceProperties()->major >= 8;
+
+        const auto xc = x.contiguous();
+        const auto wc = weight.contiguous();
+        const auto bc = bias.contiguous();
+        const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
+        if (save) {
+            launch_forward<true>(xc, wc, bc, out, first, winners, g, winograd, stream);
+        } else {
+            launch_forward<false>(xc, wc, bc, out, first, winners, g, winograd, stream);
+        }
+    }
+
+    if (save) return {out, first, winners};
+    return {out};
+}
+"""
+
+
+_ext = load_inline(
+    name="fused_winograd23_min_tanh_split_pairs",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["winograd_min_forward"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class _WinogradMinTanh(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias, stride, padding, dilation, groups):
+        out, first, winners = _ext.winograd_min_forward(
+            x, weight, bias, stride, padding, dilation, groups, True
+        )
+        ctx.save_for_backward(x, weight, out, first, winners)
+        ctx.geometry = (stride, padding, dilation, groups)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        x, weight, out, first, winners = ctx.saved_tensors
+        stride, padding, dilation, groups = ctx.geometry
+        need_x, need_w, need_b = ctx.needs_input_grad[:3]
+
+        grad = torch.ops.aten.tanh_backward.default(grad_out, out)
+        grad = torch.ops.aten.tanh_backward.default(grad, first)
+        grad_conv = grad.new_zeros(
+            (x.shape[0], weight.shape[0], out.shape[2], out.shape[3])
+        )
+        grad_conv.scatter_(1, winners.to(torch.int64), grad)
+        grad_bias = grad_conv.sum(dim=(0, 2, 3)) if need_b else None
+
+        grad_x = grad_weight = None
+        if need_x or need_w:
+            grad_x, grad_weight, _ = torch.ops.aten.convolution_backward.default(
+                grad_conv, x, weight, None, stride, padding, dilation,
+                False, (0, 0), groups, (need_x, need_w, False),
+            )
+        return grad_x, grad_weight, grad_bias, None, None, None, None
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        c = self.conv
+        args = (x, c.weight, c.bias, c.stride, c.padding, c.dilation, c.groups)
+        if torch.is_grad_enabled() and (
+            x.requires_grad or c.weight.requires_grad or c.bias.requires_grad
+        ):
+            return _WinogradMinTanh.apply(*args)
+        return _ext.winograd_min_forward(*args, False)[0]
+
+
+if __name__ == "__main__":
+    torch.manual_seed(0)
+    model = ModelNew(16, 64, 3).cuda().eval()
+    x = torch.rand(128, 16, 256, 256, device="cuda")
+
+    with torch.inference_mode():
+        # The accumulation order changes. Near ties can select different
+        # winners even when the forward values pass the FP32 comparison.
+        with torch.backends.cudnn.flags(allow_tf32=False):
+            expected = model.conv(x).min(dim=1, keepdim=True).values.tanh().tanh()
+        torch.testing.assert_close(model(x), expected, rtol=1e-5, atol=2e-6)
+        del expected
+
+        for _ in range(8):
+            model(x)
+        torch.cuda.synchronize()
+
+        start = torch.cuda.Event(enable_timing=True)
+        stop = torch.cuda.Event(enable_timing=True)
+        iterations = 30
+        start.record()
+        for _ in range(iterations):
+            model(x)
+        stop.record()
+        stop.synchronize()
+        print(f"Winograd (including filter transform): "
+              f"{start.elapsed_time(stop) / iterations:.3f} ms/forward")
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6.2-sol',
+code_gen_model='gpt-6.2-sol',
+stdout=None,
+stderr=None)

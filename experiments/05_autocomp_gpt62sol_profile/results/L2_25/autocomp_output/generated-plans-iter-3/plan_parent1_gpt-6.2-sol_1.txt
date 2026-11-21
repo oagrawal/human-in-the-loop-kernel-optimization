@@ -1,0 +1,146 @@
+**Phase 3 — apply optimization #7: reuse packed weight fragments across two spatial tiles per warp.**
+
+The profiler points to `tensor_conv`, not `pack_filters`. Inside `tensor_conv`, all four warps independently load the same packed filter fragments. Reassign the work so each warp covers **32 spatial positions × 32 output channels** instead of **16 positions × 64 channels**. Each packed `uint4` then feeds two spatial MMA tiles before being discarded. The block still covers 64 output positions, and each thread still has 64 FP32 accumulator values.
+
+This halves the packed-weight loads from **288 KiB to 144 KiB of requested bytes per block**, not necessarily DRAM traffic: the packed filters can already hit in cache. The tradeoff is an increase from 72 KiB to 144 KiB of requested shared activation loads, plus a block barrier to merge the two channel halves. The number of MMA instructions and the per-output accumulation order are unchanged.
+
+### Single-file change
+
+Replace only `tensor_conv` inside the existing Python file’s `_CUDA` string with the definition below. Keep `_CPP`, `load_inline`, `ModelNew`, and the launch geometry unchanged. This replaces the tiled kernel rather than adding a dispatch back to it.
+
+```cpp
+template <bool Save>
+__global__ __launch_bounds__(kThreads, 4) void tensor_conv(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const uint4* __restrict__ packed,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    Geometry g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int kHalf = kNTiles / 2;
+    __shared__ unsigned sh_hi[48 * kPitch];
+    __shared__ unsigned sh_lo[48 * kPitch];
+    __shared__ float partial_value[2][kTileX];
+    __shared__ int partial_channel[2][kTileX];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int quad = lane >> 2;
+    const int sub = lane & 3;
+    const int n = blockIdx.z;
+    const int oy = blockIdx.y;
+    const int bx = kTileX * blockIdx.x;
+
+    // Keep the existing activation staging and halo.
+    for (int line = warp; line < 48; line += kWarps) {
+        const int r = line >> 4;
+        const int ic = line & 15;
+        const float* row =
+            x + ((int64_t(n) * 16 + ic) * g.ih + oy + r) * g.iw;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int col = lane + 32 * j;
+            if (col < kTileX + 2) {
+                const float v = bx + col < g.iw ? row[bx + col] : 0.0f;
+                const unsigned h = to_tf32(v);
+                sh_hi[line * kPitch + col] = h;
+                sh_lo[line * kPitch + col] = residual(v, h);
+            }
+        }
+    }
+    __syncthreads();
+
+    // Warps 0/1 share positions 0–31; warps 2/3 share positions 32–63.
+    // The two warps in each pair own disjoint halves of the channels.
+    const int half = warp & 1;
+    const int j0 = half * kHalf;
+    const int p0 = 32 * (warp >> 1) + quad;
+    float main[2][kHalf][4] = {};
+    float corr[2][kHalf][4] = {};
+
+    #pragma unroll 1
+    for (int k = 0; k < kKTiles; ++k) {
+        const int tap = k >> 1;
+        const int r = tap / 3;
+        const int s = tap - 3 * r;
+        const int ic = (k & 1) * 8 + sub;
+        const int a = (r * 16 + ic) * kPitch + p0 + s;
+
+        unsigned hi[2][4], lo[2][4];
+        #pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int i = a + 16 * t;
+            hi[t][0] = sh_hi[i];
+            hi[t][1] = sh_hi[i + 8];
+            hi[t][2] = sh_hi[i + 4 * kPitch];
+            hi[t][3] = sh_hi[i + 4 * kPitch + 8];
+            lo[t][0] = sh_lo[i];
+            lo[t][1] = sh_lo[i + 8];
+            lo[t][2] = sh_lo[i + 4 * kPitch];
+            lo[t][3] = sh_lo[i + 4 * kPitch + 8];
+        }
+
+        #pragma unroll
+        for (int j = 0; j < kHalf; ++j) {
+            const uint4 b = __ldg(packed + (k * kNTiles + j0 + j) * 32 + lane);
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const auto& h = hi[t];
+                const auto& l = lo[t];
+                mma(main[t][j], h[0], h[1], h[2], h[3], b.x, b.y);
+                mma(corr[t][j], h[0], h[1], h[2], h[3], b.z, b.w);
+                mma(corr[t][j], l[0], l[1], l[2], l[3], b.x, b.y);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        Pick p{CUDART_INF_F, j0 * 8 + sub * 2};
+        Pick q = p;
+        #pragma unroll
+        for (int j = 0; j < kHalf; ++j) {
+            const int c = (j0 + j) * 8 + sub * 2;
+            const float b0 = bias[c];
+            const float b1 = bias[c + 1];
+            const auto& m = main[t][j];
+            const auto& e = corr[t][j];
+            p = update_pick(p, __fadd_rn(__fadd_rn(m[0], e[0]), b0), c);
+            p = update_pick(p, __fadd_rn(__fadd_rn(m[1], e[1]), b1), c + 1);
+            q = update_pick(q, __fadd_rn(__fadd_rn(m[2], e[2]), b0), c);
+            q = update_pick(q, __fadd_rn(__fadd_rn(m[3], e[3]), b1), c + 1);
+        }
+        p = warp_min<4>(p);
+        q = warp_min<4>(q);
+        if (sub == 0) {
+            const int pos = p0 + 16 * t;
+            partial_value[half][pos] = p.value;
+            partial_channel[half][pos] = p.channel;
+            partial_value[half][pos + 8] = q.value;
+            partial_channel[half][pos + 8] = q.channel;
+        }
+    }
+    __syncthreads();
+
+    const int ox = bx + tid;
+    if (tid < kTileX && ox < g.ow) {
+        Pick p = merge_pick(
+            Pick{partial_value[0][tid], partial_channel[0][tid]},
+            Pick{partial_value[1][tid], partial_channel[1][tid]});
+        if (!isfinite(p.value)) {
+            p = recompute_site(x, weight, bias, g, n, oy, ox);
+        }
+        const int64_t i = (int64_t(n) * g.oh + oy) * g.ow + ox;
+        store_result<Save>(p, i, out, first, winners);
+    }
+#endif
+}
+```
+
+The final merge uses the existing `merge_pick`, so equal values and NaNs still select the lowest channel index. The patch also preserves the existing non-finite recomputation and the saved tensors used by backward. No changes are needed to the generic-geometry path.
+
+**Validate on the A100** with the same end-to-end CUDA-event benchmark, including `pack_filters`, and compare both outputs and saved winners against the original tiled implementation. Check the compiler’s register and spill reports as well: the accumulator count is unchanged, but the second activation fragment adds live registers. The phase succeeds if the reduction in packed-load instructions outweighs the extra shared loads and barrier, as measured against the **6.72 ms** baseline.

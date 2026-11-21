@@ -1,0 +1,471 @@
+Replace the `F.conv2d` call with an inline CUDA convolution and run the existing bias–min–double-tanh epilogue before the convolution tile leaves the thread block. The profiler shows why this is the right target: convolution takes **13.87 of 15.16 ms** of GPU time. Even eliminating the current reduction kernel entirely would save only 1.29 ms.
+
+For the profiled shape, each block computes 128 adjacent output positions and all 64 output channels using A100 Tensor Cores. It uses three TF32 products per tile—high × high and both cross terms—to retain substantially more FP32 precision than a single TF32 product. The block reduces its results in shared memory rather than writing and rereading the approximately **1.97 GiB** convolution output. Other shapes and layouts use a direct CUDA implementation, not the original PyTorch forward path. Training saves the winning channel and both tanh outputs, and uses PyTorch’s convolution backward operators.
+
+```python
+import torch
+import torch.nn as nn
+from torch.autograd.function import once_differentiable
+from torch.nn import grad as conv_grad
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP = r"""
+#include <torch/extension.h>
+#include <pybind11/stl.h>
+#include <cstdint>
+#include <vector>
+
+std::vector<at::Tensor> conv_min_tanh_cuda(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups,
+    bool save);
+"""
+
+
+_CUDA = r"""
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math_constants.h>
+#include <mma.h>
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <vector>
+
+namespace {
+
+namespace wmma = nvcuda::wmma;
+
+constexpr int kThreads = 256;
+constexpr int kPositions = 128;
+constexpr int kIn = 16;
+constexpr int kOut = 64;
+constexpr int kTaps = 9;
+
+// Multiples of eight floats satisfy WMMA's leading-dimension requirement.
+// The extra eight floats also skew consecutive shared-memory rows/columns.
+constexpr int kAPitch = 136;
+constexpr int kBPitch = 72;
+constexpr int kASize = kIn * kAPitch;
+constexpr int kBSize = kIn * kBPitch;
+constexpr int kWorkSize = 2 * (kASize + kBSize);
+constexpr int kTileSize = kOut * kAPitch;
+static_assert(kWorkSize <= kTileSize, "shared workspace is too small");
+
+struct Params {
+    int64_t n, ci, co, h, w, kh, kw, oh, ow;
+    int64_t sy, sx, py, px, dy, dx, groups;
+    int64_t xs[4], ws[4];
+};
+
+struct Minimum {
+    float value;
+    int channel;
+};
+
+template <bool Save>
+__device__ __forceinline__ void consider(
+    Minimum& best, float value, int channel) {
+    // Keep the first equal value and the first NaN, as torch.min(dim) does.
+    const bool take = !(value >= best.value) && !isnan(best.value);
+    best.value = take ? value : best.value;
+    if constexpr (Save) {
+        best.channel = take ? channel : best.channel;
+    }
+}
+
+template <bool Save>
+__device__ __forceinline__ void write_result(
+    Minimum best, int64_t dst, float* out, float* first, int* winners) {
+    const float t = tanhf(best.value);
+    out[dst] = tanhf(t);
+    if constexpr (Save) {
+        first[dst] = t;
+        winners[dst] = best.channel;
+    }
+}
+
+// General FP32 CUDA convolution. Also used to recompute a pixel when
+// TF32 splitting or accumulation produces a nonfinite result.
+template <bool Save>
+__device__ __noinline__ Minimum direct_pixel(
+    const float* x, const float* weights, const float* bias,
+    const Params& p, int64_t n, int64_t r, int64_t s) {
+    Minimum best{CUDART_INF_F, 0};
+    const int64_t cin_group = p.ci / p.groups;
+    const int64_t cout_group = p.co / p.groups;
+    const int64_t h0 = r * p.sy - p.py;
+    const int64_t w0 = s * p.sx - p.px;
+
+    for (int oc = 0; oc < p.co; ++oc) {
+        const int64_t ic0 = (oc / cout_group) * cin_group;
+        const float* xn = x + n * p.xs[0] + ic0 * p.xs[1];
+        const float* wf = weights + int64_t(oc) * p.ws[0];
+        float sum = 0.0f;
+        for (int64_t ic = 0; ic < cin_group; ++ic) {
+            for (int64_t kh = 0; kh < p.kh; ++kh) {
+                const int64_t ih = h0 + kh * p.dy;
+                if (ih < 0 || ih >= p.h) continue;
+                for (int64_t kw = 0; kw < p.kw; ++kw) {
+                    const int64_t iw = w0 + kw * p.dx;
+                    if (iw < 0 || iw >= p.w) continue;
+                    const float a =
+                        xn[ic * p.xs[1] + ih * p.xs[2] + iw * p.xs[3]];
+                    const float b =
+                        wf[ic * p.ws[1] + kh * p.ws[2] + kw * p.ws[3]];
+                    sum = __fmaf_rn(a, b, sum);
+                }
+            }
+        }
+        consider<Save>(best, __fadd_rn(sum, bias[oc]), oc);
+    }
+    return best;
+}
+
+template <bool Save>
+__global__ void direct_conv_min_tanh(
+    const float* x, const float* weight, const float* bias,
+    float* out, float* first, int* winners,
+    const __grid_constant__ Params p, int64_t count) {
+    const int64_t plane = p.oh * p.ow;
+    for (int64_t dst = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         dst < count; dst += int64_t(gridDim.x) * blockDim.x) {
+        const int64_t n = dst / plane;
+        const int64_t sp = dst - n * plane;
+        const int64_t r = sp / p.ow;
+        const int64_t s = sp - r * p.ow;
+        const Minimum best = direct_pixel<Save>(x, weight, bias, p, n, r, s);
+        write_result<Save>(best, dst, out, first, winners);
+    }
+}
+
+__device__ __forceinline__ float2 split_tf32(float v) {
+    const float hi = wmma::__float_to_tf32(v);
+    return make_float2(hi, wmma::__float_to_tf32(__fsub_rn(v, hi)));
+}
+
+// OIHW -> [tap][input channel][output channel] of (hi, lo) pairs.
+// Packed weights are rebuilt each forward so in-place parameter updates work.
+__global__ void pack_weights(const float* weight, float2* packed) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= kTaps * kIn * kOut) return;
+    const int oc = j % kOut;
+    const int ic = (j / kOut) % kIn;
+    const int tap = j / (kOut * kIn);
+    packed[j] = split_tf32(weight[(oc * kIn + ic) * kTaps + tap]);
+}
+
+template <bool Save>
+__global__ __launch_bounds__(kThreads, 2)
+void tensor_core_conv_min_tanh(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float2* __restrict__ packed,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    float* __restrict__ first,
+    int* __restrict__ winners,
+    const __grid_constant__ Params p) {
+    // Reuse the input-staging workspace for the output tile.
+    __shared__ __align__(32) float tile[kTileSize];
+    __shared__ float biases[kOut];
+    float* const ah = tile;
+    float* const al = tile + kASize;
+    float* const bh = tile + 2 * kASize;
+    float* const bl = tile + 2 * kASize + kBSize;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int m0 = (warp >> 2) * 64;
+    const int n0 = (warp & 3) * 16;
+    const int64_t r = blockIdx.y;
+    const int64_t n = blockIdx.z;
+    const int64_t s0 = int64_t(blockIdx.x) * kPositions;
+    const int64_t input_plane = p.h * p.w;
+
+    if (tid < kOut) biases[tid] = bias[tid];
+
+    using A = wmma::fragment<
+        wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::col_major>;
+    using B = wmma::fragment<
+        wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major>;
+    using C = wmma::fragment<wmma::accumulator, 16, 16, 8, float>;
+
+    C main_acc[4], correction[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        wmma::fill_fragment(main_acc[i], 0.0f);
+        wmma::fill_fragment(correction[i], 0.0f);
+    }
+
+    // Each iteration stages all 16 input channels for one filter tap.
+    // Lanes loading the activation tile read consecutive NCHW columns.
+    #pragma unroll 1
+    for (int tap = 0; tap < kTaps; ++tap) {
+        const int kh = tap / 3;
+        const int kw = tap % 3;
+        const int64_t base = n * kIn * input_plane + (r + kh) * p.w + kw;
+
+        #pragma unroll
+        for (int j = tid; j < kIn * kPositions; j += kThreads) {
+            const int ic = j / kPositions;
+            const int m = j % kPositions;
+            const int64_t s = s0 + m;
+            const float v = s < p.ow
+                ? x[base + int64_t(ic) * input_plane + s]
+                : 0.0f;
+            const float2 pair = split_tf32(v);
+            ah[ic * kAPitch + m] = pair.x;
+            al[ic * kAPitch + m] = pair.y;
+        }
+
+        #pragma unroll
+        for (int j = tid; j < kIn * kOut; j += kThreads) {
+            const int ic = j / kOut;
+            const int oc = j % kOut;
+            const float2 pair = packed[tap * kIn * kOut + j];
+            bh[ic * kBPitch + oc] = pair.x;
+            bl[ic * kBPitch + oc] = pair.y;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < kIn; k += 8) {
+            B wh, wl;
+            wmma::load_matrix_sync(wh, bh + k * kBPitch + n0, kBPitch);
+            wmma::load_matrix_sync(wl, bl + k * kBPitch + n0, kBPitch);
+
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                A xh, xl;
+                const int off = k * kAPitch + m0 + 16 * i;
+                wmma::load_matrix_sync(xh, ah + off, kAPitch);
+                wmma::load_matrix_sync(xl, al + off, kAPitch);
+                wmma::mma_sync(main_acc[i], xh, wh, main_acc[i]);
+                wmma::mma_sync(correction[i], xl, wh, correction[i]);
+                wmma::mma_sync(correction[i], xh, wl, correction[i]);
+            }
+        }
+        // All warps must finish reading before staging the next tap or
+        // overwriting the workspace with accumulator values.
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < C::num_elements; ++j) {
+            main_acc[i].x[j] =
+                __fadd_rn(main_acc[i].x[j], correction[i].x[j]);
+        }
+        wmma::store_matrix_sync(
+            tile + n0 * kAPitch + m0 + 16 * i,
+            main_acc[i], kAPitch, wmma::mem_col_major);
+    }
+    __syncthreads();
+
+    const int64_t s = s0 + tid;
+    if (tid < kPositions && s < p.ow) {
+        Minimum best{CUDART_INF_F, 0};
+        bool exceptional = false;
+        #pragma unroll 4
+        for (int oc = 0; oc < kOut; ++oc) {
+            const float v = tile[oc * kAPitch + tid];
+            exceptional |= !isfinite(v);
+            consider<Save>(best, __fadd_rn(v, biases[oc]), oc);
+        }
+        if (exceptional) {
+            best = direct_pixel<Save>(x, weight, bias, p, n, r, s);
+        }
+        const int64_t dst = (n * p.oh + r) * p.ow + s;
+        write_result<Save>(best, dst, out, first, winners);
+    }
+}
+
+template <bool Save>
+void launch(
+    const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias,
+    const Params& p, at::Tensor& out, at::Tensor& first, at::Tensor& winners,
+    cudaStream_t stream) {
+    const float* xp = x.data_ptr<float>();
+    const float* wp = weight.data_ptr<float>();
+    const float* bp = bias.data_ptr<float>();
+    float* op = out.data_ptr<float>();
+    float* fp = Save ? first.data_ptr<float>() : nullptr;
+    int* ip = Save ? winners.data_ptr<int>() : nullptr;
+
+    const bool tiled =
+        p.ci == kIn && p.co == kOut && p.kh == 3 && p.kw == 3 &&
+        p.sy == 1 && p.sx == 1 && p.py == 0 && p.px == 0 &&
+        p.dy == 1 && p.dx == 1 && p.groups == 1 &&
+        p.n <= 65535 && p.oh <= 65535 && p.ow <= INT_MAX &&
+        x.is_contiguous() && weight.is_contiguous();
+
+    if (tiled) {
+        constexpr int count = kTaps * kIn * kOut;
+        auto packed = at::empty({2 * count}, weight.options());
+        auto* packed_ptr = reinterpret_cast<float2*>(packed.data_ptr<float>());
+        pack_weights<<<(count + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+            wp, packed_ptr);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        const dim3 grid(
+            static_cast<unsigned>((p.ow + kPositions - 1) / kPositions),
+            static_cast<unsigned>(p.oh),
+            static_cast<unsigned>(p.n));
+        tensor_core_conv_min_tanh<Save><<<grid, kThreads, 0, stream>>>(
+            xp, wp, packed_ptr, bp, op, fp, ip, p);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+        const int64_t count = out.numel();
+        const int blocks = static_cast<int>(
+            std::min<int64_t>((count - 1) / kThreads + 1, 65535));
+        direct_conv_min_tanh<Save><<<blocks, kThreads, 0, stream>>>(
+            xp, wp, bp, op, fp, ip, p, count);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+}
+
+}  // namespace
+
+std::vector<at::Tensor> conv_min_tanh_cuda(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    const std::vector<int64_t>& stride,
+    const std::vector<int64_t>& padding,
+    const std::vector<int64_t>& dilation,
+    int64_t groups,
+    bool save) {
+    TORCH_CHECK(x.is_cuda() && weight.device() == x.device() &&
+                bias.device() == x.device(), "expected tensors on one CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat && weight.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat, "expected FP32 tensors");
+    TORCH_CHECK(x.dim() == 4 && weight.dim() == 4 && bias.dim() == 1,
+                "expected NCHW input, OIHW weights, and one-dimensional bias");
+    TORCH_CHECK(stride.size() == 2 && padding.size() == 2 && dilation.size() == 2,
+                "expected two-dimensional convolution parameters");
+
+    Params p{};
+    p.n = x.size(0); p.ci = x.size(1);
+    p.h = x.size(2); p.w = x.size(3);
+    p.co = weight.size(0); p.kh = weight.size(2); p.kw = weight.size(3);
+    p.sy = stride[0]; p.sx = stride[1];
+    p.py = padding[0]; p.px = padding[1];
+    p.dy = dilation[0]; p.dx = dilation[1];
+    p.groups = groups;
+
+    TORCH_CHECK(p.groups > 0 && p.ci > 0 && p.co > 0 && p.co <= INT_MAX &&
+                p.ci % p.groups == 0 && p.co % p.groups == 0 &&
+                weight.size(1) == p.ci / p.groups && bias.size(0) == p.co,
+                "invalid convolution channels, groups, or bias");
+    TORCH_CHECK(p.sy > 0 && p.sx > 0 && p.py >= 0 && p.px >= 0 &&
+                p.dy > 0 && p.dx > 0 && p.kh > 0 && p.kw > 0,
+                "invalid convolution geometry");
+    const int64_t yh = p.h + 2 * p.py - p.dy * (p.kh - 1) - 1;
+    const int64_t xw = p.w + 2 * p.px - p.dx * (p.kw - 1) - 1;
+    TORCH_CHECK(yh >= 0 && xw >= 0, "kernel exceeds padded input");
+    p.oh = yh / p.sy + 1;
+    p.ow = xw / p.sx + 1;
+    for (int i = 0; i < 4; ++i) {
+        p.xs[i] = x.stride(i);
+        p.ws[i] = weight.stride(i);
+    }
+
+    const c10::cuda::CUDAGuard guard(x.device());
+    const auto shape = {p.n, int64_t(1), p.oh, p.ow};
+    auto out = at::empty(shape, x.options());
+    at::Tensor first, winners;
+    if (save) {
+        first = at::empty(shape, x.options());
+        winners = at::empty(shape, x.options().dtype(at::kInt));
+    }
+    if (out.numel() != 0) {
+        const auto b = bias.contiguous();
+        const auto stream = c10::cuda::getCurrentCUDAStream(x.get_device());
+        if (save) {
+            launch<true>(x, weight, b, p, out, first, winners, stream.stream());
+        } else {
+            launch<false>(x, weight, b, p, out, first, winners, stream.stream());
+        }
+    }
+    if (save) return {out, first, winners};
+    return {out};
+}
+"""
+
+
+_ext = load_inline(
+    name="a100_inline_conv_min_tanh_tf32x3",
+    cpp_sources=_CPP,
+    cuda_sources=_CUDA,
+    functions=["conv_min_tanh_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class _ConvMinTanh(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias, stride, padding, dilation, groups):
+        out, first, winners = _ext.conv_min_tanh_cuda(
+            x, weight, bias, stride, padding, dilation, groups, True
+        )
+        ctx.save_for_backward(x, weight, out, first, winners)
+        ctx.conv_args = (stride, padding, dilation, groups)
+        ctx.channels = weight.shape[0]
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        x, weight, out, first, winners = ctx.saved_tensors
+        grad = torch.ops.aten.tanh_backward.default(grad_out, out)
+        grad = torch.ops.aten.tanh_backward.default(grad, first)
+        grad_conv = grad.new_zeros(
+            (grad.shape[0], ctx.channels, grad.shape[2], grad.shape[3])
+        )
+        grad_conv.scatter_(1, winners.to(torch.int64), grad)
+
+        need_x, need_weight, need_bias = ctx.needs_input_grad[:3]
+        dx = (
+            conv_grad.conv2d_input(x.shape, weight, grad_conv, *ctx.conv_args)
+            if need_x else None
+        )
+        dw = (
+            conv_grad.conv2d_weight(x, weight.shape, grad_conv, *ctx.conv_args)
+            if need_weight else None
+        )
+        db = grad_conv.sum(dim=(0, 2, 3)) if need_bias else None
+        return dx, dw, db, None, None, None, None
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        conv = self.conv
+        args = (conv.stride, conv.padding, conv.dilation, conv.groups)
+        save = torch.is_grad_enabled() and (
+            x.requires_grad or conv.weight.requires_grad or conv.bias.requires_grad
+        )
+        if save:
+            return _ConvMinTanh.apply(x, conv.weight, conv.bias, *args)
+        return _ext.conv_min_tanh_cuda(
+            x, conv.weight, conv.bias, *args, False
+        )[0]
+```
+
+Validate the profiled shape against the reference at `rtol=1e-5, atol=2e-6`, then time the warmed-up forward with CUDA events, **including weight packing**. The Tensor Core path is not bitwise identical to cuDNN: a different accumulation order can change the winning channel when two convolution results are nearly equal. The reduction itself keeps the first equal value and first NaN. I have not measured the rewritten latency on the target A100.

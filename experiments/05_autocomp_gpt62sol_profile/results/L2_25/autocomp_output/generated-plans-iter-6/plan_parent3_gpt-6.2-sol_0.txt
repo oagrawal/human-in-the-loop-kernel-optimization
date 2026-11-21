@@ -1,0 +1,69 @@
+## Phase 6 plan — apply #13: merge low-level operations
+
+**Replace the Tensor Core kernel’s scalar shared-memory activation loads with 128-bit loads.** The profiler attributes essentially all GPU time to `tensor_conv`, so leave `pack_filters`, the launch configuration, and the Python/autograd code alone.
+
+In the current K loop, each warp loads four high and four residual activation words for each of its two output rows. The words are spread across two shared arrays, so this takes **16 scalar shared loads per K iteration**. Pack the words together when staging the input so the same loop can fetch them with **four 128-bit shared loads**. This reduces the number of load instructions, not the number of bytes read by the K loop.
+
+### Changes to the existing Python file
+
+Make the following edits inside `_CUDA`. Keep `ModelNew`, `load_inline`, and the existing CUDA entry points unchanged.
+
+1. **Stage packed activation vectors.** Replace `kPitch` with `kAPitch = 10` and update `kSecondRowOffset` to `kWarps * 16 * kAPitch`, in units of `uint4`. Replace `sh_hi` and `sh_lo` with `__shared__ uint4 sh_a[kStageLines * kAPitch]`. Each line stores ten vectors because the MMA fragment reads pairs `(x, x + 8)` starting at `x = quad + s`, which ranges from 0 to 9.
+
+   Use the original coalesced input loads and the original TF32 split. Two warp shuffles supply the `x + 8` operands without rereading the input or recomputing the split:
+
+   ```cpp
+   const int ix = bx + lane;
+   for (int line = warp; line < kStageLines; line += kWarps) {
+       const int iy = by + (line >> 4);
+       const int ic = line & 15;
+       unsigned hi = 0;
+       unsigned lo = 0;
+
+       if (lane < kTileX + 2 && iy < g.ih && ix < g.iw) {
+           const float v = x[((int64_t(n) * 16 + ic) * g.ih + iy) * g.iw + ix];
+           hi = to_tf32(v);
+           lo = residual(v, hi);
+       }
+
+       // All lanes execute both shuffles; lanes 0–9 consume the results.
+       const unsigned hi8 = __shfl_down_sync(0xffffffffu, hi, 8);
+       const unsigned lo8 = __shfl_down_sync(0xffffffffu, lo, 8);
+       if (lane < kAPitch) {
+           sh_a[line * kAPitch + lane] = make_uint4(hi, hi8, lo, lo8);
+       }
+   }
+   __syncthreads();
+   ```
+
+2. **Load each row’s high and residual fragments together.** Replace the old scalar `load_a` helper with the following helpers, inside the same SM80 guard. Use an explicit vector load so the compiler cannot split it into four scalar loads:
+
+   ```cpp
+   __device__ __forceinline__ uint4 load_shared4(const uint4* p) {
+       const unsigned addr =
+           static_cast<unsigned>(__cvta_generic_to_shared(p));
+       uint4 v;
+       asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                    : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                    : "r"(addr) : "memory");
+       return v;
+   }
+
+   struct SplitA {
+       AFrag hi, lo;
+   };
+
+   __device__ __forceinline__ SplitA load_split_a(const uint4* sh, int a) {
+       const uint4 u = load_shared4(sh + a);
+       const uint4 v = load_shared4(sh + a + 4 * kAPitch);
+       return {{u.x, u.y, v.x, v.y}, {u.z, u.w, v.z, v.w}};
+   }
+   ```
+
+   In the K loop, compute `a0` with `kAPitch`, then call `load_split_a(sh_a, a0)` and `load_split_a(sh_a, a0 + kSecondRowOffset)`. Feed their `.hi` and `.lo` fragments to the existing MMA calls **in the original order**. The ten-vector pitch keeps the vector reads conflict-free: in each eight-lane, 128-byte portion of a warp load, consecutive `sub` values advance by two four-bank groups modulo eight, and the two adjacent `quad` values fill the even and odd groups.
+
+### Validation on the A100
+
+Check for four `LDS.128` instructions per K iteration in the generated SASS, and confirm with the existing `CONV_MIN_PTXAS_REPORT` switch that the change does not introduce spills. Run the existing forward and backward checks, including partial tiles, and compare saved winner indices against the original kernel. The fragment bits, MMA order, and non-finite recomputation are unchanged; no new fallback is needed.
+
+Finally, compare both `tensor_conv` time against **5.06 ms** and whole-forward latency against **5.3 ms**. The tradeoff is two extra shuffles per staged line in exchange for fewer shared-load instructions in the repeatedly executed K loop. The speedup should be measured rather than inferred from the fourfold reduction in load instruction count.

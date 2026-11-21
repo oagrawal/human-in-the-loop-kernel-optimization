@@ -1,0 +1,66 @@
+## Select optimization 3: maximize occupancy without excessive register usage
+
+Repartition `tensor_split16` from **four warps computing three output rows each** to **six warps computing two output rows each**. Keep the CTA’s external tile at **12 × 16**. This changes how the work is distributed across warps without changing the packed weights, the shared-memory layout, the output grid, or which tiles take the existing exceptional-value path.
+
+The profiler shows where to work: `tensor_split16<false>` takes 2.78 ms, while weight packing takes 0.01 ms. It does **not** show that occupancy is the bottleneck. The first step is to get the baseline register and spill counts with `CONV_MIN_PTXAS_REPORT=1` and check achieved occupancy and eligible warps on the A100. The reason to test this rewrite is that the current schedule carries **48 FP32 accumulator values** and up to **48 packed activation words** per lane across filter-row updates. The two-row schedule reduces those counts to **32** and **24**, respectively, before accounting for other registers.
+
+### Changes inside the existing Python file
+
+**1. Change the tensor-kernel geometry, not the output tile.** Replace the corresponding constants inside `_CUDA`:
+
+```cpp
+constexpr int kThreads = 192;
+constexpr int kSpatialThreads = 128;
+constexpr int kWarps = kThreads / 32;
+constexpr int kTileX = 16;
+constexpr int kRowsPerWarp = 2;
+constexpr int kTileY = kWarps * kRowsPerWarp;
+constexpr int kInputRows = kTileY + 2;
+constexpr int kMinTensorBlocks = 5;
+static_assert(kTileY == 12);
+```
+
+Use `__launch_bounds__(kThreads, kMinTensorBlocks)` on `tensor_split16`. Keep its launch at `kThreads`, but use `kSpatialThreads` in both the block-count calculation and launch of `spatial_fp32`, so the unrelated generic kernel is unchanged.
+
+**2. Distribute staging across all six warps.** The old `pair` calculation assumes four staging warps. Instead, view each input row as four logical staging groups and distribute those groups across the six physical warps. In `stage_tile`, replace the main-column loop and its `pair` calculation with:
+
+```cpp
+#pragma unroll 2
+for (int item = warp; item < 4 * kInputRows; item += kWarps) {
+    const int dy = item >> 2;
+    const int group = item & 3;
+    const int pair = (group >> 1) * 4 + (group & 1) + 2 * (lane >> 4);
+    const int dst = dy * kRowWords + pair * kPitch + dx;
+    stage_pair<CheckBounds>(
+        xn, plane, g, pair, by + dy, bx + dx, dst, sh_hi, sh_lo, bad);
+}
+```
+
+Keep the halo loop as written; its `kThreads` stride now covers the work with 192 threads. Every shared-memory location is still populated by exactly one thread, with the same pair-to-bank mapping. All threads still reach `__syncthreads_or(bad)`.
+
+**3. Keep one three-fragment carry array instead of two.** Change the `filter_row<R>` signature to take `SplitFrag (&carry)[3]`. Keep its weight loads and ascending `s` loop, but replace the activation and accumulation body with:
+
+```cpp
+const int a = arow + R * kRowWords + s;
+if constexpr (R == 0) {
+    accumulate_row<0>(load_split_frag(sh_hi, sh_lo, a), b, hi, cross);
+} else {
+    accumulate_row<0>(carry[s], b, hi, cross);
+}
+
+const SplitFrag next = load_split_frag(sh_hi, sh_lo, a + kRowWords);
+accumulate_row<1>(next, b, hi, cross);
+if constexpr (R < 2) {
+    carry[s] = next;
+}
+```
+
+Declare `SplitFrag carry[3]` once per panel and pass it to the three `filter_row` calls. Remove the old third-row update. The accumulator arrays, warp-row calculation, and epilogue already derive their size or iteration count from `kRowsPerWarp`. Each output still sees the same `(R, s)` tap order, the same MMA operations, and the same min/tie/NaN rules. Since the staged footprint is unchanged, an out-of-range activation also triggers the scalar path for exactly the same CTAs as before.
+
+Keep `ModelNew`, autograd, and the existing dispatch paths unchanged. The edits belong in `_CUDA` passed through `cuda_sources`; leave `_CPP` in `cpp_sources` and give the extension a new cache name. No new fallback or stream is needed.
+
+### Decide whether to keep the rewrite on the A100
+
+Use **five CTAs per SM as the first launch-bounds target**. For example, at 64 registers per thread, five 192-thread CTAs fit in the A100’s register file and would provide 30 resident warps, subject to the actual allocation limits. Check the compiled register count, spill traffic, and occupancy rather than assuming the launch bound achieves that result. Compare compile-time targets of four, five, and six blocks; ship only the fastest measured setting.
+
+The trade-off is that six warps issue more packed-weight loads and load some overlapping activation fragments separately, even though the MMA count per output is unchanged. Higher occupancy is useful only if it hides enough latency to pay for that extra work. Validate both save modes, winners, gradients, edge tiles, and the exceptional-value tests against the original, then compare the warmed-up kernel time against **2.78 ms** and the CUDA-event forward time against **3.13 ms** on the supplied `128 × 16 × 256 × 256` workload. Use latency, not occupancy alone, as the acceptance criterion.

@@ -1,0 +1,37 @@
+**Select optimization 10: replace the four per-lane shared-memory loads for each activation fragment with two warp-wide `ldmatrix` loads.** Keep the convolution math, tiling, filter packing, and Python interface unchanged.
+
+The profile puts essentially all GPU time in `halfpair_conv`, not `pack_filters`. The convolution already uses Tensor Cores and publishes its activation tile with one block-wide synchronization. The inefficiency to target is inside the MMA loop: for each tap and output-channel group, every lane issues four `uint2` loads to assemble the high and residual A fragments. On the A100, one `ldmatrix.x4` can load and distribute all four registers of either fragment. That cuts the nominal shared-load instruction count from 72 to 36 per warp in the tiled MMA loop, without changing the number of bytes read or the number of MMAs.
+
+### Changes inside `_CUDA`
+
+**1. Stage the same encoded activations in an `ldmatrix`-compatible layout.** Replace `staged[Lines * Pitch]` with two 16-byte-aligned shared arrays, `hi` and `lo`. Each stores `6 * 18 * 8` 32-bit words, indexed by input row, local input column, and packed channel pair. A position’s eight words form two aligned 16-byte segments for K=0–7 and K=8–15. Use this word offset for the start of a segment:
+
+```cpp
+__device__ __forceinline__ int a_segment(int row, int col, int khalf) {
+    return (row * 18 + col) * 8
+         + 4 * (khalf ^ ((col >> 2) & 1));
+}
+```
+
+The XOR swaps the two physical segments every four columns. For any eight consecutive columns, including windows shifted by one or two columns for a tap, the eight segments for a fixed `khalf` start in distinct 16-byte bank groups. Use the same mapping for stores and loads so the logical K order is unchanged.
+
+To populate the new layout without making the NCHW reads strided across adjacent lanes, let `lane & 7` select the column and `lane >> 3` select one of the four channel pairs in a K half. Warp `w` stages K half `w & 1` for rows `(w >> 1) + {0, 2, 4}`, processing columns in chunks starting at `0`, `8`, and `16`. Each active lane calls the existing `encode_pair` and stores `p.x` and `p.y` at `a_segment(row, col, khalf) + (lane >> 3)` in the respective arrays. Keep the existing bounds checks, zero fill, range checks, and `__syncthreads_or`.
+
+**2. Load the A fragments directly in the tap loop.** Under the existing SM80 architecture guard, add a helper that converts a shared pointer with `__cvta_generic_to_shared` and issues:
+
+```cpp
+asm volatile(
+    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
+    "{%0, %1, %2, %3}, [%4];"
+    : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+    : "r"(addr)
+    : "memory");
+```
+
+For tap `(r, s)`, lane `lane` supplies the address at `a_segment(warp + r, (lane & 15) + s, lane >> 4)`. Lanes 0–7, 8–15, 16–23, and 24–31 supply addresses for the four matrices in exactly the existing A-register order: `(row, K)`, `(row+8, K)`, `(row, K+8)`, `(row+8, K+8)`. Use the non-transposed load once for `hi` and once for `lo`, then pass the returned registers to the existing three `mma16` calls in their original order. The loads remain warp-uniform even on edge tiles; only the final output stores are masked by column.
+
+### Validation
+
+Make the change in the existing single Python file: CUDA implementation in `_CUDA`, binding declaration in `_CPP`, and the same `ModelNew` call path through `load_inline`. Replace the old activation loads rather than retaining them as an alternate tiled path. Keep the pre-existing generic and out-of-range FP32 handling unchanged.
+
+Compare outputs and saved winners against the original on full tiles, partial tiles, and out-of-range inputs. The tiled path should be bitwise identical because the packed operands and accumulation order do not change. Then check that the A100 build emits two `LDSM` instructions per tap/group and benchmark the forward kernel on the same workload. The expected benefit is lower instruction issue and address-generation overhead, not lower shared-memory traffic; the timing should confirm that those savings outweigh the changed staging stores.

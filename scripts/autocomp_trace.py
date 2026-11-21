@@ -170,17 +170,18 @@ def build(ac):
     for k in [i for i in iters if i > 0]:
         gen_code, gen_plan = os.path.join(ac, "generated-code-iter-%d" % k), os.path.join(ac, "generated-plans-iter-%d" % k)
         impls = []
-        for f in glob.glob(os.path.join(gen_code, "impl_*_default_*.txt")):
-            m = re.search(r"impl_(\d+)_(\d+)_default_(\d+)\.txt$", f)
+        # file names carry the model name ("default" for our vLLM server, e.g. "gpt-6.2-sol" for OpenAI)
+        for f in glob.glob(os.path.join(gen_code, "impl_*.txt")):
+            m = re.search(r"impl_(\d+)_(\d+)_(.+)_(\d+)\.txt$", f)
             if m and not f.endswith("_full.txt"):
-                impls.append((int(m.group(2)), int(m.group(3)), int(m.group(1)), f))
+                impls.append((int(m.group(2)), int(m.group(4)), int(m.group(1)), f, m.group(3)))
         impls.sort()
         parents = beam_of(k - 1)
-        for i, (j, ci, p, f) in enumerate(impls):
+        for i, (j, ci, p, f, model) in enumerate(impls):
             per = n_plans or max(1, sum(1 for x in impls if x[2] == p))
             n = j - p * per if n_plans else j
-            plan_f = os.path.join(gen_plan, "plan_parent%d_default_%d.txt" % (p, n))
-            prompt_f = os.path.join(gen_plan, "prompt_parent%d_default_%d.txt" % (p, n))
+            plan_f = os.path.join(gen_plan, "plan_parent%d_%s_%d.txt" % (p, model, n))
+            prompt_f = os.path.join(gen_plan, "prompt_parent%d_%s_%d.txt" % (p, model, n))
             plan = read(plan_f) if os.path.exists(plan_f) else ""
             menu = menu_from_prompt(read(prompt_f)) if os.path.exists(prompt_f) else None
             res = load_result(os.path.join(ac, "eval-results-iter-%d" % k, "code_%d_result.txt" % i))

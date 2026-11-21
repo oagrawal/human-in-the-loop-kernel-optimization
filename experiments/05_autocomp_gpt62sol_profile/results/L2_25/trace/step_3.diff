@@ -1,0 +1,228 @@
+--- 2.2 (parent)
++++ 3.7
+@@ -38,11 +38,15 @@
+ 
+ constexpr int kThreads = 128;
+ constexpr int kWarps = kThreads / 32;
+-constexpr int kTileX = 64;
++constexpr int kTileX = 16;
++constexpr int kTileY = 4;
++constexpr int kPitch = 24;
++constexpr int kStageLines = (kTileY + 2) * 16;
+ constexpr int kKTiles = 18;
+ constexpr int kNTiles = 8;
+ constexpr int kPacked = kKTiles * kNTiles * 32;
+-constexpr int kPitch = 72;
++
++static_assert(kTileY == kWarps, "one output row per warp");
+ 
+ struct Geometry {
+     int n, ci, ih, iw, co, kh, kw, oh, ow;
+@@ -122,7 +126,6 @@
+ }
+ 
+ // Direct FP32 convolution for geometries not covered by the Tensor Core tile.
+-// It still fuses the reduction and activations and never writes an NCHW result.
+ template <bool Save>
+ __global__ void general_conv(
+     const float* __restrict__ x, const float* __restrict__ w,
+@@ -218,39 +221,43 @@
+     int* __restrict__ winners,
+     Geometry g) {
+ #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+-    __shared__ unsigned sh_hi[48 * kPitch];
+-    __shared__ unsigned sh_lo[48 * kPitch];
++    // Six input rows, with 18 values staged per channel and row.
++    // The two arrays occupy 18 KiB per block.
++    __shared__ unsigned sh_hi[kStageLines * kPitch];
++    __shared__ unsigned sh_lo[kStageLines * kPitch];
+ 
+     const int warp = threadIdx.x >> 5;
+     const int lane = threadIdx.x & 31;
+     const int quad = lane >> 2;
+     const int sub = lane & 3;
+     const int n = blockIdx.z;
+-    const int oy = blockIdx.y;
++    const int by = kTileY * blockIdx.y;
+     const int bx = kTileX * blockIdx.x;
+ 
+-    // Stage three rows for each input channel, including the two-column halo.
+-    // The 72-word pitch gives the four K lanes distinct shared-memory banks.
+-    for (int line = warp; line < 48; line += kWarps) {
+-        const int r = line >> 4;
+-        const int ic = line & 15;
+-        const float* row = x + ((int64_t(n) * 16 + ic) * g.ih + oy + r) * g.iw;
+-        #pragma unroll
+-        for (int j = 0; j < 3; ++j) {
+-            const int col = lane + 32 * j;
+-            if (col < kTileX + 2) {
+-                const float v = bx + col < g.iw ? row[bx + col] : 0.0f;
+-                const unsigned h = to_tf32(v);
+-                sh_hi[line * kPitch + col] = h;
+-                sh_lo[line * kPitch + col] = residual(v, h);
++    if (lane < kTileX + 2) {
++        const int ix = bx + lane;
++        for (int line = warp; line < kStageLines; line += kWarps) {
++            const int iy = by + (line >> 4);
++            const int ic = line & 15;
++            float v = 0.0f;
++            if (iy < g.ih && ix < g.iw) {
++                v = x[((int64_t(n) * 16 + ic) * g.ih + iy) * g.iw + ix];
+             }
++            const unsigned h = to_tf32(v);
++            const int offset = line * kPitch + lane;
++            sh_hi[offset] = h;
++            sh_lo[offset] = residual(v, h);
+         }
+     }
+     __syncthreads();
++
++    // Even warps outside the output tile participate in staging above.
++    const int oy = by + warp;
++    if (oy >= g.oh) return;  // Warp-uniform; full-mask shuffles remain valid.
+ 
+     float main[kNTiles][4] = {};
+     float corr[kNTiles][4] = {};
+-    const int p0 = 16 * warp + quad;
++    const int p0 = quad;
+ 
+     #pragma unroll 1
+     for (int k = 0; k < kKTiles; ++k) {
+@@ -258,7 +265,9 @@
+         const int r = tap / 3;
+         const int s = tap - 3 * r;
+         const int ic = (k & 1) * 8 + sub;
+-        const int a = (r * 16 + ic) * kPitch + p0 + s;
++        // A pitch of 24 places the four K lanes in distinct sets of
++        // eight banks as quad varies from 0 to 7.
++        const int a = ((warp + r) * 16 + ic) * kPitch + p0 + s;
+ 
+         const unsigned h0 = sh_hi[a];
+         const unsigned h1 = sh_hi[a + 8];
+@@ -278,8 +287,7 @@
+         }
+     }
+ 
+-    // Each group of four lanes owns two spatial positions. Reduce the full
+-    // channel dimension in registers before writing either position.
++    // Each group of four lanes owns two spatial positions.
+     Pick p{CUDART_INF_F, sub * 2};
+     Pick q{CUDART_INF_F, sub * 2};
+     #pragma unroll
+@@ -329,7 +337,11 @@
+         pack_filters<<<(kPacked + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+             wp, packed);
+         C10_CUDA_KERNEL_LAUNCH_CHECK();
+-        const dim3 grid((g.ow + kTileX - 1) / kTileX, g.oh, g.n);
++
++        const dim3 grid(
++            (g.ow + kTileX - 1) / kTileX,
++            (g.oh + kTileY - 1) / kTileY,
++            g.n);
+         tensor_conv<Save><<<grid, kThreads, 0, stream>>>(
+             xp, wp, bp, packed, op, fp, ip, g);
+         C10_CUDA_KERNEL_LAUNCH_CHECK();
+@@ -428,7 +440,7 @@
+ 
+ 
+ _ext = load_inline(
+-    name="fused_a100_conv_min_tanh_tf32x3",
++    name="fused_a100_conv_min_tanh_tf32x3_tile4x16",
+     cpp_sources=_CPP,
+     cuda_sources=_CUDA,
+     functions=["fused_conv_min_forward"],
+@@ -488,30 +500,75 @@
+ 
+ 
+ if __name__ == "__main__":
++    import argparse
++    import importlib.util
++
++    parser = argparse.ArgumentParser()
++    parser.add_argument(
++        "--baseline", metavar="PATH",
++        help="Optional path to the original Python file for direct comparison.",
++    )
++    args = parser.parse_args()
++
+     torch.manual_seed(0)
+     model = ModelNew(16, 64, 3).cuda().eval()
++    baseline = None
++    if args.baseline:
++        spec = importlib.util.spec_from_file_location("original_conv_min", args.baseline)
++        original = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(original)
++        baseline = original.ModelNew(16, 64, 3).cuda().eval()
++        baseline.load_state_dict(model.state_dict())
++
++    def reference(x):
++        if baseline is not None:
++            return baseline(x)
++        return model.conv(x).min(dim=1, keepdim=True).values.tanh().tanh()
++
++    reference_conv = baseline.conv if baseline is not None else model.conv
++    with torch.backends.cudnn.flags(allow_tf32=False):
++        # Output tiles: 8x32 (full), 9x21 (partial on both axes), and 1x1.
++        for ih, iw in ((10, 34), (11, 23), (3, 3)):
++            x = torch.rand(2, 16, ih, iw, device="cuda", requires_grad=True)
++            actual = model(x)
++            expected = reference(x)
++            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-6)
++            grad_out = torch.randn_like(actual)
++            actual_grads = torch.autograd.grad(
++                actual, (x, model.conv.weight, model.conv.bias), grad_out
++            )
++            expected_grads = torch.autograd.grad(
++                expected, (x, reference_conv.weight, reference_conv.bias), grad_out
++            )
++            for actual_grad, expected_grad in zip(actual_grads, expected_grads):
++                torch.testing.assert_close(
++                    actual_grad, expected_grad, rtol=2e-5, atol=5e-6
++                )
++
+     x = torch.rand(128, 16, 256, 256, device="cuda")
+-
+     with torch.inference_mode():
+-        # Compare against full FP32 rather than a plain-TF32 cuDNN reference.
+-        # The fused kernel changes the accumulation order, so near ties can
+-        # select a different winner even when the output passes this check.
+         with torch.backends.cudnn.flags(allow_tf32=False):
+-            expected = model.conv(x).min(dim=1, keepdim=True).values.tanh().tanh()
++            expected = reference(x)
+         torch.testing.assert_close(model(x), expected, rtol=1e-5, atol=2e-6)
+         del expected
+ 
+-        for _ in range(8):
+-            model(x)
+-        torch.cuda.synchronize()
+-
+-        # Time the entire forward, including pack_filters on every iteration.
+-        start = torch.cuda.Event(enable_timing=True)
+-        stop = torch.cuda.Event(enable_timing=True)
+-        iterations = 30
+-        start.record()
+-        for _ in range(iterations):
+-            model(x)
+-        stop.record()
+-        stop.synchronize()
+-        print(f"fused: {start.elapsed_time(stop) / iterations:.3f} ms/forward")
++        def time_forward(module, iterations=30):
++            for _ in range(8):
++                module(x)
++            torch.cuda.synchronize()
++
++            # Time the whole forward, including filter packing.
++            start = torch.cuda.Event(enable_timing=True)
++            stop = torch.cuda.Event(enable_timing=True)
++            start.record()
++            for _ in range(iterations):
++                module(x)
++            stop.record()
++            stop.synchronize()
++            return start.elapsed_time(stop) / iterations
++
++        new_ms = time_forward(model)
++        print(f"4x16 tile: {new_ms:.3f} ms/forward")
++        if baseline is not None:
++            old_ms = time_forward(baseline)
++            print(f"Original: {old_ms:.3f} ms/forward; speedup: {old_ms / new_ms:.2f}x")

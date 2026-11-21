@@ -1,0 +1,307 @@
+**Select optimization 5: use cuBLASLt for the Tensor Core GEMM.** Replace the tiled `16 → 64`, valid `3 × 3` convolution path. The filter-packing launch is already negligible; eliminating it would leave the 2.95 ms kernel essentially untouched. Instead, move the convolution’s dot products out of the hand-written MMA loop, which keeps 64 FP32 accumulators per lane live per panel before accounting for fragments and other state.
+
+### Lower the same compensated convolution to one GEMM
+
+Keep the original FP16 high/residual encoding. For each batch of spatial tiles, compute this FP16-input, FP32-output product with cuBLASLt:
+
+\[
+\begin{bmatrix}
+W_\mathrm{hi} & 0\\
+W_\mathrm{lo} & W_\mathrm{hi}
+\end{bmatrix}
+\begin{bmatrix}
+X_\mathrm{hi}\\
+X_\mathrm{lo}
+\end{bmatrix}
+=
+\begin{bmatrix}
+\mathrm{main}\\
+\mathrm{corr}
+\end{bmatrix}.
+\]
+
+Here, \(K=3\cdot3\cdot16=144\). The left operand is `128 × 288`, and the right operand is `288 × sites`. The two output halves contain the same terms as the original kernel, with no `lo × lo` term. Applying bias in the final CUDA kernel, rather than in a cuBLASLt epilogue, preserves the original order of residual scaling and bias addition.
+
+### Single-file implementation edits
+
+In `_CUDA`, add the following headers. Keep `encode`, `finish`, `direct_tile`, `direct_conv`, and the existing reduction and storage helpers. Remove `AFrag`, `load_a`, `mma`, and `fold`.
+
+```cpp
+#include <ATen/cuda/Exceptions.h>
+#include <cublasLt.h>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <utility>
+```
+
+Inside the anonymous namespace, replace `pack_half_filters`, `half_compensated_conv`, and `launch` with the following. Packing retains the original tile footprint and range checks. The final kernel uses the **existing** direct path for tiles that would already have taken it; there is no fallback to the old MMA implementation.
+
+```cpp
+constexpr int LtK = 3 * 3 * 16;
+constexpr int LtRows = 128;  // 64 main rows, then 64 correction rows
+constexpr int SitesPerTile = TileX * TileY;
+constexpr int ChunkTiles = 1024;
+constexpr size_t LtWorkspace = 8 * 1024 * 1024;
+
+__device__ __forceinline__ void decode_tile(
+    int64_t tile, int tx, int ty, int& n, int& by, int& bx) {
+    const int64_t per_image = int64_t(tx) * ty;
+    n = int(tile / per_image);
+    const int64_t t = tile - int64_t(n) * per_image;
+    by = int(t / tx) * TileY;
+    bx = int(t % tx) * TileX;
+}
+
+__global__ void pack_lt_weights(
+    const float* __restrict__ w, uint16_t* __restrict__ a,
+    int* __restrict__ bad_tap) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int tap = blockIdx.x;
+    bool bad = false;
+    for (int i = threadIdx.x; i < 64 * Pairs; i += Threads) {
+        const int oc = i & 63;
+        const int ic = 2 * (i >> 6);
+        const float* f = w + (oc * 16 + ic) * Taps + tap;
+        const HalfPair h = encode<128>(f[0], f[Taps], bad);
+        const int k = tap * 16 + ic;
+
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint16_t hi = uint16_t(h.hi >> (16 * j));
+            const uint16_t lo = uint16_t(h.lo >> (16 * j));
+            const int q = (k + j) * LtRows + oc;
+            a[q] = hi;
+            a[q + 64] = lo;
+            a[q + LtK * LtRows] = 0;
+            a[q + LtK * LtRows + 64] = hi;
+        }
+    }
+    const int any_bad = __syncthreads_or(bad);
+    if (threadIdx.x == 0) bad_tap[tap] = any_bad;
+#endif
+}
+
+__global__ void pack_lt_patches(
+    const float* __restrict__ x, uint16_t* __restrict__ patches,
+    int* __restrict__ bad_tile, Geo g,
+    int64_t tile_start, int tx, int ty, int sites) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ unsigned hi[Lines * Pitch];
+    __shared__ unsigned lo[Lines * Pitch];
+
+    int n, by, bx;
+    decode_tile(tile_start + blockIdx.x, tx, ty, n, by, bx);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    bool bad = false;
+
+    // Encode each input in this tile once, then reuse it across patches.
+    if (lane < TileX + 2) {
+        const int ix = bx + lane;
+        const int64_t plane = int64_t(g.ih) * g.iw;
+        const int64_t cbase = (int64_t(n) * 16 + 2 * warp) * plane;
+        #pragma unroll 1
+        for (int r = 0; r < TileY + 2; ++r) {
+            const int iy = by + r;
+            float a0 = 0.0f, a1 = 0.0f, a8 = 0.0f, a9 = 0.0f;
+            if (iy < g.ih && ix < g.iw) {
+                const float* p = x + cbase + int64_t(iy) * g.iw + ix;
+                a0 = p[0];
+                a1 = p[plane];
+                a8 = p[8 * plane];
+                a9 = p[9 * plane];
+            }
+            const HalfPair h0 = encode<16>(a0, a1, bad);
+            const HalfPair h1 = encode<16>(a8, a9, bad);
+            const int i = (r * Pairs + warp) * Pitch + lane;
+            hi[i] = h0.hi;
+            lo[i] = h0.lo;
+            hi[i + 4 * Pitch] = h1.hi;
+            lo[i + 4 * Pitch] = h1.lo;
+        }
+    }
+
+    const int any_bad = __syncthreads_or(bad);
+    if (threadIdx.x == 0) bad_tile[blockIdx.x] = any_bad;
+
+    // Physical layout: column-major sites × 288, read transposed by Lt.
+    // Adjacent threads write adjacent sites for each k.
+    const int ly = threadIdx.x / TileX;
+    const int lx = threadIdx.x % TileX;
+    uint16_t* dst = patches + blockIdx.x * SitesPerTile + threadIdx.x;
+    #pragma unroll 1
+    for (int r = 0; r < 3; ++r) {
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            #pragma unroll
+            for (int p = 0; p < Pairs; ++p) {
+                const int i = ((ly + r) * Pairs + p) * Pitch + lx + s;
+                const int k = (3 * r + s) * 16 + 2 * p;
+                const unsigned h = hi[i], l = lo[i];
+                dst[k * sites] = uint16_t(h);
+                dst[(k + 1) * sites] = uint16_t(h >> 16);
+                dst[(k + LtK) * sites] = uint16_t(l);
+                dst[(k + LtK + 1) * sites] = uint16_t(l >> 16);
+            }
+        }
+    }
+#endif
+}
+
+template<bool Save>
+__global__ void finish_lt(
+    const float* __restrict__ d, const float* __restrict__ x,
+    const float* __restrict__ w, const float* __restrict__ b,
+    const int* __restrict__ bad_tile, const int* __restrict__ bad_tap,
+    float* __restrict__ out, float* __restrict__ first,
+    int* __restrict__ winner, Geo g, int64_t tile_start, int tx, int ty) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    int n, by, bx;
+    decode_tile(tile_start + blockIdx.x, tx, ty, n, by, bx);
+    const bool bad =
+        (threadIdx.x == 0 && bad_tile[blockIdx.x] != 0) ||
+        (threadIdx.x < Taps && bad_tap[threadIdx.x] != 0);
+    if (__syncthreads_or(bad)) {
+        direct_tile<Save>(x, w, b, out, first, winner, g, n, by, bx);
+        return;
+    }
+
+    const int lane = threadIdx.x & 31;
+    for (int s = threadIdx.x >> 5; s < SitesPerTile; s += Warps) {
+        const int oy = by + s / TileX, ox = bx + s % TileX;
+        if (oy >= g.oh || ox >= g.ow) continue;
+
+        const float* v = d + (blockIdx.x * SitesPerTile + s) * LtRows;
+        Pick p{CUDART_INF_F, lane};
+        update(p, finish(v[lane], v[64 + lane], b[lane]), lane);
+        update(p, finish(v[32 + lane], v[96 + lane], b[32 + lane]),
+               32 + lane);
+        p = reduce_min<32>(p);
+        if (lane == 0)
+            store<Save>(p, (int64_t(n) * g.oh + oy) * g.ow + ox,
+                        out, first, winner);
+    }
+#endif
+}
+
+struct LtPlan {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t a = nullptr, b = nullptr, d = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+
+    ~LtPlan() {
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (d) cublasLtMatrixLayoutDestroy(d);
+        if (b) cublasLtMatrixLayoutDestroy(b);
+        if (a) cublasLtMatrixLayoutDestroy(a);
+        if (op) cublasLtMatmulDescDestroy(op);
+    }
+};
+
+const LtPlan& get_lt_plan(cublasLtHandle_t handle, int device, int sites) {
+    // The key covers all varying layout dimensions. No tensor data is cached.
+    static std::mutex mutex;
+    static std::map<std::pair<int, int>, std::unique_ptr<LtPlan>> plans;
+    const std::lock_guard<std::mutex> lock(mutex);
+    const auto key = std::make_pair(device, sites);
+    const auto it = plans.find(key);
+    if (it != plans.end()) return *it->second;
+
+    auto p = std::make_unique<LtPlan>();
+    TORCH_CUDABLAS_CHECK(cublasLtMatmulDescCreate(
+        &p->op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t trans_b = CUBLAS_OP_T;
+    TORCH_CUDABLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        p->op, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b)));
+    TORCH_CUDABLAS_CHECK(cublasLtMatrixLayoutCreate(
+        &p->a, CUDA_R_16F, LtRows, 2 * LtK, LtRows));
+    TORCH_CUDABLAS_CHECK(cublasLtMatrixLayoutCreate(
+        &p->b, CUDA_R_16F, sites, 2 * LtK, sites));
+    TORCH_CUDABLAS_CHECK(cublasLtMatrixLayoutCreate(
+        &p->d, CUDA_R_32F, LtRows, sites, LtRows));
+    TORCH_CUDABLAS_CHECK(cublasLtMatmulPreferenceCreate(&p->pref));
+    TORCH_CUDABLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+        p->pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &LtWorkspace, sizeof(LtWorkspace)));
+    cublasLtMatmulHeuristicResult_t result{};
+    int count = 0;
+    TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+        handle, p->op, p->a, p->b, p->d, p->d, p->pref,
+        1, &result, &count));
+    TORCH_CHECK(count == 1 && result.state == CUBLAS_STATUS_SUCCESS,
+                "no cuBLASLt algorithm for the packed convolution");
+    p->algo = result.algo;
+    return *plans.emplace(key, std::move(p)).first->second;
+}
+
+template<bool Save>
+void launch(
+    const at::Tensor& x, const at::Tensor& w, const at::Tensor& b,
+    at::Tensor& out, at::Tensor& first, at::Tensor& winner, Geo g,
+    bool tiled, cudaStream_t stream) {
+    const float* xp = x.data_ptr<float>();
+    const float* wp = w.data_ptr<float>();
+    const float* bp = b.data_ptr<float>();
+    float* op = out.data_ptr<float>();
+    float* fp = Save ? first.data_ptr<float>() : nullptr;
+    int* ip = Save ? winner.data_ptr<int>() : nullptr;
+
+    if (!tiled) {
+        const int blocks = int(std::min<int64_t>(
+            (out.numel() - 1) / Warps + 1, 65535));
+        direct_conv<Save><<<blocks, Threads, 0, stream>>>(
+            xp, wp, bp, op, fp, ip, g);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+
+    const int tx = (g.ow - 1) / TileX + 1;
+    const int ty = (g.oh - 1) / TileY + 1;
+    const int64_t tiles = int64_t(tx) * ty * g.n;
+    const int cap = int(std::min<int64_t>(tiles, ChunkTiles));
+    const int cap_sites = cap * SitesPerTile;
+    const auto half_opts = x.options().dtype(at::kHalf);
+    auto a = at::empty({LtRows, 2 * LtK}, half_opts);
+    auto patches = at::empty({cap_sites, 2 * LtK}, half_opts);
+    auto d = at::empty({cap_sites, LtRows}, x.options());
+    auto flags = at::empty({Taps + cap}, x.options().dtype(at::kInt));
+    auto workspace = at::empty(
+        {int64_t(LtWorkspace)}, x.options().dtype(at::kByte));
+
+    auto* ap = reinterpret_cast<uint16_t*>(a.data_ptr<at::Half>());
+    auto* pp = reinterpret_cast<uint16_t*>(patches.data_ptr<at::Half>());
+    auto* dp = d.data_ptr<float>();
+    auto* bad_tap = flags.data_ptr<int>();
+    auto* bad_tile = bad_tap + Taps;
+
+    pack_lt_weights<<<Taps, Threads, 0, stream>>>(wp, ap, bad_tap);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    const auto handle = at::cuda::getCurrentCUDABlasLtHandle();
+    const float alpha = 1.0f, beta = 0.0f;
+    for (int64_t base = 0; base < tiles; base += cap) {
+        const int count = int(std::min<int64_t>(cap, tiles - base));
+        const int sites = count * SitesPerTile;
+        const auto& plan = get_lt_plan(handle, x.get_device(), sites);
+
+        pack_lt_patches<<<count, Threads, 0, stream>>>(
+            xp, pp, bad_tile, g, base, tx, ty, sites);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        TORCH_CUDABLAS_CHECK(cublasLtMatmul(
+            handle, plan.op, &alpha, ap, plan.a, pp, plan.b,
+            &beta, dp, plan.d, dp, plan.d, &plan.algo,
+            workspace.data_ptr(), LtWorkspace, stream));
+
+        finish_lt<Save><<<count, Threads, 0, stream>>>(
+            dp, xp, wp, bp, bad_tile, bad_tap, op, fp, ip, g, base, tx, ty);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+}
+```
+
+Keep `_CPP`, `conv_min_forward`, `_ConvMinTanh`, and `ModelNew` unchanged. In `load_inline`, change the name to `conv_min_tanh_cublaslt_compensated` and add `extra_ldflags=["-lcublasLt"]`. The bindings remain in `cpp_sources`; the kernels and cuBLASLt calls remain in `cuda_sources`.
+
+**Validate end to end on the A100.** Warm up both full- and tail-chunk shapes before timing so heuristic lookup is not counted. Compare the sum of patch packing, GEMM, and final reduction against the original 2.95 ms kernel—not the GEMM alone. Check forward and backward on ordinary inputs, partial tiles, exact ties, and inputs that trigger the pre-existing direct path. cuBLASLt changes FP32 accumulation order, so bitwise equality is not expected, and near-ties can change the winning channel. The performance tradeoff is the extra global-memory traffic for the packed patches and GEMM output; the speedup is only real if the new pipeline saves more compute time than that traffic costs.
