@@ -1,0 +1,114 @@
+
+
+### Optimization Plan
+
+**Identified Inefficiency:**  
+The original `forward` method executes three separate PyTorch operations sequentially:
+1. `ConvTranspose3d`
+2. Element-wise addition (`x + add_input`)
+3. Element-wise multiplication with HardSwish (`x * hardswish(x)`)
+
+Each operation triggers a distinct CUDA kernel launch. This results in:
+- **High kernel launch overhead** (especially noticeable when batch size or spatial dimensions are moderate)
+- **Redundant global memory traffic**: The intermediate tensor `x` is read from memory, written back, then read again for the activation, and finally written back one more time.
+- **Lack of arithmetic intensity**: The addition and activation are memory-bound when executed separately.
+
+**Selected Optimization:**  
+Convert the `addition` + `x * hardswish(x)` sequence into a **single fused CUDA kernel** using `torch.utils.cpp_extension.load_inline`.
+
+**How it works:**
+1. The custom CUDA kernel reads `conv_out` and `add_input` once per element, computes `val = conv_out[i] + add_input[i]`, applies the HardSwish formula `val * min(max(val+3, 0), 6) / 6`, multiplies by `val`, and writes the result directly to `out`.
+2. This reduces global memory reads from 3 to 2 and writes from 2 to 1, drastically cutting memory bandwidth pressure.
+3. Kernel launch overhead is cut by 2 operations per forward pass.
+4. The kernel uses a simple 1D grid-stride configuration with 256 threads per block, which is highly efficient on NVIDIA A100 architectures.
+5. PyTorch's native `ConvTranspose3d` (cuDNN-backed) is left untouched to preserve numerical accuracy and leverage highly optimized convolution routines.
+
+---
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils import cpp_extension
+
+# CUDA kernel source
+cuda_sources = r"""
+__global__ void fused_add_hardswish_kernel(const float* conv_out, const float* add_input, float* out, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < N) {
+        float val = conv_out[idx] + add_input[idx];
+        // HardSwish definition: x * relu6(x + 3) / 6
+        float relu6_x3 = val + 3.0f;
+        float clipped = fminf(fmaxf(relu6_x3, 0.0f), 6.0f);
+        float hardswish_val = val * clipped / 6.0f;
+        out[idx] = val * hardswish_val;
+    }
+}
+"""
+
+# C++ wrapper source
+cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_add_hardswish(torch::Tensor conv_out, torch::Tensor add_input) {
+    TORCH_CHECK(conv_out.is_cuda(), "conv_out must be a CUDA tensor");
+    TORCH_CHECK(add_input.is_cuda(), "add_input must be a CUDA tensor");
+    TORCH_CHECK(conv_out.is_contiguous(), "conv_out must be contiguous");
+    TORCH_CHECK(add_input.is_contiguous(), "add_input must be contiguous");
+    TORCH_CHECK(conv_out.scalar_type() == torch::kFloat32, "Only float32 supported for this optimization");
+    TORCH_CHECK(add_input.scalar_type() == torch::kFloat32, "Only float32 supported for this optimization");
+
+    auto out = torch::empty_like(conv_out);
+    int N = conv_out.numel();
+    int block = 256;
+    int grid = (N + block - 1) / block;
+    
+    fused_add_hardswish_kernel<<<grid, block, 0, conv_out.stream()>>>(
+        conv_out.data_ptr<float>(), add_input.data_ptr<float>(), out.data_ptr<float>(), N
+    );
+    return out;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_add_hardswish", &fused_add_hardswish, "Fused add and HardSwish multiplication");
+}
+"""
+
+# Load the inline extension once at import time
+custom_ops = cpp_extension.load_inline(
+    name="fused_ops",
+    cpp_sources=cpp_sources,
+    cuda_sources=cuda_sources,
+    extra_cuda_cflags=["-O2"]
+)
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a 3D transposed convolution, adds an input tensor, and applies HardSwish activation.
+    Optimized by fusing the addition and activation steps into a single CUDA kernel.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        self.conv_transpose = nn.ConvTranspose3d(in_channels, out_channels, kernel_size, stride=stride, padding=padding, output_padding=output_padding)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+
+    def forward(self, x, add_input):
+        """
+        Args:
+            x (torch.Tensor): Input tensor of shape (batch_size, in_channels, D, H, W).
+            add_input (torch.Tensor): Input tensor to be added after transposed convolution, of shape (batch_size, out_channels, D, H, W).
+        Returns:
+            torch.Tensor: Output tensor of shape (batch_size, out_channels, D, H, W) after HardSwish activation.
+        """
+        x = self.conv_transpose(x)
+        # Replaced sequential add + activation with a single fused CUDA kernel
+        x = custom_ops.fused_add_hardswish(x, add_input)
+        return x
+```
+
+### Key Improvements
+- **Memory Bandwidth Reduction**: Reads `conv_out` and `add_input` exactly once per element instead of three times across separate kernels.
+- **Kernel Launch Overhead Eliminated**: Two kernel launches (`add` and `mul/hardswish`) are replaced by one.
+- **A100 Optimization**: The 256-thread block size aligns well with A100 warp scheduling and shared memory hierarchy. The `-O2` compile flag ensures vectorized math instructions are used.
+- **Numerical Equivalence**: Replicates PyTorch's `hardswish` formula exactly using CUDA's `fminf`/`fmaxf`, staying within standard float32 tolerance.

@@ -1,0 +1,146 @@
+
+
+### Optimization Plan
+
+**Selected Optimization:** `2. Use CUDA warp-level primitives for synchronization`
+
+**Rationale:**
+The original kernel assigns one thread per `(n, h, w)` element, forcing each thread to sequentially iterate over all `C=64` channels to compute the minimum. This results in 64 global memory loads and 63 comparison operations per thread, which is inefficient. By reassigning threads to handle individual channels and leveraging warp-level primitives (`__shfl_down_sync`), we can distribute the reduction work across threads within a warp. Since `C=64` aligns perfectly with two warps (32 lanes each), we can perform a fast intra-warp reduction using shuffle instructions, followed by a lightweight cross-warp reduction. This approach:
+1. Reduces per-thread loop overhead and register pressure.
+2. Exploits the high bandwidth and low latency of warp shuffle operations.
+3. Improves occupancy and instruction-level parallelism.
+4. Maintains coalesced global memory access patterns.
+
+**Implementation Changes:**
+- Restructure the grid/block mapping so that `C` threads are assigned per output element `(n, h, w)`.
+- Each thread loads one channel value.
+- Use `__shfl_down_sync` to perform a tree-based reduction within each warp.
+- Use shared memory to synchronize the two partial minimums from the two warps.
+- Apply the double `tanhf` to the final reduced value.
+- Adjust kernel launch configuration to match the new thread count (`N * H * W * C`).
+
+---
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(const float* __restrict__ x, float* __restrict__ out, int N, int C, int H, int W) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_channels = N * H * W * C;
+
+    if (idx < total_channels) {
+        // Map 1D thread index to (n, h, w, c) coordinates
+        int n = idx / (C * H * W);
+        int rem = idx - n * C * H * W;
+        
+        int c = rem / (H * W);
+        int rem2 = rem - c * H * W;
+        
+        int h = rem2 / W;
+        int w = rem2 - h * W;
+
+        // Base index for the current (n, h, w) element in channel-major layout
+        int base_idx = n * C * H * W + h * W + w;
+        int channel_stride = H * W;
+
+        // Load channel value
+        float val = x[base_idx + c * channel_stride];
+
+        // Warp-level reduction over channels
+        // C=64 maps to exactly 2 warps per (n, h, w) element
+        int warp_id = threadIdx.x / 32;
+        int lane_id = threadIdx.x % 32;
+
+        // Intra-warp reduction using shuffle instructions
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            val = min(val, __shfl_down_sync(0xFFFFFFFF, val, offset));
+        }
+
+        // Each warp now has the minimum for its 32 channels at lane 0
+        __shared__ float warp_mins[2];
+        if (lane_id == 0) {
+            warp_mins[warp_id] = val;
+        }
+        __syncthreads();
+
+        // Cross-warp reduction for warps_per_element = 2
+        float final_min = warp_mins[0];
+        if (warp_id == 1) {
+            final_min = min(final_min, warp_mins[1]);
+        }
+
+        // Apply double tanh and write output
+        out[idx / C] = tanhf(tanhf(final_min));
+    }
+}
+
+torch::Tensor fused_min_tanh_forward(torch::Tensor x) {
+    auto N = x.size(0);
+    auto C = x.size(1);
+    auto H = x.size(2);
+    auto W = x.size(3);
+    
+    auto out = torch::empty({N, 1, H, W}, x.options());
+
+    // Launch configuration: C threads per (n, h, w) element
+    int threads = 256;
+    int total_elements = N * H * W * C;
+    int blocks = (total_elements + threads - 1) / threads;
+
+    fused_min_tanh_kernel<<<blocks, threads>>>(x.data_ptr<float>(), out.data_ptr<float>(), N, C, H, W);
+    return out;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_min_tanh_forward(torch::Tensor x);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_min_tanh_forward", &fused_min_tanh_forward, "Fused min across channels and double tanh (CUDA)");
+}
+"""
+
+_custom_ops = load_inline(
+    name='fused_min_tanh',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=['-O3', '--expt-relaxed-constexpr'],
+    extra_cflags=['-O3'],
+    verbose=False
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Optimized ModelNew that performs a convolution, applies a fused minimum operation, 
+    Tanh, and another Tanh using custom CUDA code with warp-level primitives.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        # Replace sequential torch.min + tanh + tanh with fused CUDA kernel
+        x = _custom_ops.fused_min_tanh_forward(x)
+        return x
+
+
+def get_inputs():
+    return [torch.rand(128, 16, 256, 256).cuda()]
+
+
+def get_init_inputs():
+    return [16, 64, 3]
+```

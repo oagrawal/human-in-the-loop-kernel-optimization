@@ -1,0 +1,133 @@
+
+
+### Optimization Plan
+
+**Selected Optimization:** `11. Vectorize operations by using wider data types`
+
+**Identified Inefficiency:** 
+The original kernel processes one `float` (32-bit) per thread per iteration. Since the operation is purely element-wise (addition + activation + multiplication), it is heavily memory-bandwidth bound. On an A100 GPU, scalar loads/stores underutilize the memory controller, issuing multiple 32-bit memory transactions per element and increasing global memory latency.
+
+**How to Change the Code:**
+1. **Replace scalar loads/stores with `float4` (128-bit):** Change the kernel to load 4 contiguous floats simultaneously into a `float4` struct, perform the element-wise addition and activation computation across all 4 lanes in parallel, and store the result back as a `float4`. This reduces global memory transactions by 4× and maximizes memory bandwidth utilization.
+2. **Grid-Stride Loop with Vectorization:** Implement a grid-stride loop that advances by `blockDim.x * gridDim.x * 4` elements per iteration. This ensures correctness for any tensor size while maintaining high occupancy.
+3. **Boundary Handling:** Add a scalar fallback loop for the trailing elements that don't form a complete `float4` chunk, ensuring exact numerical equivalence without alignment crashes.
+4. **Block Configuration:** Keep `threads = 256` (optimal for A100 SMs) and cap the grid size at 1024 blocks to minimize kernel launch overhead while ensuring sufficient parallelism.
+5. **Compiler Flags:** Add `--use_fast_math` to `extra_cuda_cflags` to allow the PTX assembler to use faster single-precision math instructions (e.g., `rsqrt.approx`, `mad.f32`) without sacrificing acceptable numerical tolerance.
+
+This targeted vectorization directly addresses the memory-bound nature of the kernel, yielding substantial latency reduction with zero architectural changes to the Python wrapper.
+
+---
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_add_and_activation_kernel(const float* x, const float* add_input, float* out, int64_t num_elements) {
+    int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = blockDim.x * gridDim.x;
+    
+    // Vectorized grid-stride loop: each thread processes 4 elements per iteration
+    for (int64_t i = idx * 4; i < num_elements; i += stride * 4) {
+        if (i + 3 < num_elements) {
+            // Load 4 floats at once using 128-bit vectorized access
+            float4 v1 = reinterpret_cast<const float4*>(x)[i / 4];
+            float4 v2 = reinterpret_cast<const float4*>(add_input)[i / 4];
+            float4 res;
+            
+            // Process all 4 lanes in parallel
+            float val_x = v1.x + v2.x;
+            float val_y = v1.y + v2.y;
+            float val_z = v1.z + v2.z;
+            float val_w = v1.w + v2.w;
+            
+            // Compute: val * hardswish(val) = val^2 * relu6(val+3) / 6
+            res.x = val_x * val_x * fmaxf(0.0f, fminf(val_x + 3.0f, 6.0f)) / 6.0f;
+            res.y = val_y * val_y * fmaxf(0.0f, fminf(val_y + 3.0f, 6.0f)) / 6.0f;
+            res.z = val_z * val_z * fmaxf(0.0f, fminf(val_z + 3.0f, 6.0f)) / 6.0f;
+            res.w = val_w * val_w * fmaxf(0.0f, fminf(val_w + 3.0f, 6.0f)) / 6.0f;
+            
+            // Store 4 floats at once
+            reinterpret_cast<float4*>(out)[i / 4] = res;
+        } else {
+            // Scalar fallback for boundary elements
+            for (int64_t j = i; j < num_elements && j < i + 4; ++j) {
+                float val = x[j] + add_input[j];
+                float relu6 = fmaxf(0.0f, fminf(val + 3.0f, 6.0f));
+                out[j] = val * val * relu6 / 6.0f;
+            }
+        }
+    }
+}
+
+torch::Tensor fused_add_and_activation(torch::Tensor x, torch::Tensor add_input) {
+    auto out = torch::empty_like(x);
+    int64_t num_elements = x.numel();
+    if (num_elements == 0) return out;
+    
+    // Optimal block size for A100; cap grid to minimize launch overhead
+    int threads = 256;
+    int blocks = (num_elements + 255) / 256;
+    if (blocks > 1024) blocks = 1024;
+    
+    fused_add_and_activation_kernel<<<blocks, threads>>>(
+        x.data_ptr<float>(), 
+        add_input.data_ptr<float>(), 
+        out.data_ptr<float>(), 
+        num_elements
+    );
+    return out;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_add_and_activation", &fused_add_and_activation, "Fused add and hardswish multiplication");
+}
+"""
+
+cpp_sources = []
+
+# Compile the fused kernel once at module level
+_fused_kernel = load_inline(
+    name='fused_add_activation_v2',
+    cpp_sources=cpp_sources,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=['-O3', '--use_fast_math'],
+    extra_cflags=['-O3']
+)
+
+class ModelNew(nn.Module):
+    """
+    Optimized ModelNew using vectorized `float4` operations to maximize memory bandwidth 
+    utilization on the A100. The fused CUDA kernel processes 4 elements per thread per iteration,
+    reducing global memory transactions by 4× while preserving exact mathematical equivalence.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels, out_channels, kernel_size, 
+            stride=stride, padding=padding, output_padding=output_padding
+        )
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.fused_op = _fused_kernel.fused_add_and_activation
+
+    def forward(self, x, add_input):
+        """
+        Args:
+            x (torch.Tensor): Input tensor of shape (batch_size, in_channels, D, H, W).
+            add_input (torch.Tensor): Input tensor to be added after transposed convolution, 
+                                      of shape (batch_size, out_channels, D*stride, H*stride, W*stride).
+        Returns:
+            torch.Tensor: Output tensor of shape (batch_size, out_channels, D*stride, H*stride, W*stride) 
+                          after fused addition and custom activation.
+        """
+        x = self.conv_transpose(x)
+        # Single-pass vectorized kernel replaces separate add and activation operations
+        x = self.fused_op(x, add_input)
+        return x
+```

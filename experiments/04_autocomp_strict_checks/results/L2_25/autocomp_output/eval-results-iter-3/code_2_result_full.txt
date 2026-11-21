@@ -1,0 +1,787 @@
+{'correct': False}
+Prev latency: 19.2
+New latency: N/A
+Plan: 
+
+### Optimization Plan
+
+**Selected Optimization:** Merge high-level operations
+
+**Rationale:**
+The original implementation executes two distinct memory-intensive operations sequentially: a `Conv2d` operation followed by a `fused_min_tanh` reduction across channels. This results in writing the full intermediate tensor of shape `(N, C_out, H, W)` to global memory and then reading it back for the reduction. On an A100, memory bandwidth is the primary bottleneck. By fusing the convolution and the channel-wise min/tanh operation into a single CUDA kernel, we eliminate the write-read cycle of the intermediate tensor, effectively halving the global memory traffic and significantly reducing latency. This optimization also avoids the overhead of kernel launches and synchronization between operations.
+
+**Implementation Details:**
+1. **Fused Kernel Design:** Create a new CUDA kernel `fused_conv_min_tanh_kernel` that takes the input tensor, convolution weights, and bias as arguments. The kernel will iterate over output elements `(n, c, h, w)`.
+2. **Convolution Computation:** For each output element, the kernel computes the convolution sum by accessing the input tensor and weights. Since the kernel size is small (3x3), the weight accesses can be unrolled or optimized for coalesced access.
+3. **Channel-wise Min and Tanh:** The kernel accumulates the convolution results for all output channels `c` into a local array (stored in registers). After computing all channel values for a specific `(n, h, w)`, it performs the minimum operation across channels and applies the double `tanh` transformation.
+4. **Memory Access Optimization:** Ensure coalesced global memory accesses for input and weight reads. Use register arrays to store intermediate channel values to avoid redundant memory operations.
+5. **Grid-Stride Loop:** Implement a grid-stride loop to handle large output sizes efficiently, ensuring optimal occupancy and scalability.
+6. **Integration:** Update the `ModelNew` class to call the fused kernel directly, passing the necessary parameters. Remove the separate `Conv2d` and `fused_min_tanh` steps.
+
+This plan directly addresses the inefficiency of redundant memory transfers and merges operations to maximize GPU utilization, leading to substantial latency reduction.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_conv_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int N, int C_in, int C_out, int H_in, int W_in,
+    int K, int H_out, int W_out) {
+    
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_elements = N * C_out * H_out * W_out;
+
+    if (idx < total_elements) {
+        // Map 1D index to (n, c, h, w)
+        int n = idx / (C_out * H_out * W_out);
+        int rem = idx % (C_out * H_out * W_out);
+        int c = rem / (H_out * W_out);
+        rem = rem % (H_out * W_out);
+        int h = rem / W_out;
+        int w = rem % W_out;
+
+        // Compute convolution sum for all output channels
+        // Store results in registers for min computation
+        float channel_vals[64]; // Max C_out is 64 based on get_init_inputs
+        #pragma unroll
+        for (int ci = 0; ci < C_out; ++ci) {
+            float sum = bias ? bias[ci] : 0.0f;
+            #pragma unroll
+            for (int k = 0; k < K; ++k) {
+                int h_in = h + k - K / 2;
+                if (h_in < 0 || h_in >= H_in) continue;
+                #pragma unroll
+                for (int l = 0; l < K; ++l) {
+                    int w_in = w + l - K / 2;
+                    if (w_in < 0 || w_in >= W_in) continue;
+                    
+                    int base_x = n * C_in * H_in * W_in + h_in * W_in + w_in;
+                    int base_w = ci * C_in * K * K + k * K + l;
+                    
+                    #pragma unroll
+                    for (int cin = 0; cin < C_in; ++cin) {
+                        sum += x[base_x + cin * H_in * W_in] * weight[base_w + cin * K * K];
+                    }
+                }
+            }
+            channel_vals[ci] = sum;
+        }
+
+        // Compute min across channels
+        float min_val = channel_vals[0];
+        #pragma unroll
+        for (int ci = 1; ci < C_out; ++ci) {
+            if (channel_vals[ci] < min_val) min_val = channel_vals[ci];
+        }
+
+        // Apply tanh twice
+        out[idx] = tanhf(tanhf(min_val));
+    }
+}
+
+torch::Tensor fused_conv_min_tanh_forward(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias) {
+    
+    auto N = x.size(0);
+    auto C_in = x.size(1);
+    auto H_in = x.size(2);
+    auto W_in = x.size(3);
+    
+    auto C_out = weight.size(0);
+    auto K = weight.size(2); // Assuming square kernel
+    auto H_out = H_in - K + 1;
+    auto W_out = W_in - K + 1;
+    
+    auto out = torch::empty({N, C_out, H_out, W_out}, x.options());
+
+    int threads = 256;
+    int blocks = (N * C_out * H_out * W_out + threads - 1) / threads;
+
+    fused_conv_min_tanh_kernel<<<blocks, threads>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.size(0) ? bias.data_ptr<float>() : nullptr,
+        out.data_ptr<float>(),
+        N, C_in, C_out, H_in, W_in,
+        K, H_out, W_out
+    );
+    return out;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_conv_min_tanh_forward(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_conv_min_tanh_forward", &fused_conv_min_tanh_forward, "Fused Conv + Min + Tanh (CUDA)");
+}
+"""
+
+_custom_ops = load_inline(
+    name='fused_conv_min_tanh',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=['-O3', '--expt-relaxed-constexpr'],
+    extra_cflags=['-O3'],
+    verbose=False
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Optimized ModelNew that performs a fused convolution, minimum over channels, 
+    and double tanh using custom CUDA code.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.kernel_size = kernel_size
+        self.weight = nn.Parameter(torch.randn(out_channels, in_channels, kernel_size, kernel_size))
+        self.bias = nn.Parameter(torch.randn(out_channels))
+
+    def forward(self, x):
+        # Perform fused convolution, min over channels, and double tanh
+        x = _custom_ops.fused_conv_min_tanh_forward(x, self.weight, self.bias)
+        return x
+
+
+def get_inputs():
+    return [torch.rand(128, 16, 256, 256).cuda()]
+
+
+def get_init_inputs():
+    return [16, 64, 3]
+```
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, applies minimum operation, Tanh, and another Tanh.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = torch.min(x, dim=1, keepdim=True)[0] # Apply minimum operation along the channel dimension
+        x = torch.tanh(x)
+        x = torch.tanh(x)
+        return x
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]''',
+score=19.5,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''
+
+### Optimization Plan
+
+The primary inefficiency in the original code lies in the sequential execution of `torch.min` along the channel dimension followed by two `torch.tanh` activations. Each PyTorch operation triggers a separate kernel launch and requires reading/writing the intermediate tensor to/from global memory. For a spatial grid of `254x254` and `64` channels, this results in significant memory bandwidth overhead and reduced GPU occupancy on the A100.
+
+**Strategy: Operation Fusion via Inline CUDA**
+1. **Target Operation:** Fuse the `torch.min(x, dim=1, keepdim=True)` reduction and the two `tanh` applications into a single custom CUDA kernel.
+2. **Kernel Design:** Each thread is assigned a unique spatial location `(n, h, w)`. It iterates over the `C=64` channels to compute the minimum value, applies `tanh` twice using fast device math (`tanhf`), and writes the final result directly to the output buffer.
+3. **Memory & Performance Benefits:** 
+   - Eliminates intermediate global memory reads/writes.
+   - Improves memory coalescing since threads in a warp process contiguous spatial locations.
+   - Reduces kernel launch overhead and increases arithmetic intensity.
+4. **Integration:** Use `torch.utils.cpp_extension.load_inline` to compile the C++/CUDA code at runtime, keeping the PyTorch interface identical. The `nn.Conv2d` layer remains untouched as it is already highly optimized by cuDNN.
+
+---
+
+### Optimized Code
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# CUDA kernel source
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(const float* __restrict__ x, float* __restrict__ out, int N, int C, int H, int W) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_elements = N * H * W;
+
+    if (idx < total_elements) {
+        // Map 1D thread index to (n, h, w) coordinates
+        int n = idx / (H * W);
+        int rem = idx % (H * W);
+        int h = rem / W;
+        int w = rem % W;
+
+        // Compute minimum across channels
+        float min_val = x[n * C * H * W + h * W + w];
+        int base_idx = n * C * H * W + h * W + w;
+        int channel_stride = H * W;
+
+        #pragma unroll
+        for (int c = 1; c < C; ++c) {
+            float val = x[base_idx + c * channel_stride];
+            if (val < min_val) min_val = val;
+        }
+
+        // Apply tanh twice as in the original code
+        float t1 = tanhf(min_val);
+        float t2 = tanhf(t1);
+        out[idx] = t2;
+    }
+}
+
+torch::Tensor fused_min_tanh_forward(torch::Tensor x) {
+    auto N = x.size(0);
+    auto C = x.size(1);
+    auto H = x.size(2);
+    auto W = x.size(3);
+    
+    // Output shape: (N, 1, H, W) matches torch.min(..., dim=1, keepdim=True)[0]
+    auto out = torch::empty({N, 1, H, W}, x.options());
+
+    int threads = 256;
+    int blocks = (N * H * W + threads - 1) / threads;
+
+    fused_min_tanh_kernel<<<blocks, threads>>>(x.data_ptr<float>(), out.data_ptr<float>(), N, C, H, W);
+    return out;
+}
+"""
+
+# C++ wrapper source
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_min_tanh_forward(torch::Tensor x);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_min_tanh_forward", &fused_min_tanh_forward, "Fused min across channels and double tanh (CUDA)");
+}
+"""
+
+# Compile and load the custom extension
+_custom_ops = load_inline(
+    name=\'fused_min_tanh\',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=[\'-O3\', \'--expt-relaxed-constexpr\'],
+    extra_cflags=[\'-O3\'],
+    verbose=False
+)
+
+class ModelNew(nn.Module):
+    """
+    Optimized ModelNew that performs a convolution, applies a fused minimum operation, 
+    Tanh, and another Tanh using custom CUDA code.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        # Replace sequential torch.min + tanh + tanh with fused CUDA kernel
+        x = _custom_ops.fused_min_tanh_forward(x)
+        return x
+```''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# CUDA kernel source: Fused min over channels + double tanh
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(const float* __restrict__ x, float* __restrict__ out, int N, int C, int H, int W) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_elements = N * H * W;
+
+    if (idx < total_elements) {
+        // Map 1D thread index to (n, h, w) coordinates
+        int n = idx / (H * W);
+        int rem = idx % (H * W);
+        int h = rem / W;
+        int w = rem % W;
+
+        // Compute minimum across channels
+        float min_val = x[n * C * H * W + h * W + w];
+        int base_idx = n * C * H * W + h * W + w;
+        int channel_stride = H * W;
+
+        #pragma unroll
+        for (int c = 1; c < C; ++c) {
+            float val = x[base_idx + c * channel_stride];
+            if (val < min_val) min_val = val;
+        }
+
+        // Apply tanh twice as in the original code (FP32 optimized via tanhf)
+        out[idx] = tanhf(tanhf(min_val));
+    }
+}
+
+torch::Tensor fused_min_tanh_forward(torch::Tensor x) {
+    auto N = x.size(0);
+    auto C = x.size(1);
+    auto H = x.size(2);
+    auto W = x.size(3);
+    
+    // Output shape: (N, 1, H, W) matches torch.min(..., dim=1, keepdim=True)[0]
+    auto out = torch::empty({N, 1, H, W}, x.options());
+
+    int threads = 256;
+    int blocks = (N * H * W + threads - 1) / threads;
+
+    fused_min_tanh_kernel<<<blocks, threads>>>(x.data_ptr<float>(), out.data_ptr<float>(), N, C, H, W);
+    return out;
+}
+"""
+
+# C++ wrapper source
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_min_tanh_forward(torch::Tensor x);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_min_tanh_forward", &fused_min_tanh_forward, "Fused min across channels and double tanh (CUDA)");
+}
+"""
+
+# Compile and load the custom extension
+_custom_ops = load_inline(
+    name=\'fused_min_tanh\',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=[\'-O3\', \'--expt-relaxed-constexpr\'],
+    extra_cflags=[\'-O3\'],
+    verbose=False
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Optimized ModelNew that performs a convolution, applies a fused minimum operation, 
+    Tanh, and another Tanh using custom CUDA code.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        # Replace sequential torch.min + tanh + tanh with fused CUDA kernel
+        x = _custom_ops.fused_min_tanh_forward(x)
+        return x
+
+
+def get_inputs():
+    # randomly generate input tensors based on the model architecture
+    return [torch.rand(128, 16, 256, 256).cuda()]
+
+
+def get_init_inputs():
+    # randomly generate tensors required for initialization based on the model architecture
+    return [16, 64, 3]
+''',
+score=19.2,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='default',
+code_gen_model='default',
+stdout=None,
+stderr=None),
+plan='''
+
+### Optimization Plan
+
+**Selected Optimization:** Merge high-level operations
+
+**Rationale:**
+The original implementation executes two distinct memory-intensive operations sequentially: a `Conv2d` operation followed by a `fused_min_tanh` reduction across channels. This results in writing the full intermediate tensor of shape `(N, C_out, H, W)` to global memory and then reading it back for the reduction. On an A100, memory bandwidth is the primary bottleneck. By fusing the convolution and the channel-wise min/tanh operation into a single CUDA kernel, we eliminate the write-read cycle of the intermediate tensor, effectively halving the global memory traffic and significantly reducing latency. This optimization also avoids the overhead of kernel launches and synchronization between operations.
+
+**Implementation Details:**
+1. **Fused Kernel Design:** Create a new CUDA kernel `fused_conv_min_tanh_kernel` that takes the input tensor, convolution weights, and bias as arguments. The kernel will iterate over output elements `(n, c, h, w)`.
+2. **Convolution Computation:** For each output element, the kernel computes the convolution sum by accessing the input tensor and weights. Since the kernel size is small (3x3), the weight accesses can be unrolled or optimized for coalesced access.
+3. **Channel-wise Min and Tanh:** The kernel accumulates the convolution results for all output channels `c` into a local array (stored in registers). After computing all channel values for a specific `(n, h, w)`, it performs the minimum operation across channels and applies the double `tanh` transformation.
+4. **Memory Access Optimization:** Ensure coalesced global memory accesses for input and weight reads. Use register arrays to store intermediate channel values to avoid redundant memory operations.
+5. **Grid-Stride Loop:** Implement a grid-stride loop to handle large output sizes efficiently, ensuring optimal occupancy and scalability.
+6. **Integration:** Update the `ModelNew` class to call the fused kernel directly, passing the necessary parameters. Remove the separate `Conv2d` and `fused_min_tanh` steps.
+
+This plan directly addresses the inefficiency of redundant memory transfers and merges operations to maximize GPU utilization, leading to substantial latency reduction.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_conv_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int N, int C_in, int C_out, int H_in, int W_in,
+    int K, int H_out, int W_out) {
+    
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_elements = N * C_out * H_out * W_out;
+
+    if (idx < total_elements) {
+        // Map 1D index to (n, c, h, w)
+        int n = idx / (C_out * H_out * W_out);
+        int rem = idx % (C_out * H_out * W_out);
+        int c = rem / (H_out * W_out);
+        rem = rem % (H_out * W_out);
+        int h = rem / W_out;
+        int w = rem % W_out;
+
+        // Compute convolution sum for all output channels
+        // Store results in registers for min computation
+        float channel_vals[64]; // Max C_out is 64 based on get_init_inputs
+        #pragma unroll
+        for (int ci = 0; ci < C_out; ++ci) {
+            float sum = bias ? bias[ci] : 0.0f;
+            #pragma unroll
+            for (int k = 0; k < K; ++k) {
+                int h_in = h + k - K / 2;
+                if (h_in < 0 || h_in >= H_in) continue;
+                #pragma unroll
+                for (int l = 0; l < K; ++l) {
+                    int w_in = w + l - K / 2;
+                    if (w_in < 0 || w_in >= W_in) continue;
+                    
+                    int base_x = n * C_in * H_in * W_in + h_in * W_in + w_in;
+                    int base_w = ci * C_in * K * K + k * K + l;
+                    
+                    #pragma unroll
+                    for (int cin = 0; cin < C_in; ++cin) {
+                        sum += x[base_x + cin * H_in * W_in] * weight[base_w + cin * K * K];
+                    }
+                }
+            }
+            channel_vals[ci] = sum;
+        }
+
+        // Compute min across channels
+        float min_val = channel_vals[0];
+        #pragma unroll
+        for (int ci = 1; ci < C_out; ++ci) {
+            if (channel_vals[ci] < min_val) min_val = channel_vals[ci];
+        }
+
+        // Apply tanh twice
+        out[idx] = tanhf(tanhf(min_val));
+    }
+}
+
+torch::Tensor fused_conv_min_tanh_forward(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias) {
+    
+    auto N = x.size(0);
+    auto C_in = x.size(1);
+    auto H_in = x.size(2);
+    auto W_in = x.size(3);
+    
+    auto C_out = weight.size(0);
+    auto K = weight.size(2); // Assuming square kernel
+    auto H_out = H_in - K + 1;
+    auto W_out = W_in - K + 1;
+    
+    auto out = torch::empty({N, C_out, H_out, W_out}, x.options());
+
+    int threads = 256;
+    int blocks = (N * C_out * H_out * W_out + threads - 1) / threads;
+
+    fused_conv_min_tanh_kernel<<<blocks, threads>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.size(0) ? bias.data_ptr<float>() : nullptr,
+        out.data_ptr<float>(),
+        N, C_in, C_out, H_in, W_in,
+        K, H_out, W_out
+    );
+    return out;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_conv_min_tanh_forward(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_conv_min_tanh_forward", &fused_conv_min_tanh_forward, "Fused Conv + Min + Tanh (CUDA)");
+}
+"""
+
+_custom_ops = load_inline(
+    name=\'fused_conv_min_tanh\',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=[\'-O3\', \'--expt-relaxed-constexpr\'],
+    extra_cflags=[\'-O3\'],
+    verbose=False
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Optimized ModelNew that performs a fused convolution, minimum over channels, 
+    and double tanh using custom CUDA code.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.kernel_size = kernel_size
+        self.weight = nn.Parameter(torch.randn(out_channels, in_channels, kernel_size, kernel_size))
+        self.bias = nn.Parameter(torch.randn(out_channels))
+
+    def forward(self, x):
+        # Perform fused convolution, min over channels, and double tanh
+        x = _custom_ops.fused_conv_min_tanh_forward(x, self.weight, self.bias)
+        return x
+
+
+def get_inputs():
+    return [torch.rand(128, 16, 256, 256).cuda()]
+
+
+def get_init_inputs():
+    return [16, 64, 3]
+```''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_conv_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int N, int C_in, int C_out, int H_in, int W_in,
+    int K, int H_out, int W_out) {
+    
+    extern __shared__ char smem[];
+    float* x_smem = reinterpret_cast<float*>(smem);
+    float* w_smem = x_smem + C_in * K * K;
+    float* res_smem = w_smem; // Reuse w_smem for reduction results
+
+    int tid = threadIdx.x;
+    int h = blockIdx.x / W_out;
+    int w = blockIdx.x % W_out;
+    int n = blockIdx.y;
+
+    int h_start = h - K / 2;
+    int w_start = w - K / 2;
+
+    // Load x patch into shared memory
+    // Threads cooperate to load C_in * K * K elements
+    int total_x_elements = C_in * K * K;
+    for (int idx = tid; idx < total_x_elements; idx += blockDim.x) {
+        int cin = idx / (K * K);
+        int rem = idx % (K * K);
+        int k = rem / K;
+        int l = rem % K;
+        
+        int h_in = h_start + k;
+        int w_in = w_start + l;
+        
+        if (h_in >= 0 && h_in < H_in && w_in >= 0 && w_in < W_in) {
+            x_smem[idx] = x[n * C_in * H_in * W_in + cin * H_in * W_in + h_in * W_in + w_in];
+        } else {
+            x_smem[idx] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // Load weight patch into shared memory
+    // Each thread loads one channel\'s weights
+    int total_w_elements = C_out * C_in * K * K;
+    for (int idx = tid; idx < total_w_elements; idx += blockDim.x) {
+        int c = idx / (C_in * K * K);
+        int rem = idx % (C_in * K * K);
+        int cin = rem / (K * K);
+        rem = rem % (K * K);
+        int k = rem / K;
+        int l = rem % K;
+        
+        w_smem[idx] = weight[c * C_in * K * K + cin * K * K + k * K + l];
+    }
+    __syncthreads();
+
+    // Compute convolution for assigned channels and store in shared memory
+    if (tid < C_out) {
+        float sum = (bias != nullptr) ? bias[tid] : 0.0f;
+        float* w_row = w_smem + tid * C_in * K * K;
+        
+        #pragma unroll
+        for (int cin = 0; cin < C_in; ++cin) {
+            float* x_patch_row = x_smem + cin * K * K;
+            float* w_patch_row = w_row + cin * K * K;
+            
+            #pragma unroll
+            for (int k = 0; k < K; ++k) {
+                #pragma unroll
+                for (int l = 0; l < K; ++l) {
+                    sum += x_patch_row[k * K + l] * w_patch_row[k * K + l];
+                }
+            }
+        }
+        res_smem[tid] = sum;
+    }
+    __syncthreads();
+
+    // Parallel reduction for minimum across channels
+    for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+        if (tid < stride) {
+            res_smem[tid] = fminf(res_smem[tid], res_smem[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    // Write output
+    if (tid == 0) {
+        float min_val = res_smem[0];
+        out[n * H_out * W_out + h * W_out + w] = tanhf(tanhf(min_val));
+    }
+}
+
+torch::Tensor fused_conv_min_tanh_forward(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias) {
+    
+    auto N = x.size(0);
+    auto C_in = x.size(1);
+    auto H_in = x.size(2);
+    auto W_in = x.size(3);
+    
+    auto C_out = weight.size(0);
+    auto K = weight.size(2);
+    auto H_out = H_in - K + 1;
+    auto W_out = W_in - K + 1;
+    
+    auto out = torch::empty({N, 1, H_out, W_out}, x.options());
+
+    dim3 threads(64);
+    dim3 blocks(W_out, N);
+
+    size_t smem_size = sizeof(float) * (C_in * K * K + C_out * C_in * K * K);
+
+    fused_conv_min_tanh_kernel<<<blocks, threads, smem_size>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.size(0) ? bias.data_ptr<float>() : nullptr,
+        out.data_ptr<float>(),
+        N, C_in, C_out, H_in, W_in,
+        K, H_out, W_out
+    );
+    return out;
+}
+"""
+
+cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_conv_min_tanh_forward(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_conv_min_tanh_forward", &fused_conv_min_tanh_forward, "Fused Conv + Min + Tanh (CUDA)");
+}
+"""
+
+_custom_ops = load_inline(
+    name=\'fused_conv_min_tanh\',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    extra_cuda_cflags=[\'-O3\', \'--expt-relaxed-constexpr\'],
+    extra_cflags=[\'-O3\'],
+    verbose=False
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Optimized ModelNew that performs a fused convolution, minimum over channels, 
+    and double tanh using custom CUDA code.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.kernel_size = kernel_size
+        self.weight = nn.Parameter(torch.randn(out_channels, in_channels, kernel_size, kernel_size))
+        self.bias = nn.Parameter(torch.randn(out_channels))
+
+    def forward(self, x):
+        # Perform fused convolution, min over channels, and double tanh
+        x = _custom_ops.fused_conv_min_tanh_forward(x, self.weight, self.bias)
+        return x
+
+
+def get_inputs():
+    return [torch.rand(128, 16, 256, 256).cuda()]
+
+
+def get_init_inputs():
+    return [16, 64, 3]
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='default',
+code_gen_model='default',
+stdout=None,
+stderr=None)

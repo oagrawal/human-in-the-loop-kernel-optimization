@@ -47,6 +47,15 @@ Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which t
 - The beam then kept optimizing those kernels. A trace of *claimed technique + measured speedup* would credit "CUDA graphs: 6886x". This is our motivation in one run: explanations need checking against the code and with ablations, and the eval needs stricter checks.
 - [Trace of the run](experiments/03_autocomp_kbprompt_tacc/results/L1_23/trace/trace.md) (its "best kernel" is the exploit; read it with the [README](experiments/03_autocomp_kbprompt_tacc/)).
 
+**4. Done (two problems): strict checks, wider search** ([experiments/04](experiments/04_autocomp_strict_checks/)). Experiment 03 plus a relative-error correctness check and timing that waits on all streams (both verified on experiment 03's kernels), beam 4 x 4 plans, 8 rounds, on L2 #25 and #26 (from the L2 #1-30 subset AutoComp's own KernelBench results used):
+
+| Problem | One-shot (exp 01) | AutoComp (exp 04) | `torch.compile` |
+|---|---|---|---|
+| L2 #25 Conv2d+Min+Tanh+Tanh | 1.02x eager | 1.02x | 2.17x |
+| L2 #26 ConvTranspose3d+Add+HardSwish | 1.46x | 1.48x | 1.91x |
+
+- **No gain over one-shot.** Both best kernels keep PyTorch's convolution and fuse the elementwise ops. On #25 the convolution is 91% of the time; in `channels_last` layout cuDNN runs it 2.5x faster, which is how `torch.compile` wins. No menu item mentions layout, and the agent sees only total latency.
+
 **Decisions so far** (from pilots, not kept in the repo):
 - **Model: Qwen3.6-35B-A3B with thinking on**, served locally with vLLM. Qwen3-Coder-30B wrote correct but naive kernels (all ~0.02x on softmax); Qwen3.6 with thinking reached 0.85x. Thinking off was much worse.
 - **Harness: KernelBench**, not SOL-ExecBench. Both judged the same cuDNN softmax kernel the same way, but KernelBench is what nearly every kernel paper reports, has eager and `torch.compile` baselines, and has anti-cheating checks. SOL-ExecBench adds per-shape results, but its headline score needs a hardware profile we never set up, and its environment was hard to build on our server.
@@ -55,9 +64,9 @@ Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which t
 - **Correctness checks matter.** In a pilot, the fastest kernel was wrong, and KernelBench-style tolerance passed a softmax kernel with all-zero rows. Never trust speed without correctness.
 
 **Next** (open, pick what interests you):
-- Harden the eval before more search: a relative-error / per-row correctness check, timing that waits on all CUDA streams, then re-check experiment 03's top kernels (and experiment 02's softmax numbers, which used the same tolerance).
-- Rerun experiment 03 on the other 2 pilot problems; skip or retry plans that come back empty (the model sometimes thinks past the output cap).
-- Then a bigger search on a small fixed subset (as AutoComp's own paper did), with and without the menu.
+- Give the search what experiment 04 lacked: a menu item on memory layout (`channels_last`), and per-op timing (profiler) as feedback so the agent sees the bottleneck. Rerun #25 / #26: a direct test of "humans inject expertise".
+- Cut wasted evals: most failures are build errors, and every eval recompiles.
+- Then a bigger search on a small fixed subset (as AutoComp's own paper did), with and without the menu; a cloud model on the same subset.
 - Record why each transformation helped (ablations on the search tree) and surface it in AutoComp's trace visualizer.
 
 ## Repo layout

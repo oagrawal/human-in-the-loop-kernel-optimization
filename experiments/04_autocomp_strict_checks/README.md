@@ -2,7 +2,7 @@
 
 **Question:** Once the holes experiment 03 found are closed (wrong outputs passing KernelBench's tolerance; timing that ignores other GPU streams), does AutoComp's search find kernels that are correct and really faster than PyTorch?
 
-**Status (2026-11-20):** running.
+**Status (2026-11-21):** done, 2 problems, 1 run each. **No gain over the one-shot kernels; both below `torch.compile`.** The bottleneck on both is the convolution, which the search never touched: run in `channels_last` layout, cuDNN's convolution alone is 2.5x faster on #25. No menu item mentions memory layout, and the agent sees only total latency.
 
 ## Setup
 
@@ -33,7 +33,7 @@ Why each change (evidence from experiments 02 and 03):
 
 ### Checking the checks
 
-Experiment 03's kernels for L1 #23, re-evaluated here with both new checks (`runs/checktest/`, not committed):
+Experiment 03's kernels for L1 #23, re-evaluated here with both new checks (`results/checks/`):
 
 | Kernel | Experiment 03 (TACC, 40GB) | Here (strict checks, 80GB) |
 |---|---|---|
@@ -43,7 +43,9 @@ Experiment 03's kernels for L1 #23, re-evaluated here with both new checks (`run
 | 6.0 (CUDA graph "6850x") | "correct", 0.003 ms | **rejected**: relative error 0.998 (its replay doesn't recompute the output; each trial has new inputs) |
 | 7.6 (wrong output) | "correct", 0.93 ms | build failed here (link error; not investigated) |
 
-Timing: a synthetic kernel that runs `torch.softmax` on a side stream (`runs/checktest/k_sidestream.py`), reference 16 ms:
+Files: `results/checks/` (kernels `k_*.py`, outputs `out_*.txt`, `run.sh`; `prof.txt` is a timestamped L1 #23 eval).
+
+Timing: a synthetic kernel that runs `torch.softmax` on a side stream (`results/checks/k_sidestream.py`), reference 16 ms:
 
 | Timer | Mean | Min | Std |
 |---|---|---|---|
@@ -54,7 +56,37 @@ With `cuda_event` some trials time almost nothing; `cuda_event_sync` times every
 
 ## Results
 
-TODO
+`final_check.txt`: each best kernel re-evaluated once with the same checks, PyTorch timed in the same call (A100 80GB, fp32).
+
+| | L2 #25 Conv2d+Min+Tanh+Tanh | L2 #26 ConvTranspose3d+Add+HardSwish |
+|---|---|---|
+| Kernels | 94: 34 correct real CUDA | 66: 32 correct real CUDA |
+| Rejected by the new relative-error check (passed KernelBench's) | 0 | 0 |
+| Eager / `torch.compile` | 19.5 / 8.99 ms | 9.60 / 5.03 ms |
+| **Best kernel** | **19.1 ms: 1.02x eager, 0.47x compile** | **6.47 ms: 1.48x eager, 0.78x compile** |
+| One-shot (experiment 01) | 1.02x eager | 1.46x eager |
+| Time | 186 min, 194 LLM calls | 114 min, 134 LLM calls |
+
+(The traces' "Reference" row is empty: with `KB_MEASURE_REFERENCE=0` the search never times PyTorch. Use the table above.)
+
+Traces: [`results/L2_25/trace/trace.md`](results/L2_25/trace/trace.md), [`results/L2_26/trace/trace.md`](results/L2_26/trace/trace.md).
+
+### Where the time goes
+
+Both best kernels keep PyTorch's convolution (cuDNN) and replace the elementwise tail with one fused CUDA kernel. Timing the convolution alone (`results/checks/conv_timing.py`, CUDA events, 50 runs):
+
+| ms | Full eager | Conv alone | Conv, `cudnn.benchmark` | Conv, `channels_last` |
+|---|---|---|---|---|
+| #25 | 19.6 | **17.9** | 17.8 | **7.2** |
+| #26 | 9.55 | 4.57 | 4.63 | 3.25 |
+
+1. **#25: the convolution is 91% of eager time**, so fusing min / tanh / tanh (~1.7 ms) can't give much. In NHWC (`channels_last`) layout cuDNN runs the same convolution 2.5x faster; that is most of `torch.compile`'s 2.2x.
+2. **#26: the fusion worked.** The elementwise part went from ~5 ms to ~1.9 ms (1.48x overall). What remains is again the convolution (4.6 → 3.3 ms in `channels_last`).
+3. **The search never considered layout.** No menu item mentions memory format, and AutoComp's feedback is total latency only, so the agent can't see which op dominates. It spent 8 rounds on the part it could fuse.
+4. **The new correctness check rejected nothing here.** These outputs are not tiny, so KernelBench's tolerance was enough; the check matters for problems like softmax.
+5. **Build failures remain the main waste:** 19 of 94 and 21 of 66 kernels.
+
+For explainability, this is a hardware-level explanation (data layout vs. what cuDNN's fast kernels expect) that neither the menu nor the trace could produce: it took a per-op timing.
 
 ## Our changes (all `LOCAL PATCH`, off unless the env var is set)
 
