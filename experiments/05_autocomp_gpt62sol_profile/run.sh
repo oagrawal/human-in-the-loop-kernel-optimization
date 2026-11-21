@@ -2,9 +2,9 @@
 # Experiment 05: experiment 04's search with GPT-6.2 Sol (OpenAI API, max reasoning effort) instead of local Qwen,
 # per-op GPU profiles shown to the agent, and a memory-layout menu item. Our server (A100 80GB).
 # Needs ~/.openai_env (export OPENAI_API_KEY=..., chmod 600; never in the repo). No vLLM.
-# usage: run.sh <gpus> <level> <id> [<gpus> <level> <id> ...]   e.g. run.sh 0,1 2 25 2,3 2 26
+# usage: run.sh <gpus> <level> <id> [<gpus> <level> <id> ...]   e.g. run.sh 0,1,2,3 2 25
 #   (each search evaluates its kernels in parallel on its GPUs)
-# BUDGET_USD (default 15): a watcher sums the logged cost of every LLM call and stops all searches above it.
+# BUDGET_USD (default 20): a watcher sums the logged cost of every LLM call and stops all searches above it.
 # Each problem gets its own folder runs/L<level>_<id>/ (search.log, generations.jsonl, autocomp_output/,
 # eval_outputs/, trace/). Copy it to results/ without build/ (see README).
 # RESUME=1 continues a cut-off run in its folder: AutoComp reloads every finished round (candidates-iter-N/) and
@@ -15,9 +15,10 @@ OUT=${OUT:-$HERE/runs}; mkdir -p "$OUT"
 set +x; source ~/.openai_env; export OPENAI_API_KEY   # never echoed
 [ -n "$OPENAI_API_KEY" ] || { echo "no OPENAI_API_KEY in ~/.openai_env"; exit 1; }
 # Same sampling / output cap / timeout as experiments 01 and 02 (applied by LOCAL PATCH in autocomp llm_utils.py)
-# Model: GPT-6.2 Sol, max reasoning effort (Artificial Analysis Intelligence Index 57 at max). OpenAI reasoning models
+# Model: GPT-6.2 Sol, high reasoning effort (Artificial Analysis Intelligence Index 55 at high, 57 at max; high to fit
+# a $20 budget). OpenAI reasoning models
 # take no temperature / top_p / top_k. Same 60,000-token output cap (includes reasoning) and 30 min timeout as before.
-export AUTOCOMP_MODELS=openai::gpt-6.2-sol AUTOCOMP_REASONING_EFFORT=max AUTOCOMP_REASONING_SUMMARY=1
+export AUTOCOMP_MODELS=openai::gpt-6.2-sol AUTOCOMP_REASONING_EFFORT=high AUTOCOMP_REASONING_SUMMARY=1
 export AUTOCOMP_MAX_TOKENS=60000 AUTOCOMP_LLM_TIMEOUT=1800
 # USD per 1M tokens (OpenAI standard tier, 2026-11-21): input, cached input, output. Only for the logged cost.
 export AUTOCOMP_PRICE_IN=2.00 AUTOCOMP_PRICE_CACHED=0.10 AUTOCOMP_PRICE_OUT=10.00
@@ -63,7 +64,7 @@ done
 ( while sleep 60; do
     C=$(cat "${RUNS[@]/%//generations.jsonl}" 2>/dev/null | python3 -c "import sys,json; print(round(sum(json.loads(l).get('cost_usd') or 0 for l in sys.stdin if l.strip()),2))")
     echo "$(date '+%F %T') spent \$$C" > "$OUT/spend.txt"
-    if python3 -c "import sys; sys.exit(0 if $C > ${BUDGET_USD:-15} else 1)"; then
+    if python3 -c "import sys; sys.exit(0 if $C > ${BUDGET_USD:-20} else 1)"; then
       echo "$(date '+%F %T') BUDGET STOP at \$$C" | tee -a "$OUT/spend.txt"
       for R in "${RUNS[@]}"; do docker stop "autocomp05_${R##*/}" >/dev/null 2>&1; done; break
     fi

@@ -1,8 +1,8 @@
-# Experiment 05: AutoComp with GPT-6.2 Sol and per-op profiles (L2 #25, L2 #26)
+# Experiment 05: AutoComp with GPT-6.2 Sol and per-op profiles (L2 #25)
 
 **Question:** Experiment 04's search stalled at the one-shot kernels' speed. Its traces point to two causes: the agent sees only total latency (not that the convolution is 76-91% of the time), and no menu item covers memory layout (the fix `torch.compile` finds). Do per-op GPU profiles and a layout item fix that, and does a stronger model (GPT-6.2 Sol vs Qwen3.6-35B) add on top?
 
-**Status (2026-11-21):** set up, not run yet.
+**Status (2026-11-21):** running (L2 #25).
 
 ## Setup
 
@@ -10,14 +10,14 @@ Same as [experiment 04](../04_autocomp_strict_checks/) (problems, search size, c
 
 | Setting | Value |
 |---|---|
-| Problems | L2 #25 Conv2d+Min+Tanh+Tanh, L2 #26 ConvTranspose3d+Add+HardSwish |
+| Problems | **L2 #25 Conv2d+Min+Tanh+Tanh only** (budget; the clearer test: the convolution is 91% of eager time). #26 later if budget allows |
 | Search | 2 translate + 6 optimize rounds, beam 4, 4 plans per kernel, 1 code per plan |
-| Model | **GPT-6.2 Sol (OpenAI API), reasoning effort max** (Artificial Analysis Intelligence Index 57; Qwen3.6-35B-A3B is unscored, Qwen3.8 27B scores 20). No temperature / top_p / top_k (not accepted by OpenAI reasoning models). 60,000 output tokens (incl. reasoning), 30 min per request |
+| Model | **GPT-6.2 Sol (OpenAI API), reasoning effort high** (Artificial Analysis Intelligence Index 55 at high, 57 at max; high to fit the budget; Qwen3.6-35B-A3B is unscored, Qwen3.8 27B scores 20). No temperature / top_p / top_k (not accepted by OpenAI reasoning models). 60,000 output tokens (incl. reasoning), 30 min per request |
 | Menu | **`AUTOCOMP_MENU_V3=1`**: experiment 04's (no Triton, no lower-precision items, + "reduce passes over global memory") **+ "Change tensor memory layout to the one library kernels are fastest with (e.g. channels_last / channels_last_3d for convolutions ...), keeping the custom CUDA kernels ..."**, and **a rule: the code must define and call a custom CUDA kernel** (experiment 04's one `channels_last` plan was PyTorch-only and was rejected by KernelBench's static check) |
 | Feedback | **`AUTOCOMP_KB_PROFILE=1`, `AUTOCOMP_HW_FEEDBACK=1`: every kernel kept in the beam is profiled (`kb_profile.py`: torch.profiler, 3 calls); the plan prompt shows, under its latency, the top GPU kernels and PyTorch operators by GPU time.** Also: the prompt now says "ms" (upstream said "seconds") |
 | Checks | relative L2 error ≤ 1e-3, `cuda_event_sync` timing, KernelBench static check; PyTorch timed once at the end (`final_check.txt`) |
-| Eval | **2 GPUs per search, kernels of a round evaluated in parallel (`KB_EVAL_GPUS`)**: #25 on GPUs 0,1, #26 on GPUs 2,3 (no vLLM) |
-| Budget | **`BUDGET_USD=15`: `run.sh` sums the logged cost of every call each minute and stops all searches above it** (`runs/spend.txt`). Prices: $2.00 input, $0.10 cached input, $10.00 output per 1M tokens (OpenAI standard tier, 2026-11-21) |
+| Eval | **4 GPUs, a round's kernels evaluated in parallel, one per GPU (`KB_EVAL_GPUS`)** (no vLLM) |
+| Budget | **`BUDGET_USD=20`: `run.sh` sums the logged cost of every call each minute and stops all searches above it** (`runs/spend.txt`). Prices: $2.00 input, $0.10 cached input, $10.00 output per 1M tokens (OpenAI standard tier, 2026-11-21) |
 
 Example of the feedback the agent sees (experiment 04's best #25 kernel):
 
@@ -59,6 +59,6 @@ Per problem in `results/L2_<id>/`:
 
 ```bash
 # once: ~/.openai_env with `export OPENAI_API_KEY=...`, chmod 600 (never in the repo)
-experiments/05_autocomp_gpt62sol_profile/run.sh 0,1 2 25 2,3 2 26
-rsync -a --exclude 'build*' experiments/05_autocomp_gpt62sol_profile/runs/L2_25 experiments/05_autocomp_gpt62sol_profile/results/   # and L2_26
+experiments/05_autocomp_gpt62sol_profile/run.sh 0,1,2,3 2 25
+rsync -a --exclude 'build*' experiments/05_autocomp_gpt62sol_profile/runs/L2_25 experiments/05_autocomp_gpt62sol_profile/results/
 ```
