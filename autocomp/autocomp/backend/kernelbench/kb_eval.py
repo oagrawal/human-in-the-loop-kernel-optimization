@@ -55,10 +55,10 @@ def _outcome(stdout: str, stderr: str) -> str:
         return "correct"
     if "Relative L2 error above" in stdout:
         return "wrong: relative error"
-    if "Static check failed" in stdout or "static check" in stdout.lower() and "failed" in stdout.lower():
-        return "static check"
-    if "compiled=False" in stdout:
+    if "compiled=False" in stdout:  # before the static check: KernelBench prints static-check *warnings* for any kernel
         return "build failed"
+    if "Static check failed" in stdout:
+        return "static check"
     if "correctness=False" in stdout:
         return "wrong output / runtime error"
     return "eval crashed or timed out"
