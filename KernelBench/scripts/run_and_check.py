@@ -112,6 +112,9 @@ class ScriptConfig(Config):
         # verbose logging
         self.verbose = False
         self.measure_performance = True
+        # LOCAL PATCH: measure_reference=False skips re-timing PyTorch eager and torch.compile (~30 s per call for
+        # L1 #23). AutoComp's search reads only the kernel's own time, so it times the reference once per problem.
+        self.measure_reference = True
         self.timing_method = "cuda_event"  # see timing.py
         self.build_dir_prefix = "" # if you want to specify a custom build directory
         self.clear_cache = False # TODO
@@ -311,31 +314,34 @@ def main(config: ScriptConfig):
         )
         kernel_exec_time = kernel_eval_result.runtime
 
-        # Measure baseline time
-        print("[INFO] Measuring reference program time")
-        # Default using PyTorch Eager here
-        ref_time_eager_result = measure_ref_program_time(ref_arch_name="Reference Program",
-                                                    ref_arch_src=ref_arch_src,
-                                                    num_trials=config.num_perf_trials,
-                                                    use_torch_compile=False,
-                                                    timing_method=config.timing_method,
-                                                    device=device,
-                                                    verbose=False,
-                                                    precision=config.precision,
-                                                    )
-        ref_exec_eager_time = ref_time_eager_result.get("mean", None)
+        if not config.measure_reference:  # LOCAL PATCH: see ScriptConfig.measure_reference
+            ref_exec_eager_time = ref_exec_compile_time = None
+        else:
+            # Measure baseline time
+            print("[INFO] Measuring reference program time")
+            # Default using PyTorch Eager here
+            ref_time_eager_result = measure_ref_program_time(ref_arch_name="Reference Program",
+                                                        ref_arch_src=ref_arch_src,
+                                                        num_trials=config.num_perf_trials,
+                                                        use_torch_compile=False,
+                                                        timing_method=config.timing_method,
+                                                        device=device,
+                                                        verbose=False,
+                                                        precision=config.precision,
+                                                        )
+            ref_exec_eager_time = ref_time_eager_result.get("mean", None)
 
-        # Measure Torch Compile time
-        ref_time_compile_result = measure_ref_program_time(ref_arch_name="Reference Program",
-                                                    ref_arch_src=ref_arch_src,
-                                                    num_trials=config.num_perf_trials,
-                                                    use_torch_compile=True,
-                                                    timing_method=config.timing_method,
-                                                    device=device,
-                                                    verbose=False,
-                                                    precision=config.precision,
-                                                    )
-        ref_exec_compile_time = ref_time_compile_result.get("mean", None)
+            # Measure Torch Compile time
+            ref_time_compile_result = measure_ref_program_time(ref_arch_name="Reference Program",
+                                                        ref_arch_src=ref_arch_src,
+                                                        num_trials=config.num_perf_trials,
+                                                        use_torch_compile=True,
+                                                        timing_method=config.timing_method,
+                                                        device=device,
+                                                        verbose=False,
+                                                        precision=config.precision,
+                                                        )
+            ref_exec_compile_time = ref_time_compile_result.get("mean", None)
 
     elif config.eval_mode == "modal":
         # Modal evaluation (remote execution)
@@ -393,9 +399,11 @@ def main(config: ScriptConfig):
     print(f"[Timing] Custom Kernel exec time: {kernel_exec_time} ms")
     print("-"*40)   
     
-    if kernel_eval_result.correctness:
+    if kernel_eval_result.correctness and ref_exec_eager_time is not None:  # LOCAL PATCH: measure_reference
         print(f"[Speedup] Speedup over eager: {ref_exec_eager_time / kernel_exec_time:.2f}x")
         print(f"[Speedup] Speedup over torch.compile: {ref_exec_compile_time / kernel_exec_time:.2f}x")
+    elif kernel_eval_result.correctness:  # LOCAL PATCH: measure_reference=False
+        print("[Speedup] Not measured (measure_reference=False)")
     else:
         print("[Speedup] Speedup Not Available as Kernel did not pass correctness")
 

@@ -9,7 +9,7 @@ GPUS=$1; shift
 mkdir -p "$ENVS/home" "$ENVS/tmp"
 # Forward the same variables as scripts/kb.sh. Passed with `env` (not --env) so values may contain commas.
 VARS=()
-for v in $(compgen -e | grep -E '^(KERNELBENCH_|AUTOCOMP_|KB_PYTHON$|KB_EVAL_TIMEOUT$|KB_BUILD_DIR$|KB_GPU_ARCH$|WANDB_MODE$)'); do
+for v in $(compgen -e | grep -E '^(KERNELBENCH_|AUTOCOMP_|KB_|WANDB_MODE$)'); do
   VARS+=("$v=${!v}")
 done
 exec apptainer exec --nv --cleanenv --home "$ENVS/home" "${BINDS[@]}" --pwd "$REPO/KernelBench" "$CUDA_SIF" \

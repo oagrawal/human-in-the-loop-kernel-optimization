@@ -10,6 +10,13 @@ import os, pathlib  # LOCAL PATCH
 # LOCAL PATCH: AUTOCOMP_KB_PROMPT=1 adapts prompts to KernelBench's rules (code prompt starts with KernelBench's
 # one-shot preamble, copied verbatim from its prompt; no Triton menu item).
 KB_PROMPT = os.environ.get("AUTOCOMP_KB_PROMPT") == "1"
+# LOCAL PATCH: AUTOCOMP_MENU_V2=1 (experiment 04): add one item for cutting passes over memory (no plan in
+# experiment 03 proposed it, e.g. online softmax), and drop the two precision items, which can't pass an fp32 check.
+MENU_V2 = os.environ.get("AUTOCOMP_MENU_V2") == "1"
+MENU_V2_ADD = ["Reduce the number of passes over global memory by restructuring the algorithm "
+               "(e.g. compute several reductions in one pass with an online/streaming formulation)"]
+MENU_V2_DROP = ["Use lower precision (e.g. bfloat16, float16, float8_e4m3fn) for computations",
+                "Quantize weights or activations where accuracy permits (e.g. bfloat16)"]
 KB_PREAMBLE = (pathlib.Path(__file__).parent / "prompts" / "kernelbench_preamble.txt").read_text()
 from autocomp.hw_config.cuda_config import CudaHardwareConfig
 from autocomp.backend.eval_backend import EvalBackend
@@ -32,6 +39,8 @@ class CudaLLMAgent(LLMAgent):
         opts = self._get_all_opt_menu_options()
         if KB_PROMPT:  # LOCAL PATCH: Triton can never pass KernelBench's CUDA static check
             opts = [o for o in opts if "Triton" not in o]
+        if MENU_V2:  # LOCAL PATCH: see MENU_V2
+            opts = [o for o in opts if o not in MENU_V2_DROP] + MENU_V2_ADD
         return opts
 
     def _get_all_opt_menu_options(self) -> list[str]:

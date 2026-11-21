@@ -178,6 +178,8 @@ def get_timing_function(
     match method:
         case "cuda_event":
             return time_execution_with_cuda_event
+        case "cuda_event_sync":  # LOCAL PATCH: see time_execution_with_cuda_event(sync_all_streams=...)
+            return lambda *a, **k: time_execution_with_cuda_event(*a, sync_all_streams=True, **k)
         case "do_bench":
             # caveat: just using do_bench as it is 
             # do not have precise control over number of trials
@@ -206,6 +208,7 @@ def time_execution_with_cuda_event(
     discard_first: int = 1, # set to 0 to disable
     verbose: bool = True,
     device: torch.device = None,
+    sync_all_streams: bool = False,  # LOCAL PATCH
 ) -> list[float]:
     """
     Time a CUDA kernel function over multiple trials using torch.cuda.event
@@ -261,6 +264,11 @@ def time_execution_with_cuda_event(
             # note cuda events mark event on current stream
             start_event.record()
             _ = kernel_fn(*args)
+            # LOCAL PATCH: sync_all_streams (timing_method="cuda_event_sync") waits for every stream before
+            # recording the end event. Plain cuda_event only times the current stream, so a kernel that runs its
+            # work on another stream measures ~0 ms (experiment 03's CUDA-graph "6850x" kernel).
+            if sync_all_streams:
+                torch.cuda.synchronize(device=device)
             end_event.record() 
 
             # waits for all streams on that device

@@ -752,6 +752,24 @@ def _chunked_abs_diff_stats(a, b):
     return torch.max(torch.stack(maxes)).item(), total / max(1, a.numel())
 
 
+# LOCAL PATCH: optional stricter correctness check. allclose with atol = rtol = 1e-2 accepts almost anything when
+# outputs are tiny (L1 #23 softmax values are ~4e-6: an all-zero output passes). If KERNELBENCH_REL_ERR is set,
+# a trial also needs ||new - ref||_2 / ||ref||_2 <= KERNELBENCH_REL_ERR (computed over slices, in float64).
+KERNELBENCH_REL_ERR = float(os.environ["KERNELBENCH_REL_ERR"]) if os.environ.get("KERNELBENCH_REL_ERR") else None
+
+
+def _chunked_rel_l2_error(ref, new):
+    if ref.dim() == 0 or ref.shape != new.shape:
+        r, n = ref.double().reshape(-1), new.double().reshape(-1)
+        return (torch.linalg.vector_norm(n - r) / torch.linalg.vector_norm(r).clamp_min(1e-30)).item()
+    step, num, den = _dim0_step(ref), 0.0, 0.0
+    for i in range(0, ref.shape[0], step):
+        r, n = ref[i:i + step].double(), new[i:i + step].double()
+        num += torch.sum((n - r) ** 2).item()
+        den += torch.sum(r ** 2).item()
+    return (num ** 0.5) / max(den ** 0.5, 1e-30)  # NaN in new gives NaN, which fails the <= check
+
+
 def run_and_check_correctness(
     original_model_instance: nn.Module,
     new_model_instance: nn.Module,
@@ -841,6 +859,13 @@ def run_and_check_correctness(
                     metadata["correctness_issue"] = "Output mismatch"
                     if verbose:
                         print(f"[FAIL] trial {trial}: Output mismatch")
+                elif KERNELBENCH_REL_ERR is not None and not (  # LOCAL PATCH: see KERNELBENCH_REL_ERR
+                    (rel_err := _chunked_rel_l2_error(output, output_new)) <= KERNELBENCH_REL_ERR
+                ):
+                    metadata.setdefault("relative_l2_error", []).append(f"{rel_err:.3e}")
+                    metadata["correctness_issue"] = f"Relative L2 error above {KERNELBENCH_REL_ERR}"
+                    if verbose:
+                        print(f"[FAIL] trial {trial}: relative L2 error {rel_err:.3e}")
                 else:  # pass
                     pass_count += 1
                     if verbose:

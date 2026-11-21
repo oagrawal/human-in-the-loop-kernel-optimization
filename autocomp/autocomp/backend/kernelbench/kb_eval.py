@@ -21,6 +21,13 @@ KB_BUILD_DIR = os.environ.get("KB_BUILD_DIR", "")
 # LOCAL PATCH: GPU architecture to compile for. run_and_check.py defaults to "Ada" (L40S); kernels built for it
 # can't run on an A100 ("no kernel image is available"). Ours: Ampere. Options: Turing, Ampere, Ada, Hopper, Blackwell.
 KB_GPU_ARCH = os.environ.get("KB_GPU_ARCH", "Ampere")
+# LOCAL PATCH: KernelBench timing method (default cuda_event, which misses work on other streams). Experiment 04:
+# cuda_event_sync (our KernelBench patch: waits for all streams before the end event). Applies to the PyTorch
+# reference timings too.
+KB_TIMING_METHOD = os.environ.get("KB_TIMING_METHOD", "cuda_event")
+# LOCAL PATCH: KB_MEASURE_REFERENCE=0 skips re-timing PyTorch eager / torch.compile in every eval call (the search
+# never reads those times; time the reference once per problem instead).
+KB_MEASURE_REFERENCE = os.environ.get("KB_MEASURE_REFERENCE", "1") == "1"
 
 class KBEvalBackend(EvalBackend):
     def get_backend_specific_rules(self) -> list[str]:
@@ -56,6 +63,8 @@ class KBEvalBackend(EvalBackend):
                 "timeout=10",
                 f"build_dir_prefix={KB_BUILD_DIR}",  # LOCAL PATCH
                 f"gpu_arch=['{KB_GPU_ARCH}']",  # LOCAL PATCH
+                f"timing_method={KB_TIMING_METHOD}",  # LOCAL PATCH
+                f"measure_reference={KB_MEASURE_REFERENCE}",  # LOCAL PATCH
             ]
             # LOCAL PATCH: the search starts from the PyTorch reference itself, which KernelBench's
             # static check rejects (no CUDA kernel). Skip the check for that seed only.

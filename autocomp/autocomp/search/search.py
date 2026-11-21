@@ -2,6 +2,7 @@ import pathlib
 import random
 import json
 import time
+import os  # LOCAL PATCH
 from pathlib import Path
 
 import wandb
@@ -1307,6 +1308,13 @@ class BeamSearchStrategy(SearchStrategy):
                 plan_duration = round(time.perf_counter() - plan_t0, 3)
                 iter_metrics["plan_duration_s"] = plan_duration
                 logger.info(f"Proposed {len(plan_only_candidates)} new {cur_word} plans.")
+                # LOCAL PATCH: AUTOCOMP_SKIP_EMPTY_PLANS=1 drops plans with no text (the request hit the output cap
+                # while still thinking). Upstream sends them to the code step anyway (experiment 03, observation 7).
+                if os.environ.get("AUTOCOMP_SKIP_EMPTY_PLANS") == "1":
+                    n_before = len(plan_only_candidates)
+                    plan_only_candidates = [c for c in plan_only_candidates if (c.plan or "").strip()]
+                    if len(plan_only_candidates) < n_before:
+                        logger.info(f"Skipped {n_before - len(plan_only_candidates)} empty plans.")
                 self._save_iter_metrics_incremental(iter_metrics, i, all_iteration_metrics)
 
                 save_dir = self.output_dir / f"generated-code-iter-{i}"
