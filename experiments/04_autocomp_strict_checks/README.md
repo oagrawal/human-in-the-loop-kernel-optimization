@@ -86,6 +86,20 @@ Both best kernels keep PyTorch's convolution (cuDNN) and replace the elementwise
 4. **The new correctness check rejected nothing here.** These outputs are not tiny, so KernelBench's tolerance was enough; the check matters for problems like softmax.
 5. **Build failures remain the main waste:** 19 of 94 and 21 of 66 kernels.
 
+### Why the search didn't find more: model or search?
+
+From every kernel's plan, outcome and latency (traces) and every LLM call's thinking (`generations.jsonl`). **Mostly the search and its feedback; partly model knowledge.**
+
+1. **One real step, then noise.** All the gain came from one step, fusing the elementwise tail (#25: kernel 1.3 in round 1, 19.2 ms; #26: 4.0 in round 4, 6.67 ms). In rounds 4-8, every correct kernel was within ±2% of its parent (~70 kernels on a fused kernel worth ~1-2 ms). The beam filled with near-identical kernels, so there was nothing to climb; more rounds would add more of the same. (The traces' "1.92x" steps are relative to slow parents, not real gains.)
+2. **The menu was followed, but it points at the wrong part.** Most plans name a menu item (coalescing, shared memory, warp primitives, vectorization, ...). Nearly all of them tune custom CUDA code; the slow part is PyTorch's convolution.
+3. **#26: the model found the bottleneck but couldn't act on it.** Several plans state that the `ConvTranspose3d` dominates. It tried TF32 and `cudnn.benchmark` (5.0, 7.0, 7.2, 8.12): no effect (PyTorch already uses TF32 for convolutions by default, which the model didn't know). One plan (6.10) proposed the real fix, `channels_last_3d`. Its code changed only PyTorch settings and had no CUDA kernel, so KernelBench's static check rejected it. The idea was never retried or combined with the fused kernel.
+4. **#25: the model never considered the convolution's layout.** NHWC appears in plans only as a way to speed up the channel-min (2.3-3.7); one thought about `channels_last` was dismissed in the same sentence. It had no way to know the convolution is 91% of the time: AutoComp's feedback is total latency only.
+5. **Half the budget is broken kernels** (#25: 60 of 94 not correct; #26: 34 of 66), mostly build errors and wrong outputs. That is model skill.
+
+So: add per-op timing to the feedback, a layout menu item that keeps a custom CUDA part, and retry promising ideas; then a stronger model for points 4-5.
+
+Cost: 328 LLM calls, 0.81M input + 2.43M output tokens (2.05M thinking). LLM time was ~30% of wall-clock (91 of 300 min), eval ~70%.
+
 For explainability, this is a hardware-level explanation (data layout vs. what cuDNN's fast kernels expect) that neither the menu nor the trace could produce: it took a per-op timing.
 
 ## Our changes (all `LOCAL PATCH`, off unless the env var is set)
