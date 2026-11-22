@@ -37,7 +37,7 @@ No GPU or LLM is used. `run.sh` reads the committed traces and profiles, and tak
 
 - **exp03 L1 #23 (softmax).** The reported best kernel is 3,400× faster than physically possible. Six kernels are impossible:
   - **6.0, 7.0, 8.1** launch work on their own CUDA streams, and the default `cuda_event` timer doesn't wait for those streams. Experiment 06's static check rejects all three.
-  - **7.6, 8.5, 8.6** use no extra streams. They are wrong: with the 1e-3 relative-error bound, experiment 06's audit measured relative error 0.875 for all three. They are fast because they skip most of the work. Experiment 03's loose tolerance passed them.
+  - **7.6, 8.5, 8.6** use no extra streams. They are wrong: with the 1e-3 relative-error bound, experiment 06's audit measured relative error 0.998-1.000 for all three: output barely related to the right answer. They are fast because they skip most of the work. Experiment 03's loose tolerance passed them.
 
   The speed-of-light verdict catches all six from the numbers alone, without reading the code.
 - **Most changes don't help.** Excluding the impossible ones, only 44 of 322 changes were real speedups, about 14%. The rest are refuted (141) or failed (137): either no faster, or wrong. The search makes progress through selection, not through reliably correct reasoning.
