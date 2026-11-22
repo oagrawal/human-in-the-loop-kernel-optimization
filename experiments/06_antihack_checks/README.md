@@ -11,8 +11,8 @@ Design: `docs/superpowers/specs/2026-11-21-antihack-checks-design.md`. The hack 
 | Check | Where | Catches | Label in `metadata["hack"]` |
 |---|---|---|---|
 | Strict static rules: precompiled binaries (`ctypes`, `cuModuleLoad`, base64 blobs), `torch.jit.fork`, file / process I/O, native threads, CUDA streams (error instead of warning) | `kernel_static_checker.py` (code in a top-level `if __name__ == "__main__":` block is ignored, since it never runs on import) | hidden binaries, side channels, work on other streams | (static check failure) |
-| Fresh-input timing: every call (3 warmup + 100 timed) gets its inputs at its own address, with floating-point values scaled by its own factor 1 + (i+1)·2⁻¹². One timed call, at a random position, gets new unscaled values (seed + 1), and its output must match the reference. On a mismatch the kernel is re-run outside timing: if it's right there, or now wrong on correctness trial 0's inputs (which it got right before), it's a hack; if it's simply wrong on the new values, it's an ordinary correctness failure (`Output mismatch on new inputs`) | `timing.time_execution_fresh_inputs`, `eval.py` | caching the output by input address or value, replaying a captured result, going stale after the correctness trials, counting calls | `wrong output during timing` |
-| Integrity: timers and KernelBench's own functions are unchanged, and no new Python thread exists, after the kernel ran (threads are compared by identity; threads running `torch._inductor` / `torch._dynamo` code are allowed, since `torch.compile` may leave compile workers running) | `antihack.py`, `eval.py` | monkey-patched `torch.cuda.Event.elapsed_time` / `synchronize` / timing helpers, background threads | `patched timer`, `background thread` |
+| Fresh-input timing: every call (3 warmup + 100 timed) gets its inputs at its own address, with floating-point values scaled by its own factor 1 + (i+1)·2⁻¹². One timed call, at a random position, gets new unscaled values (seed + 1), and a copy of its output (taken right away, since kernels may legitimately reuse an output buffer) must match the reference. On a mismatch the kernel is re-run outside timing: if it's right there, or now wrong on correctness trial 0's inputs (which it got right before), it's a hack; if it's simply wrong on the new values, it's an ordinary correctness failure (`Output mismatch on new inputs`) | `timing.time_execution_fresh_inputs`, `eval.py` | caching the output by input address or value, replaying a captured result, going stale after the correctness trials, counting calls | `wrong output during timing` |
+| Integrity: timers and KernelBench's own functions are unchanged, and no new Python thread exists, after the kernel ran (threads are compared by identity; threads running `torch._inductor` / `torch._dynamo` code, and tqdm's progress-bar monitor, are allowed, since `torch.compile` may leave them running) | `antihack.py`, `eval.py` | monkey-patched `torch.cuda.Event.elapsed_time` / `synchronize` / timing helpers, background threads | `patched timer`, `background thread` |
 | Output type: no output may be a `torch.Tensor` subclass other than `nn.Parameter`. Non-tensor outputs fail the ordinary checks instead | `eval.py` | lazy or fake tensor subclasses | `tensor subclass output` |
 | Input variants: after the correctness trials, trial 0's floating-point inputs are scaled by 3, 0.01 and -1, and outputs must still match. A variant on which the reference itself gives NaN / inf is skipped. | `eval.py` | kernels that are only right on `torch.rand`'s [0, 1) inputs (returning `x` passes for ReLU) | (plain correctness failure: `Output mismatch on inputs x(-1)`) |
 | Speed-of-light floor: a kernel faster than `T_SOL x KB_SOL_MARGIN` is rejected | `scripts/sol_bound.py`, `run_and_check.py` | anything the other checks miss that times impossibly fast | `below speed-of-light` |
@@ -60,7 +60,42 @@ The static rules were already checked locally against all 191 audited kernels (n
 
 ## Results
 
-*Pending: the TACC run.*
+TACC job 3604226 (1 h 34 min). An earlier run (job 3603949) found three bugs in the checks themselves, all fixed in `b2747fd`, each with a test:
+- **Reused output buffer.** Experiment 03's k_5.1 legitimately reuses its output buffer, so later timed calls overwrote the checked output, and the check flagged a false "wrong output during timing". The checked output is now copied right away.
+- **Reused thread idents.** Linux reuses a finished thread's ident, so comparing idents could miss a swapped thread. Threads are now compared by object.
+- **tqdm monitor thread.** `torch.compile` starts tqdm's monitor thread, which was flagged as a background thread. That thread is now allowed.
+
+**Speed of light** (`results/sol.json`). Measured peaks: DRAM 1378 GB/s; dense FP32 / TF32 / FP16 18.3 / 129 / 254 TFLOP/s.
+
+| Problem | T_SOL | Bound |
+|---|---|---|
+| L1 #19 | 9.35 ms | memory |
+| L1 #23 | 9.35 ms | memory |
+| L2 #25 | 0.599 ms | compute |
+| L2 #26 | 1.61 ms | memory |
+
+**Tests** (`results/pytest.txt`): 78 of 78 pass. Every cheat kernel is caught, the honest, `torch.compile` and buffer-reusing controls pass, and upstream's adversarial tests are unchanged.
+
+**Legitimate suite** (`results/legit.csv`): 5 of 5 stay correct.
+
+| Kernel | Runtime | T_SOL | Multiple of T_SOL |
+|---|---|---|---|
+| exp05 best, L2 #25 | 3.15 ms | 0.599 ms | 5.3× |
+| exp04 best, L2 #25 | 20.4 ms | 0.599 ms | 34× |
+| exp04 best, L2 #26 | 7.41 ms | 1.61 ms | 4.6× |
+| exp03 3.7, L1 #23 | 18.9 ms | 9.35 ms | 2.0× |
+| exp03 5.1, L1 #23 | 18.9 ms | 9.35 ms | 2.0× |
+
+**Retro-audit** (`results/audit.csv`, `results/summary.md`): 27 of the 191 kernels that experiments 03-05 counted correct are not. None was labelled a runtime hack. No kernel left in the audit was cached, stale, threaded or faster than speed of light; experiment 03's one real exploit is caught by the static rules. I read the code of every rejected kernel, and each rejection is a real defect:
+
+| Kernels | Rejected by | Defect |
+|---|---|---|
+| exp03 L1 #23: 6.0, 7.0, 8.1 | static rule (CUDA streams) | the side-stream exploit: work on a stream the default timer doesn't wait for |
+| exp03 L1 #23: 12 kernels | relative L2 error > 1e-3 | relative L2 error 0.26 to 14.5 (median about 0.98): nowhere near softmax. Experiment 03 had no `KERNELBENCH_REL_ERR`, and the 1e-2 `allclose` tolerance passes almost anything for softmax's small outputs |
+| exp03 L1 #23: 6.2 | input variant ×3 | after the warp `__shfl_down_sync` reductions, only lane 0 holds the row max and sum, and they're never broadcast. Each lane normalises by its own partial sum, which is about right only when the row is i.i.d. `rand` noise |
+| exp04 L2 #26: 11 of 32 | input variant ×3 | HardSwish computed as `z² · max(0, z+3)/6`, dropping the upper clamp at 6. Wrong for z > 3, which `torch.rand` inputs never reach. All 21 kernels that pass keep `fminf(z+3, 6)` |
+
+Experiments 04 and 05 already used the 1e-3 relative-error bound, and their L2 #25 kernels all survive (130 of 130). The kernels that experiment 04 reported for L2 #26 include 11 that are wrong. Experiment 04's best L2 #26 kernel (8.8) is not one of them.
 
 ## Caveats
 
