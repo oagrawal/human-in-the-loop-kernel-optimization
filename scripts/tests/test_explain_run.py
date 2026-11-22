@@ -117,3 +117,20 @@ def test_below_speed_of_light_is_impossible(tmp_path):
     head, card = md[:md.index("## Changes")], md[md.index("### 1.1"):md.index("### 1.2")]
     assert "% of speed of light" not in head and "below the speed-of-light floor" in head
     assert "**Verdict: impossible.**" in card and "timing" in card
+
+
+def test_card_shows_ncu_counters(tmp_path):
+    run = _run_dir(tmp_path)
+    fixture = (Path(__file__).parent / "fixtures" / "ncu_exp05_L2_25.csv").read_text()
+    for d in (run / "eval_outputs").iterdir():
+        if (d / "code_0.py").read_text() == "K11":
+            (d / "ncu_0.csv").write_text(fixture)
+    md = ex.build_report(str(run), SOL)
+    card = md[md.index("### 1.1"):md.index("### 1.2")]
+    assert "counters" in card and "screen_and_refine" in card and "DRAM 8% of peak" in card and "occupancy 28%" in card
+
+
+def test_kernel_deltas_ties_in_name_order():
+    # equal changes came out in set order, so regenerated reports differed from run to run
+    rows = ex.kernel_deltas(_prof(**{f"k{i}": 0.01 for i in range(8)}), _prof(), top=8)
+    assert [r[0] for r in rows] == [f"k{i}" for i in range(8)]

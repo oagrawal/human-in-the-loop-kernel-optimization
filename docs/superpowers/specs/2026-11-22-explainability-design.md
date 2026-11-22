@@ -42,9 +42,13 @@ explanation of why each kernel change was made and whether it worked. Today:
 
 ## Non-goals / limits
 
-- No Nsight Compute counters yet. Whether TACC allows them (`ERR_NVGPUCTRPERM`) is untested; job 3603818 is still
-  queued. With counters, the Evidence part would gain achieved DRAM bandwidth and SM throughput. Without them,
-  profiler times plus analytical bytes / FLOPs are the evidence.
+- Nsight Compute counters (added after job 3603818 showed TACC allows them; `ERR_NVGPUCTRPERM` did not occur):
+  with `AUTOCOMP_KB_NCU=1`, each profiled kernel also gets one `ncu` pass over exactly one forward call
+  (`--profile-from-start off`, bracketed by `torch.cuda.profiler.start/stop`), with a fixed small metric set:
+  achieved DRAM and SM throughput (% of peak), achieved occupancy, L1 / L2 hit rates, tensor-pipe use, registers per
+  thread. The top GPU kernels' counters go into the plan prompt's profile feedback and into the cards' Evidence.
+  Opt-in because replay costs time (about a minute per kernel on the big L1 #23 inputs). If `ncu` fails, the
+  torch.profiler feedback is used alone.
 - The verdict checks the *prediction*, not the plan's full reasoning; an LLM judge could do the latter later.
 - Earlier runs (03-05) have no Prediction lines, so their cards rest on latency and profiles alone.
 
@@ -52,5 +56,5 @@ explanation of why each kernel change was made and whether it worked. Today:
 
 - Ask the LLM to explain afterwards (post-hoc rationalisation; it can't be checked) — rejected.
 - Make the planner state a prediction up front and check it against measurements (chosen: falsifiable).
-- Nsight Compute per kernel (best evidence, but it needs counter permission and about 30 s per kernel) — deferred
-  until permission is known.
+- Nsight Compute per kernel (best evidence, but it needs counter permission and replay time): opt-in
+  (`AUTOCOMP_KB_NCU=1`) once TACC's permission was confirmed.

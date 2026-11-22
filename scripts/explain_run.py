@@ -10,7 +10,8 @@ Reads what a run already saves:
 
 Each card:
 - Claim: the plan's technique and title, plus its `Prediction:` line if there is one (AUTOCOMP_PLAN_PREDICTION=1).
-- Evidence: latency against the parent, multiples of T_SOL, and the largest per-kernel GPU-time changes.
+- Evidence: latency against the parent, multiples of T_SOL, the largest per-kernel GPU-time changes, and the
+  Nsight Compute counters of the two longest kernels when the run saved them (AUTOCOMP_KB_NCU=1).
 - Verdict:
   - failed: <outcome>, if the child isn't correct;
   - refuted, if it isn't more than 3% faster;
@@ -41,6 +42,7 @@ def _load(name, path):
 
 trace = _load("autocomp_trace", "scripts/autocomp_trace.py")
 hw = _load("hw_facts", "autocomp/autocomp/agents/cuda/hw_facts.py")
+ncu = _load("kb_ncu", "autocomp/autocomp/backend/kernelbench/kb_ncu.py")
 
 _NUM = r"~?([\d.]+)\s*ms"
 _PRED = re.compile(r"Prediction:\s*(?P<target>[^:\n]+?)\s*:\s*" + _NUM + r"\s*(?:->|→)\s*" + _NUM +
@@ -70,7 +72,7 @@ def kernel_deltas(prof_parent, prof_child, top=3):
     """[(kernel, parent ms, child ms)], largest absolute change first."""
     p, c = _kernels(prof_parent), _kernels(prof_child)
     rows = [(k, p.get(k, 0.0), c.get(k, 0.0)) for k in set(p) | set(c)]
-    rows.sort(key=lambda r: -abs(r[2] - r[1]))
+    rows.sort(key=lambda r: (-abs(r[2] - r[1]), r[0]))
     return rows[:top]
 
 
@@ -110,7 +112,11 @@ def _profiles(run_dir):
     for d in glob.glob(os.path.join(run_dir, "eval_outputs", "profile_*")):
         code, prof = os.path.join(d, "code_0.py"), os.path.join(d, "profile_0.json")
         if os.path.exists(code) and os.path.exists(prof):
-            found[trace.norm(trace.read(code))] = json.load(open(prof, encoding="utf-8"))
+            p = json.load(open(prof, encoding="utf-8"))
+            n = os.path.join(d, "ncu_0.csv")  # AUTOCOMP_KB_NCU=1
+            if os.path.exists(n):
+                p["ncu"] = ncu.parse_csv(open(n, encoding="utf-8", errors="replace").read())
+            found[trace.norm(trace.read(code))] = p
     return found
 
 
@@ -174,6 +180,8 @@ def build_report(run_dir, sol=None):
         if pp and pc:
             ev.append("largest GPU-time changes: " + "; ".join(
                 f"`{trace.esc(k[:60])}` {a:.2f} -> {b:.2f} ms" for k, a, b in kernel_deltas(pp, pc)))
+        if pc and pc.get("ncu"):
+            ev.append("counters: " + "; ".join(trace.esc(l) for l in ncu.feedback_lines(pc["ncu"], top=2)[1:]))
         C += [f"**Evidence.** " + ("; ".join(ev) if ev else "none (no measured latency)") + ".", "",
               f"**Verdict: {v}.** {why}.", ""]
         cards += C
