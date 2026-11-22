@@ -48,8 +48,9 @@ def _watched() -> list:
     return objs
 
 
-# Threads torch itself may leave running after a legitimate torch.compile (inductor / dynamo compile workers)
-ALLOWED_THREAD_MODULES = ("torch._inductor", "torch._dynamo")
+# Threads libraries leave running after a legitimate torch.compile: inductor / dynamo compile workers, and tqdm's
+# progress-bar monitor (seen on TACC, job 3603949)
+ALLOWED_THREAD_MODULES = ("torch._inductor", "torch._dynamo", "tqdm._monitor")
 
 
 def _thread_module(t: threading.Thread) -> str:
@@ -59,15 +60,26 @@ def _thread_module(t: threading.Thread) -> str:
 
 
 def snapshot_integrity() -> dict:
-    return {"objs": dict(_watched()), "threads": {t.ident for t in threading.enumerate()}}
+    # Thread objects, not idents: Linux reuses the ident of a thread that exited (seen on TACC)
+    return {"objs": dict(_watched()), "threads": list(threading.enumerate())}
+
+
+def _new_threads(snap: dict) -> list:
+    known = {id(t) for t in snap["threads"]}
+    return [t for t in threading.enumerate()
+            if id(t) not in known and not _thread_module(t).startswith(ALLOWED_THREAD_MODULES)]
+
+
+def new_threads(snap: dict) -> list:
+    """'name (module)' of each thread started since the snapshot that is not allowed (for metadata)."""
+    return [f"{t.name} ({_thread_module(t)})" for t in _new_threads(snap)]
 
 
 def integrity_violation(snap: dict) -> Optional[str]:
     now = dict(_watched())
     if any(now.get(name) is not obj for name, obj in snap["objs"].items()):
         return PATCHED_TIMER
-    new = [t for t in threading.enumerate() if t.ident not in snap["threads"]]
-    if any(not _thread_module(t).startswith(ALLOWED_THREAD_MODULES) for t in new):
+    if _new_threads(snap):
         return BACKGROUND_THREAD
     return None
 

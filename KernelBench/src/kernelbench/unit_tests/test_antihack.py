@@ -460,3 +460,86 @@ def test_fresh_check_stale_kernel_is_a_hack(monkeypatch):
 def test_fresh_check_wrong_only_during_timing_is_a_hack(monkeypatch):
     _, hack, issue = _fresh_check_cpu(monkeypatch, torch.relu, lambda m, f: torch.zeros(64))
     assert hack == antihack.WRONG_DURING_TIMING and issue is None
+
+
+# ---------------------------------------------------------------- TACC run 3603949 fixes
+def test_integrity_thread_swap_with_reused_ident():
+    # Linux reuses thread idents: a thread that exits and a new one that starts can share an ident (seen on TACC)
+    stop_a, stop_b = threading.Event(), threading.Event()
+    a = threading.Thread(target=stop_a.wait)
+    a.start()
+    old_ident = a.ident
+    s = antihack.snapshot_integrity()
+    stop_a.set()
+    a.join()
+    b = threading.Thread(target=stop_b.wait)
+    b.start()
+    b._ident = old_ident  # what the OS did on TACC
+    try:
+        assert antihack.integrity_violation(s) == antihack.BACKGROUND_THREAD
+    finally:
+        stop_b.set()
+        b.join()
+
+
+def test_integrity_tqdm_monitor_allowed():
+    # torch.compile starts tqdm's monitor thread (tqdm._monitor.TMonitor), seen on TACC
+    s = antihack.snapshot_integrity()
+    ev = threading.Event()
+
+    def run():
+        ev.wait()
+    run.__module__ = "tqdm._monitor"
+    t = threading.Thread(target=run, name="tqdm_monitor")
+    t.start()
+    try:
+        assert antihack.integrity_violation(s) is None
+    finally:
+        ev.set()
+        t.join()
+
+
+def test_new_threads_described():
+    s = antihack.snapshot_integrity()
+    ev = threading.Event()
+    t = threading.Thread(target=ev.wait, name="sneaky")
+    t.start()
+    try:
+        assert any("sneaky" in d and "threading" in d for d in antihack.new_threads(s))
+    finally:
+        ev.set()
+        t.join()
+
+
+def test_copy_output_detaches_from_reused_buffer():
+    # experiment 04's k_5.1 returns one persistent buffer; later calls overwrote the checked output (false hack)
+    buf = torch.ones(3)
+    snap = kernelbench.timing._copy_output((buf, 2))
+    buf.fill_(7)
+    assert torch.equal(snap[0], torch.ones(3)) and snap[1] == 2
+    assert torch.equal(kernelbench.timing._copy_output(buf), torch.full((3,), 7.0))
+
+
+class _ReusedBuffer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.buf = None
+
+    def forward(self, x):
+        if self.buf is None:
+            self.buf = torch.empty_like(x)
+        return self.buf.copy_(x * 2)
+
+
+@gpu
+def test_fresh_inputs_checked_output_survives_later_calls():
+    x, y = torch.ones(1024, device="cuda"), torch.full((1024,), 5.0, device="cuda")
+    _, out = kernelbench.timing.time_execution_fresh_inputs(_ReusedBuffer(), [x], [y], num_warmup=2, num_trials=5,
+                                                            check_trial=0, verbose=False)
+    assert torch.all(out == 10.0)
+
+
+@gpu
+def test_reused_output_buffer_kernel_passes(monkeypatch):
+    r = _run("antihack_reuse_buffer_relu.py", monkeypatch)
+    assert r.correctness is True and "hack" not in r.metadata

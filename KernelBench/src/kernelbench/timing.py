@@ -324,6 +324,15 @@ def _fresh_copy(bufs: list, args: list, i: int, perturb: bool = True) -> list:
     return out
 
 
+def _copy_output(out):
+    """Clone tensor outputs (also inside a tuple / list); other values pass through."""
+    if isinstance(out, torch.Tensor):
+        return out.clone()
+    if isinstance(out, (tuple, list)):
+        return type(out)(_copy_output(x) for x in out)
+    return out
+
+
 def time_execution_fresh_inputs(
     model: callable,
     inputs: list[Any],
@@ -365,8 +374,8 @@ def time_execution_fresh_inputs(
             times.append(start.elapsed_time(end))
             if verbose:
                 print(f"Trial {trial + 1}: {times[-1]:.3g} ms")
-            if check:
-                checked = out
+            if check:  # copy now (outside the timed region): a kernel may reuse its output buffer on later calls
+                checked = _copy_output(out)
             out = args = None
     return times, checked
 

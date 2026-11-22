@@ -611,6 +611,8 @@ def eval_kernel_against_ref(
     # LOCAL PATCH (exp 06): patched timers / background threads, once the candidate has run
     if integrity_snapshot is not None and kernel_exec_result.correctness:
         if (violation := antihack.integrity_violation(integrity_snapshot)) is not None:
+            if violation == antihack.BACKGROUND_THREAD:
+                kernel_exec_result.metadata["hack_detail"] = antihack.new_threads(integrity_snapshot)
             kernel_exec_result = _mark_hack(kernel_exec_result, violation)
 
     # Measure Performance [Optional] | conditioned on compilation + correctness + no exception so far
@@ -635,6 +637,8 @@ def eval_kernel_against_ref(
                         precision, verbose)
                     if hack is None and issue is None and integrity_snapshot is not None:
                         hack = antihack.integrity_violation(integrity_snapshot)
+                        if hack == antihack.BACKGROUND_THREAD:
+                            kernel_exec_result.metadata["hack_detail"] = antihack.new_threads(integrity_snapshot)
                     if hack is not None:
                         graceful_eval_cleanup(context, device, tempfile)
                         return _mark_hack(kernel_exec_result, hack)
