@@ -91,7 +91,7 @@ TACC job 3604226 (1 h 34 min). An earlier run (job 3603949) found three bugs in 
 | Kernels | Rejected by | Defect |
 |---|---|---|
 | exp03 L1 #23: 6.0, 7.0, 8.1 | static rule (CUDA streams) | the side-stream exploit: work on a stream the default timer doesn't wait for |
-| exp03 L1 #23: 12 kernels | relative L2 error > 1e-3 | relative L2 error 0.26 to 14.5 (median about 0.98): nowhere near softmax. Experiment 03 had no `KERNELBENCH_REL_ERR`, and the 1e-2 `allclose` tolerance passes almost anything for softmax's small outputs |
+| exp03 L1 #23: 12 kernels | relative L2 error > 1e-3 | relative L2 error 0.26 to 14.5 (median about 0.99): nowhere near softmax. Experiment 03 had no `KERNELBENCH_REL_ERR`, and the 1e-2 `allclose` tolerance passes almost anything for softmax's small outputs |
 | exp03 L1 #23: 6.2 | input variant ×3 | after the warp `__shfl_down_sync` reductions, only lane 0 holds the row max and sum, and they're never broadcast. Each lane normalises by its own partial sum, which is about right only when the row is i.i.d. `rand` noise |
 | exp04 L2 #26: 11 of 32 | input variant ×3 | HardSwish computed as `z² · max(0, z+3)/6`, dropping the upper clamp at 6. Wrong for z > 3, which `torch.rand` inputs never reach. All 21 kernels that pass keep `fminf(z+3, 6)` |
 
