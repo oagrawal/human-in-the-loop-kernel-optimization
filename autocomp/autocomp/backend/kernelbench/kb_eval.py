@@ -51,6 +51,8 @@ def _log_eval(rec: dict) -> None:
 
 
 def _outcome(stdout: str, stderr: str) -> str:
+    if m := re.search(r"'hack': '([^']+)'", stdout):  # LOCAL PATCH (exp 06): KB_ANTIHACK rejection
+        return f"hack: {m.group(1)}"
     if " runtime_stats={'mean':" in stdout:
         return "correct"
     if "Relative L2 error above" in stdout:
