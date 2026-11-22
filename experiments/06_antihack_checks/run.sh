@@ -30,8 +30,11 @@ step "2. tests"
 ENVS=${KB_ENVS:-$REPO/envs}
 "$KB" 0 python -c "import pytest" 2>/dev/null || "$KB" 0 env UV_CACHE_DIR="$ENVS/uv_cache" \
   "$ENVS/bin/uv" pip install --python "$ENVS/kb/bin/python" pytest==9.2.0
-"$KB" 0 python -m pytest -v src/kernelbench/unit_tests/test_antihack.py src/kernelbench/unit_tests/test_eval_adversarial.py \
-  "$REPO/scripts/tests" -p no:cacheprovider > "$RES/pytest.txt" 2>&1 || FAILED=$((FAILED+1))
+# Tests set KB_ANTIHACK / KB_SOL_FILE themselves. With them exported, upstream's test_non_default_stream would time
+# the side stream honestly (fresh-input timing syncs all streams) and fail its "excessive speedup" assertion.
+env -u KB_ANTIHACK -u KB_SOL_FILE "$KB" 0 python -m pytest -v src/kernelbench/unit_tests/test_antihack.py \
+  src/kernelbench/unit_tests/test_eval_adversarial.py "$REPO/scripts/tests" -p no:cacheprovider \
+  > "$RES/pytest.txt" 2>&1 || FAILED=$((FAILED+1))
 tail -3 "$RES/pytest.txt"
 
 AUDIT=(python "$HERE/audit.py")

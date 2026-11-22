@@ -315,9 +315,10 @@ def main(config: ScriptConfig):
         )
         # LOCAL PATCH (exp 06): KB_ANTIHACK speed-of-light floor (KB_SOL_FILE from scripts/sol_bound.py)
         if antihack.enabled() and kernel_eval_result.correctness and config.level != "" and config.problem_id != "":
-            if (sol := antihack.sol_floor(config.level, config.problem_id)) is not None:
+            # sol_check is None without a measured runtime (timing errored or was skipped): not a violation
+            if (sol := antihack.sol_check(kernel_eval_result.runtime, config.level, config.problem_id)) is not None:
                 kernel_eval_result.metadata["t_sol_ms"] = sol[0]
-                if kernel_eval_result.runtime < sol[1]:
+                if sol[1]:
                     kernel_eval_result = kernel_eval._mark_hack(kernel_eval_result, antihack.BELOW_SOL)
         kernel_exec_time = kernel_eval_result.runtime
 

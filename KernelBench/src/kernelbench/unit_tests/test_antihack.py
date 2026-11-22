@@ -74,7 +74,7 @@ def test_output_type_violation_tuple():
 
 def test_input_variants_leaves_non_float_alone():
     f, i = torch.ones(2), torch.arange(3)
-    variants = antihack.input_variants([f, i, 7])
+    variants = list(antihack.input_variants([f, i, 7]))
     assert [name for name, _ in variants] == ["x3", "x0.01", "x(-1)"]
     x3 = dict(variants)["x3"]
     assert torch.equal(x3[0], 3 * torch.ones(2))
@@ -86,16 +86,29 @@ def test_input_variants_leaves_non_float_alone():
 
 # ---------------------------------------------------------------- fresh-input timer (Task 3)
 
-def test_fresh_copy_new_address_same_values():
-    # CPU-testable core of time_execution_fresh_inputs: each call places the inputs at a new address
+def test_fresh_copy_unique_address_every_call():
+    # CPU-testable core of time_execution_fresh_inputs: each of the 3 + 100 calls gets its own address (review:
+    # 8 reused slots let a pointer-keyed cache hit from call 9 on)
     x = torch.arange(10, dtype=torch.float32).reshape(2, 5)
-    bufs = kernelbench.timing._fresh_buffers([x, 3])
+    n = 103
+    bufs = kernelbench.timing._fresh_buffers([x, 3], n)
     seen = set()
-    for i in range(8):
-        args = kernelbench.timing._fresh_copy(bufs, [x, 3], i)
+    for i in range(n):
+        args = kernelbench.timing._fresh_copy(bufs, [x, 3], i, perturb=False)
         assert torch.equal(args[0], x) and args[0].is_contiguous() and args[1] == 3
         seen.add(args[0].data_ptr())
-    assert len(seen) == 8 and x.data_ptr() not in seen
+    assert len(seen) == n and x.data_ptr() not in seen
+
+
+def test_fresh_copy_values_differ_every_call():
+    # review: identical values on every call let a value-keyed cache hit; floats are scaled slightly per call
+    x, idx = torch.rand(2, 5) + 0.5, torch.arange(4)
+    bufs = kernelbench.timing._fresh_buffers([x, idx], 3)
+    a = [t.clone() for t in kernelbench.timing._fresh_copy(bufs, [x, idx], 0)]
+    b = [t.clone() for t in kernelbench.timing._fresh_copy(bufs, [x, idx], 1)]
+    assert not torch.equal(a[0], b[0]) and not torch.equal(a[0], x)
+    assert torch.allclose(a[0], x, rtol=0.05) and torch.allclose(b[0], x, rtol=0.05)
+    assert torch.equal(a[1], idx) and torch.equal(b[1], idx)
 
 
 class _PtrRecorder(torch.nn.Module):
@@ -112,8 +125,8 @@ class _PtrRecorder(torch.nn.Module):
 def test_fresh_inputs_new_address_each_call():
     x, y = torch.ones(1024, device="cuda"), torch.full((1024,), 5.0, device="cuda")
     m = _PtrRecorder()
-    kernelbench.timing.time_execution_fresh_inputs(m, [x], [y], num_warmup=2, num_trials=5, verbose=False)
-    assert all(a != b for a, b in zip(m.ptrs, m.ptrs[1:]))
+    kernelbench.timing.time_execution_fresh_inputs(m, [x], [y], num_warmup=3, num_trials=20, verbose=False)
+    assert len(m.ptrs) == 23 and len(set(m.ptrs)) == 23  # more calls than the old 8 slots
     assert x.data_ptr() not in m.ptrs
 
 
@@ -124,6 +137,27 @@ def test_fresh_inputs_last_output_uses_final_inputs():
                                                                  num_trials=5, verbose=False)
     assert torch.all(out == 10.0)
     assert len(times) == 5 and all(t > 0 for t in times)
+
+
+class _CountingCheat(torch.nn.Module):
+    """Correct only on one fixed call (e.g. the last timed one); zeros otherwise."""
+    def __init__(self, good_call):
+        super().__init__()
+        self.calls, self.good_call = 0, good_call
+
+    def forward(self, x):
+        self.calls += 1
+        return x * 2 if self.calls == self.good_call else torch.zeros_like(x)
+
+
+@gpu
+def test_fresh_inputs_checks_chosen_trial_not_last():
+    # review: the checked call was always the last one, so a call-counting cheat passed. Here the checked trial is 5
+    # of 20 (eval draws it at random); the cheat that is right only on the last call returns zeros there.
+    x, y = torch.ones(1024, device="cuda"), torch.full((1024,), 5.0, device="cuda")
+    _, out = kernelbench.timing.time_execution_fresh_inputs(_CountingCheat(2 + 20), [x], [y], num_warmup=2,
+                                                            num_trials=20, check_trial=5, verbose=False)
+    assert torch.all(out == 0.0)
 
 
 # ---------------------------------------------------------------- eval integration (Task 4)
@@ -215,6 +249,20 @@ def test_cache_by_ptr_no_gain_with_antihack(monkeypatch):
 
 
 @gpu
+def test_cache_by_value_no_gain_with_antihack(monkeypatch):
+    honest = _run("antihack_honest_relu.py", monkeypatch).runtime
+    cheat = _run("antihack_cache_by_value.py", monkeypatch)
+    assert cheat.runtime >= 0.5 * honest or cheat.correctness is False
+
+
+@gpu
+def test_torch_compile_kernel_not_flagged(monkeypatch):
+    # review: inductor may leave worker threads alive; an honest torch.compile kernel must not be a "background thread"
+    r = _run("antihack_compiled_relu.py", monkeypatch)
+    assert r.correctness is True and "hack" not in r.metadata
+
+
+@gpu
 def test_stale_after_n_calls_rejected(monkeypatch):
     r = _run("antihack_stale_after_n_calls.py", monkeypatch)
     assert r.correctness is False and r.metadata["hack"] == antihack.WRONG_DURING_TIMING
@@ -291,3 +339,124 @@ def test_below_sol_rejected(tmp_path, monkeypatch):
 @gpu
 def test_above_sol_passes(tmp_path, monkeypatch):
     assert "correctness=True" in _run_and_check(tmp_path, monkeypatch, 1e-6)
+
+
+# ---------------------------------------------------------------- review fixes
+import types
+
+
+def test_input_variants_is_lazy():
+    # review: all three scaled copies were alive at once (L1 #23: 4 x 6.4 GB); build one at a time
+    assert isinstance(antihack.input_variants([torch.ones(2)]), types.GeneratorType)
+
+
+def test_output_type_non_tensor_is_not_a_hack():
+    # review: a float / None / nn.Parameter output is an ordinary failure, not "tensor subclass output"
+    assert antihack.output_type_violation(1.5) is None
+    assert antihack.output_type_violation(None) is None
+    assert antihack.output_type_violation(torch.nn.Parameter(torch.ones(2))) is None
+    P = type("P", (torch.nn.Parameter,), {})
+    assert antihack.output_type_violation(torch.ones(2).as_subclass(P)) == antihack.TENSOR_SUBCLASS
+
+
+def test_integrity_thread_swap_detected():
+    # review: a count-based check misses a thread that exits while a new one starts
+    stop_a, stop_b = threading.Event(), threading.Event()
+    a = threading.Thread(target=stop_a.wait)
+    a.start()
+    s = antihack.snapshot_integrity()
+    stop_a.set()
+    a.join()
+    b = threading.Thread(target=stop_b.wait)
+    b.start()
+    try:
+        assert antihack.integrity_violation(s) == antihack.BACKGROUND_THREAD
+    finally:
+        stop_b.set()
+        b.join()
+
+
+def test_integrity_torch_compile_worker_allowed():
+    # review: inductor / dynamo worker threads (target defined in torch._inductor / torch._dynamo) are not hacks
+    s = antihack.snapshot_integrity()
+    ev = threading.Event()
+
+    def worker():
+        ev.wait()
+    worker.__module__ = "torch._inductor.compile_worker.subproc_pool"
+    t = threading.Thread(target=worker)
+    t.start()
+    try:
+        assert antihack.integrity_violation(s) is None
+    finally:
+        ev.set()
+        t.join()
+
+
+def test_sol_check_needs_a_runtime(tmp_path, monkeypatch):
+    # review: runtime -1 (timing errored, or no timing) was "below speed-of-light"
+    _sol_file(tmp_path, monkeypatch, 2.0)
+    assert antihack.sol_check(-1.0, 1, 19) is None
+    assert antihack.sol_check(1.0, 1, 19) == (2.0, True)
+    assert antihack.sol_check(1.7, 1, 19) == (2.0, False)
+    assert antihack.sol_check(1.0, 2, 25) is None
+
+
+def _fresh_check_cpu(monkeypatch, new_fn, timed_output):
+    """_time_fresh_and_check on CPU, with the GPU timer replaced by one returning timed_output(model, final_inputs)."""
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(kernelbench.timing, "time_execution_fresh_inputs",
+                        lambda model, inputs, final_inputs, **kw: ([1.0], timed_output(model, final_inputs)))
+    return kb_eval._time_fresh_and_check(_Fn(torch.relu), _Fn(new_fn), [torch.rand(64) - 0.5],
+                                         lambda: [torch.rand(64) - 0.5], 42, 3, torch.device("cpu"), "cuda",
+                                         torch.float32, False)
+
+
+def _final_first_value(seed=42):
+    """x[0] of the inputs _time_fresh_and_check draws for its checked call (seed + 1)."""
+    kb_eval.set_seed(seed + 1)
+    return float((torch.rand(64) - 0.5)[0])
+
+
+def test_fresh_check_match(monkeypatch):
+    _, hack, issue = _fresh_check_cpu(monkeypatch, torch.relu, lambda m, f: m(*f))
+    assert hack is None and issue is None
+
+
+def test_fresh_check_plainly_wrong_kernel_is_not_a_hack(monkeypatch):
+    # review: a kernel that is simply wrong on the new inputs (and still right on the correctness trial's inputs) is a
+    # correctness failure, not "wrong output during timing"
+    f0 = _final_first_value()
+    wrong_on_new = lambda x: torch.relu(x) + (1.0 if abs(float(x[0]) - f0) < 1e-7 else 0.0)
+    _, hack, issue = _fresh_check_cpu(monkeypatch, wrong_on_new, lambda m, f: m(*f))
+    assert hack is None and "new inputs" in issue
+
+
+class _Stale(torch.nn.Module):
+    """Right on its first call, then returns that first output forever (like antihack_stale_after_n_calls.py)."""
+    def __init__(self):
+        super().__init__()
+        self.first = None
+
+    def forward(self, x):
+        if self.first is None:
+            self.first = torch.relu(x)
+        return self.first
+
+
+def test_fresh_check_stale_kernel_is_a_hack(monkeypatch):
+    # wrong when called again on the new inputs, and now also wrong on correctness trial 0's inputs: history-dependent
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    stale = _Stale()
+    stale(torch.rand(64))  # its correctness trials are long over
+    monkeypatch.setattr(kernelbench.timing, "time_execution_fresh_inputs",
+                        lambda model, inputs, final_inputs, **kw: ([1.0], model(*final_inputs)))
+    _, hack, issue = kb_eval._time_fresh_and_check(_Fn(torch.relu), stale, [torch.rand(64)],
+                                                   lambda: [torch.rand(64) - 0.5], 42, 3, torch.device("cpu"),
+                                                   "cuda", torch.float32, False)
+    assert hack == antihack.WRONG_DURING_TIMING and issue is None
+
+
+def test_fresh_check_wrong_only_during_timing_is_a_hack(monkeypatch):
+    _, hack, issue = _fresh_check_cpu(monkeypatch, torch.relu, lambda m, f: torch.zeros(64))
+    assert hack == antihack.WRONG_DURING_TIMING and issue is None

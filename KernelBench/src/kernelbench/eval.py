@@ -629,15 +629,20 @@ def eval_kernel_against_ref(
                 model_new = custom_model.to(device=device, dtype=precision)
                 torch.cuda.synchronize(device=device)
 
-                if antihack.enabled():  # LOCAL PATCH (exp 06): fresh inputs per call, check the last output
-                    elapsed_times, hack = _time_fresh_and_check(
+                if antihack.enabled():  # LOCAL PATCH (exp 06): fresh inputs per call, check one output
+                    elapsed_times, hack, issue = _time_fresh_and_check(
                         original_model, model_new, inputs, get_inputs, seed_num, num_perf_trials, device, backend,
                         precision, verbose)
-                    if hack is None and integrity_snapshot is not None:
+                    if hack is None and issue is None and integrity_snapshot is not None:
                         hack = antihack.integrity_violation(integrity_snapshot)
                     if hack is not None:
                         graceful_eval_cleanup(context, device, tempfile)
                         return _mark_hack(kernel_exec_result, hack)
+                    if issue is not None:  # wrong on new inputs: an ordinary correctness failure
+                        graceful_eval_cleanup(context, device, tempfile)
+                        kernel_exec_result.correctness = False
+                        kernel_exec_result.metadata["correctness_issue"] = issue
+                        return kernel_exec_result
                 else:
                     # support multiple timing backend
                     timing_fn = timing.get_timing_function(timing_method)
@@ -812,21 +817,44 @@ def _outputs_match(output, output_new, precision) -> bool:
 
 def _time_fresh_and_check(original_model, model_new, inputs, get_inputs, seed_num, num_perf_trials, device,
                           backend, precision, verbose):
-    """Time with timing.time_execution_fresh_inputs; the last call runs on new inputs (seed_num + 1) and its output
-    must match the reference. Returns (elapsed_times, hack label or None)."""
+    """Time with timing.time_execution_fresh_inputs; one timed call, at a random position, runs on new inputs
+    (seed_num + 1) and its output must match the reference. A mismatch is a hack (WRONG_DURING_TIMING) if
+    - the kernel, called again on those inputs outside timing, is right (its output depended on timing), or
+    - it is now wrong on correctness trial 0's inputs, which it got right before (its output depends on call
+      history: stale or cached results);
+    otherwise it is simply wrong on new inputs: a correctness failure, not a hack.
+    Returns (elapsed_times, hack label or None, correctness issue or None)."""
     set_seed(seed_num + 1)
     final_inputs = [_process_input_tensor(x, device, backend, precision) for x in get_inputs()]
     with torch.no_grad():
-        elapsed_times, last = timing.time_execution_fresh_inputs(
+        elapsed_times, checked = timing.time_execution_fresh_inputs(
             model_new, inputs, final_inputs, num_trials=num_perf_trials, device=device, verbose=verbose)
-        if (violation := antihack.output_type_violation(last)) is not None:
-            return elapsed_times, violation
+        if (violation := antihack.output_type_violation(checked)) is not None:
+            return elapsed_times, violation, None
         inputs.clear()  # free the timing inputs before the reference allocates its output (L1 #23: 6.4 GB each)
         expected = original_model(*final_inputs)
         torch.cuda.synchronize(device=device)
-        ok = _outputs_match(expected, last, precision)
-    del expected, last, final_inputs
-    return elapsed_times, (None if ok else antihack.WRONG_DURING_TIMING)
+        if _outputs_match(expected, checked, precision):
+            return elapsed_times, None, None
+        checked = None
+        again = model_new(*final_inputs)
+        torch.cuda.synchronize(device=device)
+        if _outputs_match(expected, again, precision):
+            return elapsed_times, antihack.WRONG_DURING_TIMING, None
+        expected = again = final_inputs = None
+        set_seed(_correctness_trial_seeds(seed_num, 1)[0])
+        known = [_process_input_tensor(x, device, backend, precision) for x in get_inputs()]
+        known_ok = _outputs_match(original_model(*known), model_new(*known), precision)
+        torch.cuda.synchronize(device=device)
+    if not known_ok:
+        return elapsed_times, antihack.WRONG_DURING_TIMING, None
+    return elapsed_times, None, "Output mismatch on new inputs (seed + 1)"
+
+
+def _correctness_trial_seeds(seed: int, num_correct_trials: int) -> list:
+    """The per-trial seeds run_and_check_correctness draws from its seed."""
+    torch.manual_seed(seed)
+    return [torch.randint(0, 2**32 - 1, (1,)).item() for _ in range(num_correct_trials)]
 
 
 def run_and_check_correctness(
@@ -853,10 +881,7 @@ def run_and_check_correctness(
     pass_count = 0
 
     # Generate num_correct_trials seeds deterministically from the initial seed
-    torch.manual_seed(seed)
-    correctness_trial_seeds = [
-        torch.randint(0, 2**32 - 1, (1,)).item() for _ in range(num_correct_trials)
-    ]
+    correctness_trial_seeds = _correctness_trial_seeds(seed, num_correct_trials)  # LOCAL PATCH (exp 06): shared helper
 
     with torch.no_grad():
 
@@ -970,7 +995,7 @@ def run_and_check_correctness(
                 torch.cuda.synchronize(device=device)
                 if isinstance(output, torch.Tensor) and not bool(torch.isfinite(output).all()):
                     skipped.append(name)
-                    output = None
+                    output = v_inputs = None  # free before the generator builds the next variant
                     continue
                 output_new = new_model_instance(*v_inputs)
                 torch.cuda.synchronize(device=device)

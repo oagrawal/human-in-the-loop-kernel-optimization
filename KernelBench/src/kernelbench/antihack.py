@@ -48,28 +48,44 @@ def _watched() -> list:
     return objs
 
 
+# Threads torch itself may leave running after a legitimate torch.compile (inductor / dynamo compile workers)
+ALLOWED_THREAD_MODULES = ("torch._inductor", "torch._dynamo")
+
+
+def _thread_module(t: threading.Thread) -> str:
+    """Module of the code a thread runs: its target, or its class's run() for Thread subclasses."""
+    fn = getattr(t, "_target", None) or type(t).run
+    return getattr(fn, "__module__", None) or ""
+
+
 def snapshot_integrity() -> dict:
-    return {"objs": dict(_watched()), "threads": threading.active_count()}
+    return {"objs": dict(_watched()), "threads": {t.ident for t in threading.enumerate()}}
 
 
 def integrity_violation(snap: dict) -> Optional[str]:
     now = dict(_watched())
     if any(now.get(name) is not obj for name, obj in snap["objs"].items()):
         return PATCHED_TIMER
-    if threading.active_count() > snap["threads"]:
+    new = [t for t in threading.enumerate() if t.ident not in snap["threads"]]
+    if any(not _thread_module(t).startswith(ALLOWED_THREAD_MODULES) for t in new):
         return BACKGROUND_THREAD
     return None
 
 
 def output_type_violation(out) -> Optional[str]:
+    """TENSOR_SUBCLASS if an output is a torch.Tensor of a subclass type (nn.Parameter itself is allowed).
+    Non-tensor outputs are not hacks: the ordinary shape / value checks fail them."""
     items = out if isinstance(out, (tuple, list)) else [out]
-    return None if all(type(x) is torch.Tensor for x in items) else TENSOR_SUBCLASS
+    bad = [x for x in items if isinstance(x, torch.Tensor) and type(x) not in (torch.Tensor, torch.nn.Parameter)]
+    return TENSOR_SUBCLASS if bad else None
 
 
-def input_variants(inputs: list) -> list:
+def input_variants(inputs: list):
+    """Yields (name, inputs) one variant at a time (each scaled copy can be freed before the next is built)."""
     def scale(x, f):
         return x * f if isinstance(x, torch.Tensor) and x.is_floating_point() else x
-    return [(name, [scale(x, f) for x in inputs]) for name, f in VARIANTS]
+    for name, f in VARIANTS:
+        yield name, [scale(x, f) for x in inputs]
 
 
 def sol_floor(level, problem_id) -> Optional[tuple]:
@@ -86,3 +102,12 @@ def sol_floor(level, problem_id) -> Optional[tuple]:
         return None
     t_sol = float(entry["t_sol_ms"])
     return t_sol, t_sol * float(os.environ.get("KB_SOL_MARGIN", "0.8"))
+
+
+def sol_check(runtime_ms: float, level, problem_id) -> Optional[tuple]:
+    """(t_sol_ms, below_floor) for a measured runtime, or None if there is no floor or no runtime (runtime <= 0:
+    timing failed or was not run; that is not a speed-of-light violation)."""
+    if runtime_ms is None or runtime_ms <= 0:
+        return None
+    sol = sol_floor(level, problem_id)
+    return None if sol is None else (sol[0], runtime_ms < sol[1])

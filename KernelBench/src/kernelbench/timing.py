@@ -4,6 +4,7 @@ import numpy as np
 import time
 from typing import Any, Optional, Union
 import os
+import random  # LOCAL PATCH (exp 06): time_execution_fresh_inputs check trial
 
 
 def measure_ref_program_time(
@@ -290,29 +291,36 @@ def time_execution_with_cuda_event(
 
 
 # LOCAL PATCH (experiment 06, KB_ANTIHACK): timing with fresh inputs. The upstream timers call the kernel 100
-# times on one input set, so a kernel that caches its output by input address (or replays a captured CUDA graph)
-# times ~0 ms. Here every call sees its inputs at a new address (same values, copied outside the timed region),
-# and the last call gets different values (final_inputs) whose output the caller checks against the reference.
-_FRESH_SLOTS, _FRESH_STRIDE = 8, 64  # 8 addresses, 64 elements (256 B for fp32) apart
+# times on one input set, so a kernel that caches its output by input address or value (or replays a captured CUDA
+# graph) times ~0 ms. Here every call (warmup and timed) gets its inputs at its own address, with floating-point
+# values scaled by a different factor 1 + (i + 1) * 2^-12 (copied outside the timed region), so neither the address
+# nor the values repeat. One timed call, at a position the kernel cannot know (check_trial, random by default), runs
+# on different unscaled values (final_inputs) and its output is returned for the caller to check.
+_FRESH_STRIDE = 64  # elements between slots (256 B for fp32: keeps 16-byte alignment for vector loads)
 
 
-def _fresh_buffers(args: list) -> list:
-    """One flat buffer per tensor argument, with room for _FRESH_SLOTS shifted copies (None for non-tensors)."""
-    return [torch.empty(x.numel() + _FRESH_SLOTS * _FRESH_STRIDE, dtype=x.dtype, device=x.device)
+def _fresh_buffers(args: list, n_slots: int) -> list:
+    """One flat buffer per tensor argument with room for n_slots shifted copies (None for non-tensors)."""
+    return [torch.empty(x.numel() + n_slots * _FRESH_STRIDE, dtype=x.dtype, device=x.device)
             if isinstance(x, torch.Tensor) else None for x in args]
 
 
-def _fresh_copy(bufs: list, args: list, i: int) -> list:
-    """Copy args into their buffers at slot i (a new address per slot); non-tensors pass through."""
-    off = ((i % _FRESH_SLOTS) + 1) * _FRESH_STRIDE
+def _fresh_copy(bufs: list, args: list, i: int, perturb: bool = True) -> list:
+    """Copy args into slot i of their buffers (slot i < n_slots: a distinct address per call). With perturb,
+    floating-point tensors are scaled by 1 + (i + 1) * 2^-12; other tensors and non-tensors are unchanged."""
+    off = (i + 1) * _FRESH_STRIDE
+    scale = 1.0 + (i + 1) * 2.0 ** -12
     out = []
     for buf, x in zip(bufs, args):
         if buf is None:
             out.append(x)
+            continue
+        view = buf[off:off + x.numel()].view(x.shape)
+        if perturb and x.is_floating_point():
+            torch.mul(x, scale, out=view)
         else:
-            view = buf[off:off + x.numel()].view(x.shape)
             view.copy_(x)
-            out.append(view)
+        out.append(view)
     return out
 
 
@@ -324,22 +332,28 @@ def time_execution_fresh_inputs(
     num_trials: int = 100,
     device: torch.device = None,
     verbose: bool = False,
+    check_trial: int = None,
 ) -> tuple[list[float], Any]:
     """CUDA-event timing (all streams synchronized before the end event, as cuda_event_sync) where every call gets
-    its inputs at a new address and the last trial runs on final_inputs. Returns (per-trial ms, last output)."""
+    fresh inputs (see above) and timed trial check_trial (default: random) runs on final_inputs (unscaled).
+    Returns (per-trial ms, output of the check trial)."""
     if device is None:
         device = torch.cuda.current_device()
+    if check_trial is None:
+        check_trial = random.SystemRandom().randrange(num_trials)
     with torch.cuda.device(device):
-        bufs = _fresh_buffers(inputs)
+        bufs = _fresh_buffers(inputs, num_warmup + num_trials)
         for i in range(num_warmup):
             model(*_fresh_copy(bufs, inputs, i))
             torch.cuda.synchronize(device=device)
         print(f"[Profiling] Fresh-input timing on {device} {torch.cuda.get_device_name(device)}, "
               f"warm up {num_warmup}, trials {num_trials}")
-        times, out = [], None
+        times, checked = [], None
         for trial in range(num_trials):
-            last = trial == num_trials - 1
-            args = _fresh_copy(bufs, final_inputs if last else inputs, num_warmup + trial)
+            check = trial == check_trial
+            i = num_warmup + trial
+            args = (_fresh_copy(bufs, final_inputs, i, perturb=False) if check
+                    else _fresh_copy(bufs, inputs, i))
             torch.cuda.synchronize(device=device)
             clear_l2_cache(device=device)
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -351,9 +365,10 @@ def time_execution_fresh_inputs(
             times.append(start.elapsed_time(end))
             if verbose:
                 print(f"Trial {trial + 1}: {times[-1]:.3g} ms")
-            if not last:
-                out = None
-    return times, out
+            if check:
+                checked = out
+            out = args = None
+    return times, checked
 
 
 def time_execution_with_do_bench_interface(
