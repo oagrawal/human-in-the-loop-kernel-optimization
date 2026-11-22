@@ -1,0 +1,107 @@
+# Tests for scripts/explain_run.py (cards per kernel change) and autocomp's hw_facts (plan-prompt hardware facts).
+#   python -m pytest scripts/tests/test_explain_run.py -q
+import importlib.util
+import json
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, REPO / path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+ex = _load("explain_run", "scripts/explain_run.py")
+hw = _load("hw_facts", "autocomp/autocomp/agents/cuda/hw_facts.py")
+
+SOL = {"peaks": {"gpu": "NVIDIA A100-PCIE-40GB", "dram_gbps": 1400.0, "fp32_tflops": 19.0, "tf32_tflops": 140.0,
+                 "fp16_tflops": 250.0, "dense_tflops": 250.0},
+       "problems": {"L2_25": {"flops": 1.522e11, "bytes": 5.7e8, "t_sol_ms": 0.61, "bound": "compute"}}}
+
+PRED = "Do X.\n\nPrediction: conv kernel: 13.9 ms -> 4 ms; total 18.5 ms -> 8.6 ms; because the conv is compute-bound"
+
+
+def test_parse_prediction():
+    p = ex.parse_prediction(PRED)
+    assert p["target"] == "conv kernel" and p["to_ms"] == 4.0 and p["total_to"] == 8.6
+    assert "compute-bound" in p["because"]
+    assert ex.parse_prediction("no prediction here") is None
+
+
+def _prof(**ms):
+    return {"total_ms": sum(ms.values()), "kernels": [[k, v, 0] for k, v in ms.items()]}
+
+
+def test_verdicts():
+    p_parent = _prof(conv_kernel=13.9, tanh=0.1)
+    pred = ex.parse_prediction(PRED)
+    v = ex.verdict(18.5, 8.0, "correct (real CUDA)", pred, p_parent, _prof(conv_kernel=4.1, tanh=0.1))
+    assert v[0] == "confirmed"
+    assert ex.verdict(18.5, 18.3, "correct (real CUDA)", pred, p_parent, None)[0] == "refuted"  # within 3%
+    assert ex.verdict(18.5, 20.0, "correct (real CUDA)", None, None, None)[0] == "refuted"
+    assert ex.verdict(18.5, 9.0, "correct (real CUDA)", None, None, None)[0] == "confirmed"  # no named target
+    # faster, but the named target did not get faster: the gain came from elsewhere
+    v = ex.verdict(18.5, 9.0, "correct (real CUDA)", pred, p_parent, _prof(conv_kernel=13.9, tanh=0.01))
+    assert v[0] == "inconclusive"
+    assert ex.verdict(18.5, 9.0, "correct (real CUDA)", pred, p_parent, None)[0] == "inconclusive"  # no profile
+    assert ex.verdict(18.5, None, "build / load failed", pred, None, None) == ("failed", "build / load failed")
+
+
+def test_kernel_deltas_top_changes():
+    d = ex.kernel_deltas(_prof(a=10.0, b=1.0, c=0.5), _prof(a=4.0, b=1.1, d=2.0))
+    assert [x[0] for x in d] == ["a", "d", "c"]
+    assert d[0][1:] == (10.0, 4.0)
+
+
+def _run_dir(tmp_path):
+    nodes = [
+        {"id": "0", "parent": None, "kind": "start", "plan": None, "title": "", "technique": "", "code": "REF",
+         "latency": 18.5, "outcome": "start (PyTorch reference)"},
+        {"id": "1.1", "parent": "0", "kind": "optimize", "plan": PRED, "title": "Tensor-core conv",
+         "technique": "Use tensor cores", "code": "K11", "latency": 8.0, "outcome": "correct (real CUDA)"},
+        {"id": "1.2", "parent": "0", "kind": "optimize", "plan": "Unroll.", "title": "Unroll",
+         "technique": "Loop unrolling", "code": "K12", "latency": None, "outcome": "build / load failed"},
+    ]
+    t = tmp_path / "trace"
+    t.mkdir()
+    (t / "trace.json").write_text(json.dumps({"problem": "Prob(kb-level2, 25)", "best": "1.1", "path": ["0", "1.1"],
+                                              "nodes": nodes}))
+    for i, (code, prof) in enumerate([("REF", _prof(conv_kernel=13.9, tanh=0.1)),
+                                      ("K11", _prof(conv_kernel=4.1, tanh=0.1))]):
+        d = tmp_path / "eval_outputs" / f"profile_x_{i}"
+        d.mkdir(parents=True)
+        (d / "code_0.py").write_text(code)
+        (d / "profile_0.json").write_text(json.dumps(prof))
+    return tmp_path
+
+
+def test_report(tmp_path):
+    md = ex.build_report(str(_run_dir(tmp_path)), SOL)
+    assert "NVIDIA A100-PCIE-40GB" in md and "T_SOL" in md
+    i11, i12 = md.index("### 1.1"), md.index("### 1.2")
+    assert i11 < i12  # best path first
+    card = md[i11:i12]
+    assert "confirmed" in card and "2.31x" in card and "conv_kernel" in card and "13.1x T_SOL" in card
+    assert "failed" in md[i12:]
+
+
+def test_hw_facts_text():
+    s = hw.facts_text(SOL, "L2_25")
+    assert "NVIDIA A100-PCIE-40GB" in s and "1400 GB/s" in s and "250 TFLOP/s" in s and "compute-bound" in s
+    assert "0.61 ms" in s
+    assert hw.facts_text(SOL, "L1_1") == ""  # unknown problem: no block
+    assert hw.sol_multiple(SOL, "L2_25", 6.1) == "10.0x T_SOL"
+
+
+def test_prediction_rule_mentions_format():
+    assert "Prediction:" in hw.PREDICTION_RULE and "->" in hw.PREDICTION_RULE
+
+
+def test_problem_key():
+    class P:
+        prob_type, prob_id = "kb-level2", 25
+    assert hw.problem_key(P()) == "L2_25"
+    assert hw.problem_key(None) == ""

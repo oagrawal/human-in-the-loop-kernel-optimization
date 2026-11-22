@@ -24,6 +24,12 @@ MENU_V3_ADD = ["Change tensor memory layout to the one library kernels are faste
 # LOCAL PATCH: AUTOCOMP_KB_PROFILE=1 (experiment 05) shows the parent's per-op GPU profile (kb_eval.get_hw_feedback)
 # under its latency, and states the latency unit (KernelBench reports ms; upstream's prompt says "seconds").
 KB_PROFILE = os.environ.get("AUTOCOMP_KB_PROFILE") == "1"
+# LOCAL PATCH (explainability): AUTOCOMP_HW_FACTS=<sol.json> adds measured peaks and the problem's speed-of-light time
+# to the plan prompt (and each latency as a multiple of it); AUTOCOMP_PLAN_PREDICTION=1 asks each plan for a checkable
+# Prediction line, which scripts/explain_run.py checks against measurements. See hw_facts.py.
+from autocomp.agents.cuda import hw_facts
+HW_SOL = hw_facts.load_sol()
+PLAN_PREDICTION = os.environ.get("AUTOCOMP_PLAN_PREDICTION") == "1"
 MENU_V2_DROP = ["Use lower precision (e.g. bfloat16, float16, float8_e4m3fn) for computations",
                 "Quantize weights or activations where accuracy permits (e.g. bfloat16)"]
 KB_PREAMBLE = (pathlib.Path(__file__).parent / "prompts" / "kernelbench_preamble.txt").read_text()
@@ -180,8 +186,10 @@ class CudaLLMAgent(LLMAgent):
         while cur_cand is not None:
             # Go up to each parent and append to front of prompt
             if include_score_feedback and (cur_cand.score is not None):
-                if KB_PROFILE:  # LOCAL PATCH: see KB_PROFILE
-                    parents_prompt = (f"The latency of this code was {cur_cand.score} ms.\n"
+                if KB_PROFILE:  # LOCAL PATCH: see KB_PROFILE (and HW_SOL: latency as a multiple of T_SOL)
+                    sol_x = hw_facts.sol_multiple(HW_SOL, hw_facts.problem_key(prob), cur_cand.score) if HW_SOL else ""
+                    parents_prompt = (f"The latency of this code was {cur_cand.score} ms"
+                                      + (f" ({sol_x})" if sol_x else "") + ".\n"
                                       + "".join(l + "\n" for l in (cur_cand.hw_feedback or [])) + parents_prompt)
                 else:
                     parents_prompt = f"The latency of this code was {cur_cand.score} seconds.\n" + parents_prompt
@@ -200,6 +208,8 @@ class CudaLLMAgent(LLMAgent):
         # Initialize the prompt with the parents info
         # prompt_text = tensor_examples.PROMPT()
         prompt_text = parents_prompt
+        if HW_SOL:  # LOCAL PATCH: see HW_SOL
+            prompt_text += "\n" + hw_facts.facts_text(HW_SOL, hw_facts.problem_key(prob))
 
         # Now add the actual planning prompt
         menu_options_text = ""
@@ -220,6 +230,8 @@ Speedup can be increased by using the following optimizations:
 
         prompt_text += "\nMake sure to follow these rules:"
         prompt_text += self._get_prompt_rules(planning=True, coding=False)
+        if PLAN_PREDICTION and not translate:  # LOCAL PATCH: see PLAN_PREDICTION
+            prompt_text += "\n" + hw_facts.PREDICTION_RULE
 
         if prompt_end:
             logger.debug("Appended the following as prompt_end: '%s'", prompt_end)
