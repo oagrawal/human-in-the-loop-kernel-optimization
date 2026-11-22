@@ -276,7 +276,8 @@ def _run_and_check(tmp_path, monkeypatch, t_sol_ms):
     _sol_file(tmp_path, monkeypatch, t_sol_ms)
     env = dict(os.environ, KB_ANTIHACK="1")
     kb = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-    cmd = [sys.executable, "scripts/run_and_check.py", "ref_origin=kernelbench", "level=1", "problem_id=19",
+    cmd = [sys.executable, "scripts/run_and_check.py", "ref_origin=kernelbench", "dataset_src=local", "level=1",
+           "problem_id=19",
            f"kernel_src_path={os.path.join(KERNELS, 'antihack_honest_relu.py')}", "eval_mode=local",
            "gpu_arch=['Ampere']", "measure_reference=False", "timing_method=cuda_event_sync"]
     return subprocess.run(cmd, cwd=kb, env=env, capture_output=True, text=True).stdout
