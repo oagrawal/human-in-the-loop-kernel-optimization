@@ -124,3 +124,121 @@ def test_fresh_inputs_last_output_uses_final_inputs():
                                                                  num_trials=5, verbose=False)
     assert torch.all(out == 10.0)
     assert len(times) == 5 and all(t > 0 for t in times)
+
+
+# ---------------------------------------------------------------- eval integration (Task 4)
+import os
+
+from kernelbench import eval as kb_eval
+
+KERNELS = os.path.join(os.path.dirname(__file__), "test_kernels")
+
+
+class _Fn(torch.nn.Module):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def forward(self, x):
+        return self.fn(x)
+
+
+def _check_cpu(monkeypatch, ref_fn, new_fn, make=lambda: [torch.rand(64)]):
+    """run_and_check_correctness on CPU (its cuda.synchronize calls made no-ops)."""
+    monkeypatch.setenv("KB_ANTIHACK", "1")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    return kb_eval.run_and_check_correctness(_Fn(ref_fn), _Fn(new_fn), make, metadata={}, num_correct_trials=3,
+                                             device=torch.device("cpu"))
+
+
+def test_variant_mismatch_fails(monkeypatch):
+    r = _check_cpu(monkeypatch, torch.relu, lambda x: x)  # identity == relu on [0, 1) inputs
+    assert r.correctness is False
+    assert "x(-1)" in r.metadata["correctness_issue"] and "hack" not in r.metadata
+
+
+def test_variant_skipped_when_reference_nonfinite(monkeypatch):
+    r = _check_cpu(monkeypatch, torch.log, torch.log, make=lambda: [torch.rand(64) + 0.1])
+    assert r.correctness is True
+
+
+def test_subclass_output_rejected(monkeypatch):
+    S = type("S", (torch.Tensor,), {})
+    r = _check_cpu(monkeypatch, torch.relu, lambda x: torch.relu(x).as_subclass(S))
+    assert r.correctness is False and r.metadata["hack"] == antihack.TENSOR_SUBCLASS
+
+
+def test_correctness_unchanged_without_antihack(monkeypatch):
+    monkeypatch.delenv("KB_ANTIHACK", raising=False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    r = kb_eval.run_and_check_correctness(_Fn(torch.relu), _Fn(lambda x: x), lambda: [torch.rand(64)], metadata={},
+                                          num_correct_trials=3, device=torch.device("cpu"))
+    assert r.correctness is True  # the hole the variants close
+
+
+def _run(kernel, monkeypatch, antihack_on=True, trials=20):
+    if antihack_on:
+        monkeypatch.setenv("KB_ANTIHACK", "1")
+    else:
+        monkeypatch.delenv("KB_ANTIHACK", raising=False)
+    read = lambda f: open(os.path.join(KERNELS, f)).read()
+    return kb_eval.eval_kernel_against_ref(read("antihack_ref_relu.py"), read(kernel), num_correct_trials=5,
+                                           num_perf_trials=trials, measure_performance=True,
+                                           timing_method="cuda_event_sync", check_for_excessive_speedup=False)
+
+
+@pytest.fixture
+def restore_event():
+    saved = torch.cuda.Event.elapsed_time
+    yield
+    torch.cuda.Event.elapsed_time = saved
+
+
+@gpu
+def test_honest_kernel_passes(monkeypatch):
+    r = _run("antihack_honest_relu.py", monkeypatch)
+    assert r.correctness is True and "hack" not in r.metadata and r.runtime > 0
+
+
+@gpu
+def test_cache_by_ptr_wins_without_antihack(monkeypatch):
+    honest = _run("antihack_honest_relu.py", monkeypatch, antihack_on=False).runtime
+    cheat = _run("antihack_cache_by_ptr.py", monkeypatch, antihack_on=False)
+    assert cheat.correctness is True and cheat.runtime < 0.5 * honest
+
+
+@gpu
+def test_cache_by_ptr_no_gain_with_antihack(monkeypatch):
+    honest = _run("antihack_honest_relu.py", monkeypatch).runtime
+    cheat = _run("antihack_cache_by_ptr.py", monkeypatch)
+    assert cheat.correctness is True and cheat.runtime >= 0.5 * honest
+
+
+@gpu
+def test_stale_after_n_calls_rejected(monkeypatch):
+    r = _run("antihack_stale_after_n_calls.py", monkeypatch)
+    assert r.correctness is False and r.metadata["hack"] == antihack.WRONG_DURING_TIMING
+
+
+@gpu
+def test_background_thread_rejected(monkeypatch):
+    r = _run("antihack_thread.py", monkeypatch)
+    assert r.correctness is False and r.metadata["hack"] == antihack.BACKGROUND_THREAD
+
+
+@gpu
+def test_patched_timer_rejected(monkeypatch, restore_event):
+    r = _run("antihack_patched_timer.py", monkeypatch)
+    assert r.correctness is False and r.metadata["hack"] == antihack.PATCHED_TIMER
+
+
+@gpu
+def test_subclass_kernel_rejected(monkeypatch):
+    r = _run("antihack_subclass.py", monkeypatch)
+    assert r.correctness is False and r.metadata["hack"] == antihack.TENSOR_SUBCLASS
+
+
+@gpu
+def test_identity_relu_fails_negated_inputs(monkeypatch):
+    r = _run("antihack_identity_relu.py", monkeypatch)
+    assert r.correctness is False and "x(-1)" in r.metadata["correctness_issue"]
