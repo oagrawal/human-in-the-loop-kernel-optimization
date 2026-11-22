@@ -17,7 +17,7 @@ No GPU or LLM is used. `run.sh` reads the committed traces and profiles, and tak
 |---|---|
 | Runs | every AutoComp run with a `trace/`: experiment 03 (L1 #23), 04 (L2 #25, L2 #26), 05 (L2 #25) |
 | Speed of light | `results/sol.json` from experiment 06 |
-| How T_SOL is measured | on TACC, A100-PCIE-40GB: DRAM 1373 GB/s; dense FP32 / TF32 / FP16 18 / 130 / 257 TFLOP/s |
+| How T_SOL is measured | on TACC, A100-PCIE-40GB: DRAM 1378 GB/s; dense FP32 / TF32 / FP16 18.3 / 129 / 254 TFLOP/s (job 3604226) |
 | T_SOL formula | max(FLOPs / dense FP16 peak, bytes / DRAM bandwidth) |
 | Verdict noise band | 3% |
 | Impossible verdict | below 0.8 × T_SOL (same as `KB_SOL_MARGIN`) |
@@ -30,10 +30,10 @@ No GPU or LLM is used. `run.sh` reads the committed traces and profiles, and tak
 
 | Run | Best kernel | % of speed of light | Confirmed | Refuted | Failed | Impossible |
 |---|---|---|---|---|---|---|
-| exp03 L1 #23 | 6.0, 0.00273 ms | **impossible** (floor 7.51 ms) | 3 | 20 | 31 | 6 |
+| exp03 L1 #23 | 6.0, 0.00273 ms | **impossible** (floor 7.48 ms) | 3 | 20 | 31 | 6 |
 | exp04 L2 #25 | 4.2, 19.1 ms | 3% | 3 | 31 | 60 | 0 |
 | exp04 L2 #26 | 8.8, 6.46 ms | 25% (too generous; see limits) | 2 | 30 | 34 | 0 |
-| exp05 L2 #25 | 8.15, 2.76 ms | 21% | 36 | 60 | 12 | 0 |
+| exp05 L2 #25 | 8.15, 2.76 ms | 22% | 36 | 60 | 12 | 0 |
 
 - **exp03 L1 #23 (softmax).** The reported best kernel is 3,400× faster than physically possible. Six kernels are impossible:
   - **6.0, 7.0, 8.1** launch work on their own CUDA streams, and the default `cuda_event` timer doesn't wait for those streams. Experiment 06's static check rejects all three.
