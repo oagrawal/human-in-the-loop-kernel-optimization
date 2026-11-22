@@ -1,0 +1,139 @@
+### Plan: enable cuDNN TF32 Tensor Core convolution
+
+The convolution dominates the runtime, and its profiled kernel is an FP32 `implicit_convolve_sgemm` kernel with almost no tensor-pipe use. Enable cuDNN’s TF32 mode for this existing FP32 convolution. On the A100, this allows cuDNN to use Tensor Cores while retaining FP32 inputs, outputs, and accumulation. The fused channel-min/tanh CUDA kernel remains unchanged and is still called.
+
+This applies only the TF32 convolution optimization; it does not change layouts, block sizes, or the post-processing kernel. TF32 has lower input precision than full FP32, so verify the result against the required tolerance.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_min_tanh_cpp = r"""
+#include <torch/extension.h>
+
+torch::Tensor min_tanh_cuda(torch::Tensor raw, torch::Tensor bias);
+"""
+
+_min_tanh_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+__global__ void min_tanh_kernel(
+    const float* __restrict__ raw,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int64_t total,
+    int channels,
+    int64_t height,
+    int64_t width,
+    int64_t stride_n,
+    int64_t stride_c,
+    int64_t stride_h,
+    int64_t stride_w) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+
+  const int64_t hw = height * width;
+  const int64_t n = idx / hw;
+  const int64_t spatial = idx - n * hw;
+  const int64_t h = spatial / width;
+  const int64_t w = spatial - h * width;
+
+  float minimum = __int_as_float(0x7f800000);
+  bool found_nan = false;
+
+  for (int c = 0; c < channels; ++c) {
+    const int64_t offset =
+        n * stride_n + c * stride_c + h * stride_h + w * stride_w;
+    const float value = raw[offset] + bias[c];
+
+    if (value != value) {
+      if (!found_nan) {
+        minimum = value;
+        found_nan = true;
+      }
+    } else if (!found_nan && value < minimum) {
+      minimum = value;
+    }
+  }
+
+  output[idx] = tanhf(tanhf(minimum));
+}
+
+torch::Tensor min_tanh_cuda(torch::Tensor raw, torch::Tensor bias) {
+  c10::cuda::CUDAGuard device_guard(raw.device());
+
+  const int64_t n = raw.size(0);
+  const int channels = static_cast<int>(raw.size(1));
+  const int64_t height = raw.size(2);
+  const int64_t width = raw.size(3);
+  const int64_t total = n * height * width;
+
+  auto output = torch::empty({n, 1, height, width}, raw.options());
+
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>((total + threads - 1) / threads);
+
+  min_tanh_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      raw.data_ptr<float>(),
+      bias.data_ptr<float>(),
+      output.data_ptr<float>(),
+      total,
+      channels,
+      height,
+      width,
+      raw.stride(0),
+      raw.stride(1),
+      raw.stride(2),
+      raw.stride(3));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  return output;
+}
+"""
+
+_min_tanh_extension = load_inline(
+    name="fused_channel_min_double_tanh_tf32",
+    cpp_sources=[_min_tanh_cpp],
+    cuda_sources=[_min_tanh_cuda],
+    functions=["min_tanh_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """Convolution followed by channel-wise minimum and two tanh activations."""
+
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+        # Permit cuDNN to use A100 TF32 Tensor Cores for FP32 convolutions.
+        torch.backends.cudnn.allow_tf32 = True
+
+    def forward(self, x):
+        raw = F.conv2d(
+            x,
+            self.conv.weight,
+            bias=None,
+            stride=self.conv.stride,
+            padding=self.conv.padding,
+            dilation=self.conv.dilation,
+            groups=self.conv.groups,
+        )
+        return _min_tanh_extension.min_tanh_cuda(raw, self.conv.bias)
+```
+
+Prediction: cuDNN convolution: 25.31 ms -> 3.5 ms; total 17.5 ms -> 4.7 ms; because TF32 Tensor Cores accelerate the FP32 convolution that dominates the runtime

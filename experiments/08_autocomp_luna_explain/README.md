@@ -4,7 +4,7 @@
 - Can a cheap model (GPT-6 Luna, about 20× cheaper than GPT-6.2 Sol) find fast L2 #25 kernels under experiment 06's anti-hack checks?
 - When every plan must state a checkable prediction, and the planner sees measured hardware facts and Nsight Compute counters, how often is the prediction right?
 
-**Status:** prepared, not run.
+**Status:** done (TACC job 3604659, 2026-11-22, 1 h 43 min, exit 0).
 
 ## Settings
 
@@ -34,4 +34,40 @@ NO_VLLM=1 TIME=6:00:00 NAME=exp08 tacc/submit.sh experiments/08_autocomp_luna_ex
 
 ## Results
 
-*Pending.*
+Outputs are in `results/L2_25/` (everything except build caches): `final_check.txt`, `explain.md`, `trace/`, `generations.jsonl`, `eval_log.jsonl`, `eval_outputs/`.
+
+**Speed.** The final check is a fresh eval of the best kernel, with eager and `torch.compile` timed on the same GPU:
+
+| | Latency | Best kernel's speedup |
+|---|---|---|
+| Best kernel (7.5) | 7.91 ms | |
+| PyTorch eager | 13.0 ms | 1.64× |
+| `torch.compile` | 9.72 ms | 1.23× |
+| Speed of light (T_SOL) | 0.599 ms | the kernel is at 8% of it |
+
+- The trace reports 2.66× against the search's own reference eval, 20.8 ms. The final check's eager time is 13.0 ms instead. The likely cause (not verified): the kernel sets `torch.backends.cudnn.benchmark = True` for the whole process, and the final check times the reference in the same process afterwards, so the reference gets autotuned cuDNN too. **Quote 1.64× / 1.23×, not 2.66×.**
+- How the best kernel gets there (`trace/trace.md`):
+  1. Fuse the bias, channel minimum and two tanh into one kernel: 20.8 → 17.1 ms.
+  2. Turn on cuDNN autotuning, which picks a TF32 tensor-core convolution: 9.32 ms. This is the biggest step, but it is a setting, not new CUDA.
+  3. Keep the convolution output channels-last, which removes cuDNN's layout conversion: 8.26 ms.
+  4. Vectorized loads: 8.00 ms.
+  5. Stop scanning a pixel's channels early once the minimum is ≤ −8: 7.83 ms. This is exact in fp32, since tanh(tanh(x)) = −0.7615941 for x ≤ −8.
+- Experiment 05 (GPT-6.2 Sol) reached 3.15 ms, but on the faster 80GB card, so the two times aren't directly comparable.
+
+**Anti-hack checks.**
+- 112 kernels were generated: 70 correct real CUDA, 26 wrong output or runtime error, 16 failed to build.
+- No kernel was rejected as a hack.
+- I read the best kernels myself: the convolution is cuDNN's own (`F.conv2d`), plus one fused CUDA kernel. No skipped work, no other streams, no caching.
+- The static check warns, without rejecting, about `F.conv2d` and `nn.Conv2d`, as it did for experiment 05.
+
+**Cost.** $0.53 for 224 LLM requests (budget $3). Experiment 05 cost $19.61 for the same search with Sol, about 37× more.
+
+**Predictions (`explain.md`).**
+- 96 of 112 plans ended with a `Prediction:` line.
+- Verdicts over all 112 changes: confirmed 11, refuted 55, inconclusive 4, failed 42, impossible 0.
+- Of the 70 changes that produced a correct kernel, 11 (16%) were confirmed: faster, and the named target kernel got faster. Experiment 07's retro-reports, on runs without the prediction rule, confirmed 14%.
+- The 4 "inconclusive" changes all got faster, but the target couldn't be checked:
+  - two targets were fused away or replaced, so they no longer appear in the new profile;
+  - one names a PyTorch op (`aten::cudnn_convolution`) rather than a GPU kernel;
+  - one has no profile of both kernels.
+- Predicted totals are often optimistic. For example, 3.7 predicted 20.9 → 12.1 ms and got 17.1 → 9.32 ms; 5.12 predicted 9.32 → 5.5 ms and got 8.26 ms.
