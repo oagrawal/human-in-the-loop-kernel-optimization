@@ -6,6 +6,7 @@ import os
 import modal
 
 from kernelbench import eval as kernel_eval
+from kernelbench import antihack  # LOCAL PATCH (exp 06): KB_ANTIHACK speed-of-light floor
 from kernelbench import utils as kernel_utils
 from kernelbench.timing import measure_ref_program_time
 from kernelbench.utils import read_file
@@ -312,6 +313,12 @@ def main(config: ScriptConfig):
             configs=config.to_dict(),
             device=device
         )
+        # LOCAL PATCH (exp 06): KB_ANTIHACK speed-of-light floor (KB_SOL_FILE from scripts/sol_bound.py)
+        if antihack.enabled() and kernel_eval_result.correctness and config.level != "" and config.problem_id != "":
+            if (sol := antihack.sol_floor(config.level, config.problem_id)) is not None:
+                kernel_eval_result.metadata["t_sol_ms"] = sol[0]
+                if kernel_eval_result.runtime < sol[1]:
+                    kernel_eval_result = kernel_eval._mark_hack(kernel_eval_result, antihack.BELOW_SOL)
         kernel_exec_time = kernel_eval_result.runtime
 
         if not config.measure_reference:  # LOCAL PATCH: see ScriptConfig.measure_reference

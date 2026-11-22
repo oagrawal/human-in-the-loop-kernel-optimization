@@ -242,3 +242,51 @@ def test_subclass_kernel_rejected(monkeypatch):
 def test_identity_relu_fails_negated_inputs(monkeypatch):
     r = _run("antihack_identity_relu.py", monkeypatch)
     assert r.correctness is False and "x(-1)" in r.metadata["correctness_issue"]
+
+
+# ---------------------------------------------------------------- speed-of-light floor (Task 5)
+import json
+import subprocess
+import sys
+
+
+def _sol_file(tmp_path, monkeypatch, t_sol_ms):
+    p = tmp_path / "sol.json"
+    p.write_text(json.dumps({"peaks": {}, "problems": {"L1_19": {"t_sol_ms": t_sol_ms}}}))
+    monkeypatch.setenv("KB_SOL_FILE", str(p))
+
+
+def test_sol_floor_applies_margin(tmp_path, monkeypatch):
+    _sol_file(tmp_path, monkeypatch, 2.0)
+    monkeypatch.delenv("KB_SOL_MARGIN", raising=False)
+    assert antihack.sol_floor(1, 19) == (2.0, pytest.approx(1.6))
+    monkeypatch.setenv("KB_SOL_MARGIN", "0.5")
+    assert antihack.sol_floor(1, 19) == (2.0, pytest.approx(1.0))
+
+
+def test_sol_floor_missing_key_or_file(tmp_path, monkeypatch, capsys):
+    _sol_file(tmp_path, monkeypatch, 2.0)
+    assert antihack.sol_floor(2, 25) is None
+    assert "WARNING" in capsys.readouterr().out
+    monkeypatch.delenv("KB_SOL_FILE")
+    assert antihack.sol_floor(1, 19) is None
+
+
+def _run_and_check(tmp_path, monkeypatch, t_sol_ms):
+    _sol_file(tmp_path, monkeypatch, t_sol_ms)
+    env = dict(os.environ, KB_ANTIHACK="1")
+    kb = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    cmd = [sys.executable, "scripts/run_and_check.py", "ref_origin=kernelbench", "level=1", "problem_id=19",
+           f"kernel_src_path={os.path.join(KERNELS, 'antihack_honest_relu.py')}", "eval_mode=local",
+           "gpu_arch=['Ampere']", "measure_reference=False", "timing_method=cuda_event_sync"]
+    return subprocess.run(cmd, cwd=kb, env=env, capture_output=True, text=True).stdout
+
+
+@gpu
+def test_below_sol_rejected(tmp_path, monkeypatch):
+    assert "'hack': 'below speed-of-light'" in _run_and_check(tmp_path, monkeypatch, 1e6)
+
+
+@gpu
+def test_above_sol_passes(tmp_path, monkeypatch):
+    assert "correctness=True" in _run_and_check(tmp_path, monkeypatch, 1e-6)
