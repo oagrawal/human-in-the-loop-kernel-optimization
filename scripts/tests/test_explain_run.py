@@ -105,3 +105,15 @@ def test_problem_key():
         prob_type, prob_id = "kb-level2", 25
     assert hw.problem_key(P()) == "L2_25"
     assert hw.problem_key(None) == ""
+
+
+def test_below_speed_of_light_is_impossible(tmp_path):
+    # exp03 L1 #23 kernel 6.0 "ran" at 0.00273 ms against T_SOL 9.38 ms (its timing missed work on other streams)
+    run = _run_dir(tmp_path)
+    t = json.loads((run / "trace" / "trace.json").read_text())
+    t["nodes"][1]["latency"] = 0.0003
+    (run / "trace" / "trace.json").write_text(json.dumps(t))
+    md = ex.build_report(str(run), SOL)
+    head, card = md[:md.index("## Changes")], md[md.index("### 1.1"):md.index("### 1.2")]
+    assert "% of speed of light" not in head and "below the speed-of-light floor" in head
+    assert "**Verdict: impossible.**" in card and "timing" in card

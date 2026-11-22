@@ -16,6 +16,7 @@ Each card:
   - refuted, if it isn't more than 3% faster;
   - confirmed, if it's faster and the named target got faster (or nothing was named);
   - inconclusive, if it's faster but the target didn't get faster, or there's no profile to check.
+  - impossible, if it is correct but measured below 0.8 x T_SOL (the timing missed work or was faked).
 
 Stdlib only. Design: docs/superpowers/specs/2026-11-22-explainability-design.md
 """
@@ -80,6 +81,13 @@ def _target_ms(prof, target):
     return sum(hit) if hit else None
 
 
+SOL_MARGIN = 0.8  # same default as KB_SOL_MARGIN: below 0.8 x T_SOL a latency cannot be real
+
+
+def _below_sol(entry, ms):
+    return bool(entry and ms and ms < SOL_MARGIN * entry["t_sol_ms"])
+
+
 def verdict(parent_ms, child_ms, outcome, pred, prof_parent, prof_child):
     if not outcome.startswith("correct"):
         return "failed", outcome
@@ -126,7 +134,11 @@ def build_report(run_dir, sol=None):
               f"Speed of light: T_SOL = {entry['t_sol_ms']:.3g} ms ({entry['flops'] / 1e9:.1f} GFLOP, "
               f"{entry['bytes'] / 1e6:.0f} MB, {entry['bound']}-bound).", ""]
         best = nodes.get(d.get("best"))
-        if best and best.get("latency"):
+        if _below_sol(entry, best and best.get("latency")):
+            L += [f"Best kernel {best['id']}: {best['latency']:.3g} ms is below the speed-of-light floor "
+                  f"({SOL_MARGIN} x T_SOL = {SOL_MARGIN * entry['t_sol_ms']:.3g} ms): that measurement cannot be real "
+                  f"(likely a timing hack), so this run has no trustworthy best kernel.", ""]
+        elif best and best.get("latency"):
             L += [f"Best kernel {best['id']}: {best['latency']:.3g} ms = "
                   f"{100 * entry['t_sol_ms'] / best['latency']:.0f}% of speed of light.", ""]
     else:
@@ -142,6 +154,10 @@ def build_report(run_dir, sol=None):
         pred = parse_prediction(n.get("plan"))
         pp, pc = prof_of(par), prof_of(n)
         v, why = verdict(par and par.get("latency"), n.get("latency"), n["outcome"], pred, pp, pc)
+        if n["outcome"].startswith("correct") and _below_sol(entry, n.get("latency")):
+            v, why = "impossible", (f"measured {n['latency']:.3g} ms, below the speed-of-light floor "
+                                    f"({SOL_MARGIN} x T_SOL = {SOL_MARGIN * entry['t_sol_ms']:.3g} ms): the timing "
+                                    f"missed work or was faked, so the speedup is not real")
         counts[v] = counts.get(v, 0) + 1
         C = [f"### {i}: {n.get('title') or '(untitled)'}" + (" (best path)" if i in path else ""), "",
              f"**Claim.** {n.get('technique') or '(unlabeled)'}."
