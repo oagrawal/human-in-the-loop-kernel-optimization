@@ -3,7 +3,7 @@
 #   ncu --profile-from-start off --csv --page raw --metrics <METRICS> python kb_ncu.py <ref_file.py> <solution.py>
 # This file's main() runs 3 warm-up calls, then exactly one call between torch.cuda.profiler.start() / stop(), so
 # ncu profiles that call's kernels only. parse_csv() / feedback_lines() turn ncu's CSV into the plan prompt's lines.
-# ncu locks clocks to base for replay, so its times are longer than normal runs; the percentages are what matter.
+# Clocks are left alone (--clock-control none), so times are comparable to normal runs on that GPU.
 # Stdlib only at import (scripts/tests/test_kb_ncu.py loads it without torch).
 import csv
 import io
@@ -22,6 +22,8 @@ FIELDS = {  # parsed field -> ncu metric
 }
 METRICS = ",".join(FIELDS.values())
 TOP = 4
+_MS_PER = {"ns": 1e-6, "nsecond": 1e-6, "us": 1e-3, "usecond": 1e-3, "ms": 1.0, "msecond": 1.0, "s": 1e3,
+           "second": 1e3}
 
 
 def _num(s):
@@ -34,19 +36,24 @@ def _num(s):
 
 def parse_csv(text: str) -> list:
     """[{name, ms, dram_pct, ...}] per profiled kernel launch, longest first. ncu's raw CSV: '==PROF==' lines, a
-    header row starting with "ID", a units row, then one row per kernel launch."""
+    header row starting with "ID", a units row, then one row per kernel launch. The program's own stdout (e.g.
+    load_inline build messages) may come first. Truncated rows are skipped; unknown time units give ms None."""
     rows = [r for r in csv.reader(io.StringIO(text)) if r and not r[0].startswith("==")]
-    if len(rows) < 3 or rows[0][0] != "ID":
+    start = next((i for i, r in enumerate(rows) if r[0] == "ID" and "Kernel Name" in r), None)
+    if start is None or len(rows) < start + 3:
         return []
-    head, units = rows[0], rows[1]
+    head, units = rows[start], rows[start + 1]
     col = {c: i for i, c in enumerate(head)}
     out = []
-    for r in rows[2:]:
+    for r in rows[start + 2:]:
+        if len(r) != len(head):
+            continue
         k = {"name": r[col["Kernel Name"]]}
         for f, m in FIELDS.items():
             v = _num(r[col[m]]) if m in col else None
             if v is not None and f == "ms":
-                v = v * {"ns": 1e-6, "us": 1e-3, "usecond": 1e-3, "ms": 1.0, "msecond": 1.0}.get(units[col[m]], 1e-6)
+                per = _MS_PER.get(units[col[m]] if col[m] < len(units) else "")
+                v = None if per is None else v * per
             if v is not None and f == "regs":
                 v = int(v)
             k[f] = v
@@ -62,18 +69,19 @@ def _pct(v):
 def feedback_lines(kernels: list, top: int = TOP) -> list:
     if not kernels:
         return []
-    fb = ["Nsight Compute counters for one forward call (achieved, as % of this GPU's peak; times are at locked "
-          "base clocks):"]
+    fb = ["Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):"]
     for k in kernels[:top]:
         name = k["name"] if len(k["name"]) <= 90 else k["name"][:87] + "..."
-        fb.append(f"{name}: {k['ms']:.2f} ms, DRAM {_pct(k['dram_pct'])} of peak, SM {_pct(k['sm_pct'])}, "
+        ms = "?" if k["ms"] is None else f"{k['ms']:.2f}"
+        fb.append(f"{name}: {ms} ms, DRAM {_pct(k['dram_pct'])} of peak, SM {_pct(k['sm_pct'])}, "
                   f"occupancy {_pct(k['occupancy_pct'])}, tensor pipe {_pct(k['tensor_pct'])}, "
                   f"L1 hit {_pct(k['l1_hit_pct'])}, L2 hit {_pct(k['l2_hit_pct'])}, {k['regs']} registers/thread")
     return fb
 
 
 def command(ncu_bin: str, python: str, ref_path: str, sol_path: str) -> list:
-    return [ncu_bin, "--profile-from-start", "off", "--csv", "--page", "raw", "--metrics", METRICS,
+    # --clock-control none: ncu's default locks the GPU to base clocks, which would slow anyone else sharing it
+    return [ncu_bin, "--profile-from-start", "off", "--clock-control", "none", "--csv", "--page", "raw", "--metrics", METRICS,
             python, __file__, ref_path, sol_path]
 
 

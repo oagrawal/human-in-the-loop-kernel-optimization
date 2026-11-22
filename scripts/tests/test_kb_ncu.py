@@ -43,3 +43,34 @@ def test_command_profiles_one_call_only():
     assert cmd[0] == "ncu" and "--profile-from-start" in cmd and cmd[cmd.index("--profile-from-start") + 1] == "off"
     assert cmd[cmd.index("--metrics") + 1] == ncu.METRICS and cmd[-4:-2] == ["/env/python", ncu.__file__]
     assert cmd[-2:] == ["ref.py", "sol.py"] and "--csv" in cmd
+
+
+def test_parse_after_program_output():
+    # review: load_inline(verbose=True) / print() output comes before ncu's CSV on stdout
+    noisy = "Using /tmp as PyTorch extensions root...\nLoading extension module softmax_custom...\n" + CSV
+    assert len(ncu.parse_csv(noisy)) == 2
+
+
+def test_parse_skips_truncated_rows_and_missing_time():
+    lines = CSV.splitlines()
+    head = [l for l in lines if l.startswith('"ID"')][0]
+    cols = head.split('","')
+    t = cols.index("gpu__time_duration.sum")
+    rows = ncu.parse_csv(CSV.replace('"4490880"', '"n/a"') + '\n"2","123"')  # last row truncated (ncu timeout)
+    assert len(rows) == 2 and any(k["ms"] is None for k in rows)
+    assert all("?" in l or "ms" in l for l in ncu.feedback_lines(rows)[1:])  # no crash on ms=None
+    assert t > 0
+
+
+def test_unknown_time_unit_is_none_and_seconds_convert():
+    sec = CSV.replace('"ns"', '"second"')
+    ks = {k["name"].split("(")[0]: k for k in ncu.parse_csv(sec)}
+    assert all(k["ms"] is not None for k in ks.values())
+    odd = ncu.parse_csv(CSV.replace('"ns"', '"fortnight"'))
+    assert all(k["ms"] is None for k in odd)
+
+
+def test_command_leaves_clocks_alone():
+    # review: ncu's default --clock-control base locks clocks for everyone on a shared GPU
+    cmd = ncu.command("ncu", "py", "r.py", "s.py")
+    assert cmd[cmd.index("--clock-control") + 1] == "none"

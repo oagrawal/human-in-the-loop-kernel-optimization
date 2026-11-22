@@ -134,3 +134,56 @@ def test_kernel_deltas_ties_in_name_order():
     # equal changes came out in set order, so regenerated reports differed from run to run
     rows = ex.kernel_deltas(_prof(**{f"k{i}": 0.01 for i in range(8)}), _prof(), top=8)
     assert [r[0] for r in rows] == [f"k{i}" for i in range(8)]
+
+
+def test_prediction_with_cpp_target_and_us():
+    p = ex.parse_prediction("Prediction: <unnamed>::screen_and_refine<0>: 2.6 ms -> 1.5 ms; total 2.8 ms -> 1.7 ms; "
+                            "because fewer passes")
+    assert p["target"] == "<unnamed>::screen_and_refine<0>" and p["from_ms"] == 2.6 and p["total_to"] == 1.7
+    q = ex.parse_prediction("Prediction: pack kernel: 120 us -> 40 us; because coalesced")
+    assert abs(q["from_ms"] - 0.12) < 1e-9 and abs(q["to_ms"] - 0.04) < 1e-9
+
+
+def test_unparsed_prediction_is_not_confirmed():
+    p = ex.parse_prediction("Plan.\nPrediction: it will be much faster")
+    assert p == {"unparsed": True}
+    v, why = ex.verdict(10.0, 5.0, "correct (real CUDA)", p, None, None)
+    assert v == "inconclusive" and "could not be parsed" in why
+
+
+def test_vanished_target_is_not_reported_as_zero():
+    pred = ex.parse_prediction(PRED)
+    v, why = ex.verdict(18.5, 8.0, "correct (real CUDA)", pred, _prof(conv_kernel=13.9), _prof(fused=7.9))
+    assert v == "inconclusive" and "0.00" not in why and "no longer" in why
+
+
+def test_unknown_parent_latency_is_inconclusive():
+    v, why = ex.verdict(None, 5.0, "correct (real CUDA)", None, None, None)
+    assert v == "inconclusive" and "parent" in why
+
+
+def test_bad_ncu_csv_does_not_break_report(tmp_path):
+    run = _run_dir(tmp_path)
+    for d in (run / "eval_outputs").iterdir():
+        (d / "ncu_0.csv").write_text('"ID","Kernel Name"\n"",""\n"0"')
+    assert "### 1.1" in ex.build_report(str(run), SOL)
+
+
+def test_total_zero_shown():
+    run = _run_dir(tmp_path := Path(__import__("tempfile").mkdtemp()))
+    t = json.loads((run / "trace" / "trace.json").read_text())
+    t["nodes"][1]["plan"] = "Prediction: conv: 1 ms -> 0.5 ms; total 0 ms -> 0 ms; because x"
+    (run / "trace" / "trace.json").write_text(json.dumps(t))
+    assert "total 0 -> 0 ms" in ex.build_report(str(run), SOL)
+
+
+def test_cli_flag_without_value_prints_usage(capsys):
+    import pytest
+    with pytest.raises(SystemExit) as e:
+        ex.main(["somerun", "--sol"])
+    assert "usage" in str(e.value).lower() or "explain_run" in str(e.value)
+
+
+def test_facts_text_mentions_multiples_only_when_given():
+    assert "multiples of T_SOL" in hw.facts_text(SOL, "L2_25", multiples=True)
+    assert "multiples of T_SOL" not in hw.facts_text(SOL, "L2_25", multiples=False)

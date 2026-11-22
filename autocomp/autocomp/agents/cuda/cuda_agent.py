@@ -186,7 +186,7 @@ class CudaLLMAgent(LLMAgent):
         while cur_cand is not None:
             # Go up to each parent and append to front of prompt
             if include_score_feedback and (cur_cand.score is not None):
-                if KB_PROFILE:  # LOCAL PATCH: see KB_PROFILE (and HW_SOL: latency as a multiple of T_SOL)
+                if KB_PROFILE or HW_SOL:  # LOCAL PATCH: see KB_PROFILE (and HW_SOL: ms, as a multiple of T_SOL)
                     sol_x = hw_facts.sol_multiple(HW_SOL, hw_facts.problem_key(prob), cur_cand.score) if HW_SOL else ""
                     parents_prompt = (f"The latency of this code was {cur_cand.score} ms"
                                       + (f" ({sol_x})" if sol_x else "") + ".\n"
@@ -209,7 +209,7 @@ class CudaLLMAgent(LLMAgent):
         # prompt_text = tensor_examples.PROMPT()
         prompt_text = parents_prompt
         if HW_SOL:  # LOCAL PATCH: see HW_SOL
-            prompt_text += "\n" + hw_facts.facts_text(HW_SOL, hw_facts.problem_key(prob))
+            prompt_text += "\n" + hw_facts.facts_text(HW_SOL, hw_facts.problem_key(prob), multiples=include_score_feedback)
 
         # Now add the actual planning prompt
         menu_options_text = ""

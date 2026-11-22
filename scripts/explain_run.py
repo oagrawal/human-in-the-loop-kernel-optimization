@@ -44,21 +44,23 @@ trace = _load("autocomp_trace", "scripts/autocomp_trace.py")
 hw = _load("hw_facts", "autocomp/autocomp/agents/cuda/hw_facts.py")
 ncu = _load("kb_ncu", "autocomp/autocomp/backend/kernelbench/kb_ncu.py")
 
-_NUM = r"~?([\d.]+)\s*ms"
-_PRED = re.compile(r"Prediction:\s*(?P<target>[^:\n]+?)\s*:\s*" + _NUM + r"\s*(?:->|→)\s*" + _NUM +
+_NUM = r"~?([\d.]+)\s*(ms|us|µs)"
+# The target may contain ':' itself (C++ names like <unnamed>::kernel): it ends at the ':' before the first time.
+_PRED = re.compile(r"Prediction:\s*(?P<target>[^\n]+?)\s*:\s*" + _NUM + r"\s*(?:->|→)\s*" + _NUM +
                    r"(?:\s*;\s*total\s*" + _NUM + r"\s*(?:->|→)\s*" + _NUM + r")?(?:\s*;\s*because\s*(?P<because>[^\n]*))?",
                    re.I)
 _STOP = {"kernel", "kernels", "the", "op", "ops", "and", "of", "custom", "cuda", "time", "launch"}
 
 
 def parse_prediction(plan):
+    """None if the plan has no Prediction line; {"unparsed": True} if it has one in a form this can't read."""
     m = _PRED.search(plan or "")
     if not m:
-        return None
-    g = m.groups()
-    f = lambda v: float(v) if v else None
-    return {"target": m.group("target").strip().strip("`*"), "from_ms": f(g[1]), "to_ms": f(g[2]),
-            "total_from": f(g[3]), "total_to": f(g[4]), "because": (m.group("because") or "").strip()}
+        return {"unparsed": True} if re.search(r"Prediction:", plan or "", re.I) else None
+    g = m.groups()  # target, (value, unit) x 4, because
+    f = lambda v, u: None if v is None else float(v) * (1e-3 if u in ("us", "µs") else 1.0)
+    return {"target": m.group("target").strip().strip("`*"), "from_ms": f(g[1], g[2]), "to_ms": f(g[3], g[4]),
+            "total_from": f(g[5], g[6]), "total_to": f(g[7], g[8]), "because": (m.group("because") or "").strip()}
 
 
 def _kernels(prof):
@@ -93,8 +95,12 @@ def _below_sol(entry, ms):
 def verdict(parent_ms, child_ms, outcome, pred, prof_parent, prof_child):
     if not outcome.startswith("correct"):
         return "failed", outcome
-    if not parent_ms or not child_ms or child_ms >= parent_ms * (1 - NOISE):
+    if not parent_ms or not child_ms:
+        return "inconclusive", "no measured latency for the parent or the child to compare"
+    if child_ms >= parent_ms * (1 - NOISE):
         return "refuted", "not faster than its parent (beyond the 3% noise band)"
+    if pred and pred.get("unparsed"):
+        return "inconclusive", "faster, but the plan's Prediction line could not be parsed, so it was not checked"
     if not pred:
         return "confirmed", "faster than its parent (the plan named no target to check)"
     if not prof_parent or not prof_child:
@@ -102,9 +108,12 @@ def verdict(parent_ms, child_ms, outcome, pred, prof_parent, prof_child):
     tp, tc = _target_ms(prof_parent, pred["target"]), _target_ms(prof_child, pred["target"])
     if tp is None:
         return "inconclusive", f"faster, but no profiled kernel matches the target '{pred['target']}'"
-    if tc is not None and tc < tp * (1 - NOISE):
+    if tc is None:
+        return "inconclusive", (f"faster, but the predicted target ({tp:.2f} ms) no longer appears in the profile "
+                                f"(fused or replaced), so whether it got faster can't be told")
+    if tc < tp * (1 - NOISE):
         return "confirmed", f"faster, and the predicted target got faster ({tp:.2f} -> {tc:.2f} ms)"
-    return "inconclusive", f"faster, but the predicted target did not get faster ({tp:.2f} -> {tc or 0:.2f} ms)"
+    return "inconclusive", f"faster, but the predicted target did not get faster ({tp:.2f} -> {tc:.2f} ms)"
 
 
 def _profiles(run_dir):
@@ -115,7 +124,10 @@ def _profiles(run_dir):
             p = json.load(open(prof, encoding="utf-8"))
             n = os.path.join(d, "ncu_0.csv")  # AUTOCOMP_KB_NCU=1
             if os.path.exists(n):
-                p["ncu"] = ncu.parse_csv(open(n, encoding="utf-8", errors="replace").read())
+                try:
+                    p["ncu"] = ncu.parse_csv(open(n, encoding="utf-8", errors="replace").read())
+                except Exception as e:  # one bad CSV must not stop the whole report
+                    print(f"warning: unreadable {n}: {e!r}", file=sys.stderr)
             found[trace.norm(trace.read(code))] = p
     return found
 
@@ -167,8 +179,10 @@ def build_report(run_dir, sol=None):
         counts[v] = counts.get(v, 0) + 1
         C = [f"### {i}: {n.get('title') or '(untitled)'}" + (" (best path)" if i in path else ""), "",
              f"**Claim.** {n.get('technique') or '(unlabeled)'}."
-             + (f" Prediction: {pred['target']}: {pred['from_ms']} -> {pred['to_ms']} ms"
-                + (f"; total {pred['total_from']} -> {pred['total_to']} ms" if pred["total_to"] else "")
+             + (" (The plan's Prediction line is not in the expected format.)" if pred and pred.get("unparsed") else
+                f" Prediction: {pred['target']}: {pred['from_ms']:.3g} -> {pred['to_ms']:.3g} ms"
+                + (f"; total {pred['total_from']:.3g} -> {pred['total_to']:.3g} ms"
+                   if pred["total_to"] is not None else "")
                 + (f"; because {pred['because']}" if pred["because"] else "") + "." if pred else
                 " (No Prediction line in the plan.)"), ""]
         ev = []
@@ -193,8 +207,15 @@ def main(argv):
     if not argv or argv[0].startswith("-"):
         sys.exit(__doc__)
     run_dir = argv[0]
-    sol = json.load(open(argv[argv.index("--sol") + 1])) if "--sol" in argv else None
-    out = argv[argv.index("--out") + 1] if "--out" in argv else os.path.join(run_dir, "explain.md")
+    opt = {}
+    for flag in ("--sol", "--out"):
+        if flag in argv:
+            i = argv.index(flag)
+            if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+                sys.exit(f"{flag} needs a value\n{__doc__}")
+            opt[flag] = argv[i + 1]
+    sol = json.load(open(opt["--sol"])) if "--sol" in opt else None
+    out = opt.get("--out") or os.path.join(run_dir, "explain.md")
     md = build_report(run_dir, sol)
     with open(out, "w", encoding="utf-8") as f:
         f.write(md)

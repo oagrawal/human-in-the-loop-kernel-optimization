@@ -33,8 +33,9 @@ def sol_multiple(sol, key, latency_ms) -> str:
     return f"{latency_ms / entry['t_sol_ms']:.1f}x T_SOL"
 
 
-def facts_text(sol, key) -> str:
-    """Hardware block for the plan prompt; '' if the problem has no entry."""
+def facts_text(sol, key, multiples: bool = True) -> str:
+    """Hardware block for the plan prompt; '' if the problem has no entry. multiples: the prompt above gave
+    latencies as multiples of T_SOL (only then does the block say so)."""
     entry = (sol or {}).get("problems", {}).get(key)
     if not entry:
         return ""
@@ -46,5 +47,6 @@ def facts_text(sol, key) -> str:
         f"{p['fp16_tflops']:.0f} TFLOP/s.\n"
         f"This problem: {entry['flops'] / 1e9:.1f} GFLOP of matmul/convolution work and {entry['bytes'] / 1e6:.0f} MB "
         f"that must cross DRAM at least once, so no kernel can be faster than T_SOL = {entry['t_sol_ms']:.2f} ms "
-        f"(speed of light; the problem is {bound}-bound at that limit). Latencies above are also given as multiples "
-        f"of T_SOL: aim at the largest gap.\n")
+        f"(speed of light; the problem is {bound}-bound at that limit)."
+        + (" Latencies above are also given as multiples of T_SOL: aim at the largest gap." if multiples else "")
+        + "\n")

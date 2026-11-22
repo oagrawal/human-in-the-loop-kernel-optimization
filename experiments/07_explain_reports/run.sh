@@ -9,5 +9,5 @@ SOL=${1:-$E/results/sol.json}
 for t in experiments/0[3-5]*/results/*/trace/trace.json; do
   run=$(dirname "$(dirname "$t")")
   name=$(echo "$run" | sed -E 's#experiments/([0-9]+)_[^/]*/results/#exp\1_#')
-  python scripts/explain_run.py "$run" --sol "$SOL" --out "$E/results/$name.md"
+  python3 scripts/explain_run.py "$run" --sol "$SOL" --out "$E/results/$name.md"
 done
