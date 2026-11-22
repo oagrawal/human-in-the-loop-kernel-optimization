@@ -82,3 +82,45 @@ def test_input_variants_leaves_non_float_alone():
     assert x3[2] == 7
     assert torch.equal(dict(variants)["x(-1)"][0], -torch.ones(2))
     assert torch.equal(f, torch.ones(2))  # original untouched
+
+
+# ---------------------------------------------------------------- fresh-input timer (Task 3)
+
+def test_fresh_copy_new_address_same_values():
+    # CPU-testable core of time_execution_fresh_inputs: each call places the inputs at a new address
+    x = torch.arange(10, dtype=torch.float32).reshape(2, 5)
+    bufs = kernelbench.timing._fresh_buffers([x, 3])
+    seen = set()
+    for i in range(8):
+        args = kernelbench.timing._fresh_copy(bufs, [x, 3], i)
+        assert torch.equal(args[0], x) and args[0].is_contiguous() and args[1] == 3
+        seen.add(args[0].data_ptr())
+    assert len(seen) == 8 and x.data_ptr() not in seen
+
+
+class _PtrRecorder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.ptrs = []
+
+    def forward(self, x):
+        self.ptrs.append(x.data_ptr())
+        return x * 2
+
+
+@gpu
+def test_fresh_inputs_new_address_each_call():
+    x, y = torch.ones(1024, device="cuda"), torch.full((1024,), 5.0, device="cuda")
+    m = _PtrRecorder()
+    kernelbench.timing.time_execution_fresh_inputs(m, [x], [y], num_warmup=2, num_trials=5, verbose=False)
+    assert all(a != b for a, b in zip(m.ptrs, m.ptrs[1:]))
+    assert x.data_ptr() not in m.ptrs
+
+
+@gpu
+def test_fresh_inputs_last_output_uses_final_inputs():
+    x, y = torch.ones(1024, device="cuda"), torch.full((1024,), 5.0, device="cuda")
+    times, out = kernelbench.timing.time_execution_fresh_inputs(_PtrRecorder(), [x], [y], num_warmup=2,
+                                                                 num_trials=5, verbose=False)
+    assert torch.all(out == 10.0)
+    assert len(times) == 5 and all(t > 0 for t in times)
