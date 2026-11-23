@@ -32,6 +32,8 @@ This is a team project and the direction is open-ended. Teammates may be explori
 - **Never commit** model weights (`.hf_cache/`), Python envs (`envs/`), build caches, raw run outputs (`runs/`), or API keys.
 - **Commit results** that support a claim: generated kernels, prompts, `eval_results.json`, baselines, generation log, summary.
 - Keep vendored code changes minimal and marked `LOCAL PATCH`; keep `autocomp/LICENSE` and `KernelBench/LICENSE`.
+- **Speed-of-light file per GPU type.** Runs using the speed-of-light floor (`KB_SOL_FILE`, `AUTOCOMP_HW_FACTS`; `scripts/sol_bound.py`, on Surya's `explainability` branch until merged) need a `sol.json` measured on that machine's GPU type: once per GPU type (all of mew2's A100 80GB share one; TACC's A100 40GB has its own), and again when adding problems. It measures the GPU's peak bandwidth and math rates, so **run it on an idle GPU**: a busy GPU gives low peaks, a too-high floor, and real kernels wrongly flagged "impossible".
+- **Research ideas** go in `docs/research_ideas.md` (idea + where it came from).
 
 ## Gotchas (our server: 4x A100 80GB, shared)
 
