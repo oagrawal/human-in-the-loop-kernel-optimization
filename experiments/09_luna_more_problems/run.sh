@@ -6,7 +6,7 @@
 #   2. experiment 08's run.sh with SOL / OUT pointing here (search, final check, trace, explain.md)
 #   3. timing check: eager / torch.compile / best kernel, each in its own process (experiment 08 found the final
 #      check's eager time too low when a kernel turns on cudnn.benchmark process-wide)
-# usage (TACC, repo root): NO_VLLM=1 TIME=8:00:00 NAME=exp09 tacc/submit.sh experiments/09_luna_more_problems/run.sh
+# usage (TACC, repo root): NO_VLLM=1 TIME=4:00:00 NAME=exp09 tacc/submit.sh experiments/09_luna_more_problems/run.sh
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 export OUT=$HERE/runs SOL=$HERE/runs/sol.json; mkdir -p "$OUT"

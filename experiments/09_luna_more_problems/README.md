@@ -25,7 +25,7 @@ Comparison points ([KernelBench-Verified leaderboard](https://scalingintelligenc
 
 ```bash
 # on TACC, repo root; ~/.openai_env holds `export OPENAI_API_KEY=...` (chmod 600)
-NO_VLLM=1 TIME=8:00:00 NAME=exp09 tacc/submit.sh experiments/09_luna_more_problems/run.sh
+NO_VLLM=1 TIME=4:00:00 NAME=exp09 tacc/submit.sh experiments/09_luna_more_problems/run.sh
 ```
 
 ## Results
