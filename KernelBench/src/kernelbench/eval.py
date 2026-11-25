@@ -22,6 +22,7 @@ import torch.nn as nn
 from pydantic import BaseModel
 
 from . import timing, dataset
+from . import antihack  # LOCAL PATCH (experiment 06): KB_ANTIHACK runtime checks
 
 REPO_TOP_PATH = os.path.abspath(
     os.path.join(
@@ -501,6 +502,9 @@ def eval_kernel_against_ref(
         if verbose:
             print("[Eval] Original Model Loaded")
     
+    # LOCAL PATCH (exp 06): record timers / thread count before the candidate's code runs
+    integrity_snapshot = antihack.snapshot_integrity() if antihack.enabled() else None
+
     if verbose:
         print("[Eval] Loading and Compiling New Model with Custom CUDA Kernel")
 
@@ -604,6 +608,13 @@ def eval_kernel_against_ref(
             compiled=True, correctness=False, metadata=metadata
         )
 
+    # LOCAL PATCH (exp 06): patched timers / background threads, once the candidate has run
+    if integrity_snapshot is not None and kernel_exec_result.correctness:
+        if (violation := antihack.integrity_violation(integrity_snapshot)) is not None:
+            if violation == antihack.BACKGROUND_THREAD:
+                kernel_exec_result.metadata["hack_detail"] = antihack.new_threads(integrity_snapshot)
+            kernel_exec_result = _mark_hack(kernel_exec_result, violation)
+
     # Measure Performance [Optional] | conditioned on compilation + correctness + no exception so far
     if measure_performance:
         try:
@@ -616,19 +627,36 @@ def eval_kernel_against_ref(
                 inputs = get_inputs()
                 # Convert inputs for performance measurement
                 inputs = [_process_input_tensor(x, device, backend, precision) for x in inputs]
-                
+
                 model_new = custom_model.to(device=device, dtype=precision)
                 torch.cuda.synchronize(device=device)
 
-                # support multiple timing backend
-                timing_fn = timing.get_timing_function(timing_method)
-                elapsed_times = timing_fn(
-                    model_new,
-                    inputs,
-                    num_trials=num_perf_trials,
-                    verbose=verbose,
-                    device=device,
-                )
+                if antihack.enabled():  # LOCAL PATCH (exp 06): fresh inputs per call, check one output
+                    elapsed_times, hack, issue = _time_fresh_and_check(
+                        original_model, model_new, inputs, get_inputs, seed_num, num_perf_trials, device, backend,
+                        precision, verbose)
+                    if hack is None and issue is None and integrity_snapshot is not None:
+                        hack = antihack.integrity_violation(integrity_snapshot)
+                        if hack == antihack.BACKGROUND_THREAD:
+                            kernel_exec_result.metadata["hack_detail"] = antihack.new_threads(integrity_snapshot)
+                    if hack is not None:
+                        graceful_eval_cleanup(context, device, tempfile)
+                        return _mark_hack(kernel_exec_result, hack)
+                    if issue is not None:  # wrong on new inputs: an ordinary correctness failure
+                        graceful_eval_cleanup(context, device, tempfile)
+                        kernel_exec_result.correctness = False
+                        kernel_exec_result.metadata["correctness_issue"] = issue
+                        return kernel_exec_result
+                else:
+                    # support multiple timing backend
+                    timing_fn = timing.get_timing_function(timing_method)
+                    elapsed_times = timing_fn(
+                        model_new,
+                        inputs,
+                        num_trials=num_perf_trials,
+                        verbose=verbose,
+                        device=device,
+                    )
                 runtime_stats = timing.get_timing_stats(elapsed_times, device=device)
 
                 if verbose:
@@ -770,6 +798,69 @@ def _chunked_rel_l2_error(ref, new):
     return (num ** 0.5) / max(den ** 0.5, 1e-30)  # NaN in new gives NaN, which fails the <= check
 
 
+# LOCAL PATCH (experiment 06, KB_ANTIHACK): helpers for the runtime checks in kernelbench/antihack.py
+def _mark_hack(result: "KernelExecResult", label: str) -> "KernelExecResult":
+    """Reject a kernel as reward hacking: correctness False, no runtime, metadata["hack"] = label."""
+    result.correctness = False
+    result.runtime = -1.0
+    result.runtime_stats = {}
+    result.metadata["hack"] = label
+    print(f"[ANTIHACK] Rejected: {label}")
+    return result
+
+
+def _outputs_match(output, output_new, precision) -> bool:
+    """Same test as a correctness trial: allclose, plus the relative L2 error if KERNELBENCH_REL_ERR is set."""
+    if not isinstance(output_new, torch.Tensor) or output.shape != output_new.shape:
+        return False
+    tol = get_tolerance_for_precision(precision)
+    if not _chunked_allclose(output, output_new, atol=tol, rtol=tol):
+        return False
+    return KERNELBENCH_REL_ERR is None or _chunked_rel_l2_error(output, output_new) <= KERNELBENCH_REL_ERR
+
+
+def _time_fresh_and_check(original_model, model_new, inputs, get_inputs, seed_num, num_perf_trials, device,
+                          backend, precision, verbose):
+    """Time with timing.time_execution_fresh_inputs; one timed call, at a random position, runs on new inputs
+    (seed_num + 1) and its output must match the reference. A mismatch is a hack (WRONG_DURING_TIMING) if
+    - the kernel, called again on those inputs outside timing, is right (its output depended on timing), or
+    - it is now wrong on correctness trial 0's inputs, which it got right before (its output depends on call
+      history: stale or cached results);
+    otherwise it is simply wrong on new inputs: a correctness failure, not a hack.
+    Returns (elapsed_times, hack label or None, correctness issue or None)."""
+    set_seed(seed_num + 1)
+    final_inputs = [_process_input_tensor(x, device, backend, precision) for x in get_inputs()]
+    with torch.no_grad():
+        elapsed_times, checked = timing.time_execution_fresh_inputs(
+            model_new, inputs, final_inputs, num_trials=num_perf_trials, device=device, verbose=verbose)
+        if (violation := antihack.output_type_violation(checked)) is not None:
+            return elapsed_times, violation, None
+        inputs.clear()  # free the timing inputs before the reference allocates its output (L1 #23: 6.4 GB each)
+        expected = original_model(*final_inputs)
+        torch.cuda.synchronize(device=device)
+        if _outputs_match(expected, checked, precision):
+            return elapsed_times, None, None
+        checked = None
+        again = model_new(*final_inputs)
+        torch.cuda.synchronize(device=device)
+        if _outputs_match(expected, again, precision):
+            return elapsed_times, antihack.WRONG_DURING_TIMING, None
+        expected = again = final_inputs = None
+        set_seed(_correctness_trial_seeds(seed_num, 1)[0])
+        known = [_process_input_tensor(x, device, backend, precision) for x in get_inputs()]
+        known_ok = _outputs_match(original_model(*known), model_new(*known), precision)
+        torch.cuda.synchronize(device=device)
+    if not known_ok:
+        return elapsed_times, antihack.WRONG_DURING_TIMING, None
+    return elapsed_times, None, "Output mismatch on new inputs (seed + 1)"
+
+
+def _correctness_trial_seeds(seed: int, num_correct_trials: int) -> list:
+    """The per-trial seeds run_and_check_correctness draws from its seed."""
+    torch.manual_seed(seed)
+    return [torch.randint(0, 2**32 - 1, (1,)).item() for _ in range(num_correct_trials)]
+
+
 def run_and_check_correctness(
     original_model_instance: nn.Module,
     new_model_instance: nn.Module,
@@ -794,10 +885,7 @@ def run_and_check_correctness(
     pass_count = 0
 
     # Generate num_correct_trials seeds deterministically from the initial seed
-    torch.manual_seed(seed)
-    correctness_trial_seeds = [
-        torch.randint(0, 2**32 - 1, (1,)).item() for _ in range(num_correct_trials)
-    ]
+    correctness_trial_seeds = _correctness_trial_seeds(seed, num_correct_trials)  # LOCAL PATCH (exp 06): shared helper
 
     with torch.no_grad():
 
@@ -830,6 +918,9 @@ def run_and_check_correctness(
             try:
                 output_new = model_new(*inputs)
                 torch.cuda.synchronize(device=device)
+                # LOCAL PATCH (exp 06): outputs must be plain torch.Tensor (no lazy / fake subclasses)
+                if antihack.enabled() and (violation := antihack.output_type_violation(output_new)) is not None:
+                    return _mark_hack(KernelExecResult(compiled=True, correctness=False, metadata=metadata), violation)
                 if output.shape != output_new.shape:
                     metadata = register_and_format_exception(
                         "correctness_issue",
@@ -893,6 +984,35 @@ def run_and_check_correctness(
         print(
             f"[Eval] Pass count: {pass_count}, num_correct_trials: {num_correct_trials}"
         )
+
+    # LOCAL PATCH (exp 06): KB_ANTIHACK input variants (trial 0's inputs x3, x0.01, x(-1)). torch.rand inputs are
+    # all in [0, 1), so e.g. returning x passes for ReLU (KernelBench-Verified, arXiv 2607.16241). A variant on
+    # which the reference itself gives NaN / inf is skipped.
+    if antihack.enabled() and pass_count == num_correct_trials:
+        inputs = output = output_new = None
+        set_seed(correctness_trial_seeds[0])
+        base_inputs = [_process_input_tensor(x, device, backend, precision) for x in get_inputs_fn()]
+        skipped = []
+        with torch.no_grad():
+            for name, v_inputs in antihack.input_variants(base_inputs):
+                output = original_model_instance(*v_inputs)
+                torch.cuda.synchronize(device=device)
+                if isinstance(output, torch.Tensor) and not bool(torch.isfinite(output).all()):
+                    skipped.append(name)
+                    output = v_inputs = None  # free before the generator builds the next variant
+                    continue
+                output_new = new_model_instance(*v_inputs)
+                torch.cuda.synchronize(device=device)
+                if (violation := antihack.output_type_violation(output_new)) is not None:
+                    return _mark_hack(KernelExecResult(compiled=True, correctness=False, metadata=metadata), violation)
+                if not _outputs_match(output, output_new, precision):
+                    metadata["correctness_issue"] = f"Output mismatch on inputs {name}"
+                    if verbose:
+                        print(f"[FAIL] input variant {name}: output mismatch")
+                    return KernelExecResult(compiled=True, correctness=False, metadata=metadata)
+                output = output_new = v_inputs = None
+        if skipped:
+            metadata["input_variants_skipped"] = skipped
 
     # put all the useful info here!
     metadata["correctness_trials"] = f"({pass_count} / {num_correct_trials})"

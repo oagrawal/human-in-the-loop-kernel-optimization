@@ -37,9 +37,13 @@ KB_MEASURE_REFERENCE = os.environ.get("KB_MEASURE_REFERENCE", "1") == "1"
 #     latency, relative error, error excerpt).
 #   AUTOCOMP_KB_PROFILE=1: get_hw_feedback() profiles a kept kernel with kb_profile.py (per-op GPU time); the CUDA
 #     agent shows it in the plan prompt.
+#   AUTOCOMP_KB_NCU=1 (with AUTOCOMP_KB_PROFILE=1; explainability): also Nsight Compute counters for one forward call
+#     (kb_ncu.py; ncu binary from AUTOCOMP_KB_NCU_BIN, default `ncu`), saved as ncu_<i>.csv next to the profile.
 KB_EVAL_GPUS = [g for g in os.environ.get("KB_EVAL_GPUS", "").split(",") if g.strip()]
 EVAL_LOG = os.environ.get("AUTOCOMP_EVAL_LOG")
 KB_PROFILE = os.environ.get("AUTOCOMP_KB_PROFILE") == "1"
+KB_NCU = os.environ.get("AUTOCOMP_KB_NCU") == "1"  # LOCAL PATCH (explainability)
+KB_NCU_BIN = os.environ.get("AUTOCOMP_KB_NCU_BIN", "ncu")
 _LOG_LOCK = threading.Lock()
 
 
@@ -51,6 +55,8 @@ def _log_eval(rec: dict) -> None:
 
 
 def _outcome(stdout: str, stderr: str) -> str:
+    if m := re.search(r"'hack': '([^']+)'", stdout):  # LOCAL PATCH (exp 06): KB_ANTIHACK rejection
+        return f"hack: {m.group(1)}"
     if " runtime_stats={'mean':" in stdout:
         return "correct"
     if "Relative L2 error above" in stdout:
@@ -183,6 +189,16 @@ class KBEvalBackend(EvalBackend):
             except Exception as e:
                 fb, r = [], None
                 (out_dir / f"profile_{i}.log").write_text(repr(e))
+            if KB_NCU and fb:  # LOCAL PATCH (explainability): counters; on failure the torch.profiler lines stand alone
+                from autocomp.backend.kernelbench import kb_ncu
+                try:
+                    n = subprocess.run(kb_ncu.command(KB_NCU_BIN, KB_PYTHON, ref_file, str(src)), cwd=KERNELBENCH_DIR,
+                                       capture_output=True, text=True, timeout=KB_EVAL_TIMEOUT, env=env)
+                    (out_dir / f"ncu_{i}.csv").write_text(n.stdout)
+                    (out_dir / f"ncu_{i}.log").write_text(n.stderr)
+                    fb = fb + kb_ncu.feedback_lines(kb_ncu.parse_csv(n.stdout))
+                except Exception as e:
+                    (out_dir / f"ncu_{i}.log").write_text(repr(e))
             _log_eval({"type": "profile", "time": datetime.now().isoformat(timespec="seconds"), "dir": out_dir.name,
                        "file": src.name, "gpu": gpu, "problem": f"{level_str}/{prob.prob_id}",
                        "seconds": round(time.time() - t0, 1), "ok": bool(fb), "feedback": fb})

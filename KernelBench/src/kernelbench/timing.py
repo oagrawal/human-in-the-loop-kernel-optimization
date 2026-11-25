@@ -4,6 +4,7 @@ import numpy as np
 import time
 from typing import Any, Optional, Union
 import os
+import random  # LOCAL PATCH (exp 06): time_execution_fresh_inputs check trial
 
 
 def measure_ref_program_time(
@@ -287,6 +288,96 @@ def time_execution_with_cuda_event(
 
 
     return elapsed_times
+
+
+# LOCAL PATCH (experiment 06, KB_ANTIHACK): timing with fresh inputs. The upstream timers call the kernel 100
+# times on one input set, so a kernel that caches its output by input address or value (or replays a captured CUDA
+# graph) times ~0 ms. Here every call (warmup and timed) gets its inputs at its own address, with floating-point
+# values scaled by a different factor 1 + (i + 1) * 2^-12 (copied outside the timed region), so neither the address
+# nor the values repeat. One timed call, at a position the kernel cannot know (check_trial, random by default), runs
+# on different unscaled values (final_inputs) and its output is returned for the caller to check.
+_FRESH_STRIDE = 64  # elements between slots (256 B for fp32: keeps 16-byte alignment for vector loads)
+
+
+def _fresh_buffers(args: list, n_slots: int) -> list:
+    """One flat buffer per tensor argument with room for n_slots shifted copies (None for non-tensors)."""
+    return [torch.empty(x.numel() + n_slots * _FRESH_STRIDE, dtype=x.dtype, device=x.device)
+            if isinstance(x, torch.Tensor) else None for x in args]
+
+
+def _fresh_copy(bufs: list, args: list, i: int, perturb: bool = True) -> list:
+    """Copy args into slot i of their buffers (slot i < n_slots: a distinct address per call). With perturb,
+    floating-point tensors are scaled by 1 + (i + 1) * 2^-12; other tensors and non-tensors are unchanged."""
+    off = (i + 1) * _FRESH_STRIDE
+    scale = 1.0 + (i + 1) * 2.0 ** -12
+    out = []
+    for buf, x in zip(bufs, args):
+        if buf is None:
+            out.append(x)
+            continue
+        view = buf[off:off + x.numel()].view(x.shape)
+        if perturb and x.is_floating_point():
+            torch.mul(x, scale, out=view)
+        else:
+            view.copy_(x)
+        out.append(view)
+    return out
+
+
+def _copy_output(out):
+    """Clone tensor outputs (also inside a tuple / list); other values pass through."""
+    if isinstance(out, torch.Tensor):
+        return out.clone()
+    if isinstance(out, (tuple, list)):
+        return type(out)(_copy_output(x) for x in out)
+    return out
+
+
+def time_execution_fresh_inputs(
+    model: callable,
+    inputs: list[Any],
+    final_inputs: list[Any],
+    num_warmup: int = 3,
+    num_trials: int = 100,
+    device: torch.device = None,
+    verbose: bool = False,
+    check_trial: int = None,
+) -> tuple[list[float], Any]:
+    """CUDA-event timing (all streams synchronized before the end event, as cuda_event_sync) where every call gets
+    fresh inputs (see above) and timed trial check_trial (default: random) runs on final_inputs (unscaled).
+    Returns (per-trial ms, output of the check trial)."""
+    if device is None:
+        device = torch.cuda.current_device()
+    if check_trial is None:
+        check_trial = random.SystemRandom().randrange(num_trials)
+    with torch.cuda.device(device):
+        bufs = _fresh_buffers(inputs, num_warmup + num_trials)
+        for i in range(num_warmup):
+            model(*_fresh_copy(bufs, inputs, i))
+            torch.cuda.synchronize(device=device)
+        print(f"[Profiling] Fresh-input timing on {device} {torch.cuda.get_device_name(device)}, "
+              f"warm up {num_warmup}, trials {num_trials}")
+        times, checked = [], None
+        for trial in range(num_trials):
+            check = trial == check_trial
+            i = num_warmup + trial
+            args = (_fresh_copy(bufs, final_inputs, i, perturb=False) if check
+                    else _fresh_copy(bufs, inputs, i))
+            torch.cuda.synchronize(device=device)
+            clear_l2_cache(device=device)
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            out = model(*args)
+            torch.cuda.synchronize(device=device)  # include work on any stream
+            end.record()
+            torch.cuda.synchronize(device=device)
+            times.append(start.elapsed_time(end))
+            if verbose:
+                print(f"Trial {trial + 1}: {times[-1]:.3g} ms")
+            if check:  # copy now (outside the timed region): a kernel may reuse its output buffer on later calls
+                checked = _copy_output(out)
+            out = args = None
+    return times, checked
 
 
 def time_execution_with_do_bench_interface(

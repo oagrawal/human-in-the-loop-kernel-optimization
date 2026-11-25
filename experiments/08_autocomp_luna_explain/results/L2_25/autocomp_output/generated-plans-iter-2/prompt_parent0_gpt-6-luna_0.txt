@@ -1,0 +1,158 @@
+
+The original unoptimized code was:
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_min_tanh_cpp = r"""
+#include <torch/extension.h>
+
+torch::Tensor min_tanh_cuda(torch::Tensor raw, torch::Tensor bias);
+"""
+
+_min_tanh_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+__global__ void min_tanh_kernel(
+    const float* __restrict__ raw,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int64_t total,
+    int channels,
+    int64_t height,
+    int64_t width,
+    int64_t stride_n,
+    int64_t stride_c,
+    int64_t stride_h,
+    int64_t stride_w) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+
+  const int64_t hw = height * width;
+  const int64_t n = idx / hw;
+  const int64_t spatial = idx - n * hw;
+  const int64_t h = spatial / width;
+  const int64_t w = spatial - h * width;
+
+  float minimum = __int_as_float(0x7f800000);
+  bool found_nan = false;
+
+  for (int c = 0; c < channels; ++c) {
+    const int64_t offset =
+        n * stride_n + c * stride_c + h * stride_h + w * stride_w;
+    const float value = raw[offset] + bias[c];
+
+    // Match the NaN-propagating behavior of torch.min.
+    if (value != value) {
+      if (!found_nan) {
+        minimum = value;
+        found_nan = true;
+      }
+    } else if (!found_nan && value < minimum) {
+      minimum = value;
+    }
+  }
+
+  output[idx] = tanhf(tanhf(minimum));
+}
+
+torch::Tensor min_tanh_cuda(torch::Tensor raw, torch::Tensor bias) {
+  c10::cuda::CUDAGuard device_guard(raw.device());
+
+  const int64_t n = raw.size(0);
+  const int channels = static_cast<int>(raw.size(1));
+  const int64_t height = raw.size(2);
+  const int64_t width = raw.size(3);
+  const int64_t total = n * height * width;
+
+  auto output = torch::empty({n, 1, height, width}, raw.options());
+
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>((total + threads - 1) / threads);
+
+  min_tanh_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+      raw.data_ptr<float>(),
+      bias.data_ptr<float>(),
+      output.data_ptr<float>(),
+      total,
+      channels,
+      height,
+      width,
+      raw.stride(0),
+      raw.stride(1),
+      raw.stride(2),
+      raw.stride(3));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  return output;
+}
+"""
+
+_min_tanh_extension = load_inline(
+    name="fused_channel_min_double_tanh",
+    cpp_sources=[_min_tanh_cpp],
+    cuda_sources=[_min_tanh_cuda],
+    functions=["min_tanh_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by channel-wise minimum and two tanh activations.
+    """
+
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        raw = F.conv2d(
+            x,
+            self.conv.weight,
+            bias=None,
+            stride=self.conv.stride,
+            padding=self.conv.padding,
+            dilation=self.conv.dilation,
+            groups=self.conv.groups,
+        )
+        return _min_tanh_extension.min_tanh_cuda(raw, self.conv.bias)
+
+The latency of this code was 17.5 ms (29.2x T_SOL).
+Profile of this code (torch.profiler, GPU time per forward call, total 26.97 ms):
+GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 25.31 ms (94%); min_tanh_kernel(float const*, float const*, float*, long, int, long, long, long, long, long, long) 1.66 ms (6%)
+PyTorch operators (self GPU time): aten::cudnn_convolution 25.31 ms (94%)
+Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):
+void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, 0, 0, 1>(int, in...: 14.80 ms, DRAM 14% of peak, SM 80%, occupancy 37%, tensor pipe 1%, L1 hit 77%, L2 hit 92%, 80 registers/thread
+min_tanh_kernel(const float *, const float *, float *, long, int, long, long, long, lon...: 1.62 ms, DRAM 86% of peak, SM 38%, occupancy 98%, tensor pipe 0%, L1 hit 28%, L2 hit 33%, 32 registers/thread
+
+Hardware facts (measured on this run's GPU): NVIDIA A100-PCIE-40GB, DRAM bandwidth 1378 GB/s, dense matmul rates FP32 18 / TF32 129 / FP16 254 TFLOP/s.
+This problem: 152.2 GFLOP of matmul/convolution work and 570 MB that must cross DRAM at least once, so no kernel can be faster than T_SOL = 0.60 ms (speed of light; the problem is compute-bound at that limit). Latencies above are also given as multiples of T_SOL: aim at the largest gap.
+Please carefully review the program to identify any inefficiencies. 
+Speedup can be increased by using the following optimizations:
+<optimizations>: 
+1. Convert a PyTorch operation to inline CUDA C++ code
+
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Come up with a plan to apply exactly one of the <optimizations> to address the inefficiencies of the above code and reduce its execution time. The plan should be specific to this code and explain how to change it.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Limit the scope of the plan to the selected optimization.
+
+Remember that this is translation phase 2 out of 2 translation phases.

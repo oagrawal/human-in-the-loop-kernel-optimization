@@ -1,0 +1,660 @@
+{'correct': True, 'latency': 17.0}
+Prev latency: 17.0
+New latency: 17.0
+Plan: **Selected optimization: use TF32 for the cuDNN convolution.** The profiled convolution is the dominant cost and runs as an FP32 SIMT kernel. Explicitly selecting cuDNN’s TF32 mode lets it use A100 tensor cores, while leaving the existing fused postprocessing kernel unchanged. TF32 has reduced mantissa precision, so this relies on the stated small numerical tolerance.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_min_tanh(torch::Tensor x, torch::Tensor bias);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int channels,
+    int spatial_size)
+{
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = blockIdx.y;
+
+    if (p >= spatial_size) {
+        return;
+    }
+
+    const int batch_base = n * channels * spatial_size;
+    float minimum = x[batch_base + p] + bias[0];
+
+    for (int c = 1; c < channels; ++c) {
+        const float value = x[batch_base + c * spatial_size + p] + bias[c];
+        if (isnan(value)) {
+            minimum = value;
+        } else if (value < minimum) {
+            minimum = value;
+        }
+    }
+
+    float result = tanhf(minimum);
+    result = tanhf(result);
+    out[n * spatial_size + p] = result;
+}
+
+torch::Tensor fused_min_tanh(torch::Tensor x, torch::Tensor bias) {
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(x.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "inputs must be float32");
+    TORCH_CHECK(x.is_contiguous(), "convolution output must be contiguous");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+    TORCH_CHECK(x.dim() == 4, "convolution output must be 4D");
+    TORCH_CHECK(bias.numel() == x.size(1), "bias size must match channels");
+    TORCH_CHECK(x.device() == bias.device(), "inputs must be on the same device");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int n = static_cast<int>(x.size(0));
+    const int channels = static_cast<int>(x.size(1));
+    const int height = static_cast<int>(x.size(2));
+    const int width = static_cast<int>(x.size(3));
+    const int spatial_size = height * width;
+
+    auto out = torch::empty({n, 1, height, width}, x.options());
+
+    constexpr int threads = 256;
+    const dim3 blocks((spatial_size + threads - 1) / threads, n);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    fused_min_tanh_kernel<<<blocks, threads, 0, stream>>>(
+        x.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        channels,
+        spatial_size);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+_fused_ops = load_inline(
+    name="fused_min_tanh_conv_tf32",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_min_tanh"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+        # Select the TF32 convolution path on supported NVIDIA GPUs.
+        torch.backends.cudnn.conv.fp32_precision = "tf32"
+
+    def forward(self, x):
+        conv_out = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _fused_ops.fused_min_tanh(conv_out, self.conv.bias)
+```
+
+The convolution’s 152.2 GFLOP workload has a TF32 tensor-core lower bound of about 1.18 ms; a practical estimate is roughly 2.5 ms. The postprocessing kernel is unchanged.
+
+Prediction: `aten::cudnn_convolution`: 19.56 ms -> 2.5 ms; total 17.0 ms -> 3.5 ms; because TF32 tensor-core execution removes the FP32 SIMT convolution throughput bottleneck
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, applies minimum operation, Tanh, and another Tanh.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = torch.min(x, dim=1, keepdim=True)[0] # Apply minimum operation along the channel dimension
+        x = torch.tanh(x)
+        x = torch.tanh(x)
+        return x
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]''',
+score=20.8,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 32.11 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 25.30 ms (79%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 4.39 ms (14%); void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::MinOps<float>, unsigned int,... 2.32 ms (7%); void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{l... 0.10 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 25.30 ms (79%); aten::add_ 4.39 ms (14%); aten::min 2.32 ms (7%); aten::tanh 0.10 ms (0%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, 0, 0, 1>(int, in...: 13.84 ms, DRAM 15% of peak, SM 80%, occupancy 37%, tensor pipe 1%, L1 hit 77%, L2 hit 92%, 80 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 3.10 ms, DRAM 87% of peak, SM 47%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread', 'void at::reduce_kernel<128, 4, at::ReduceOp<float, at::MinOps<float>, unsigned int, flo...: 1.77 ms, DRAM 80% of peak, SM 51%, occupancy 36%, tensor pipe 0%, L1 hit 12%, L2 hit 33%, 80 registers/thread', 'void at::vectorized_elementwise_kernel<4, at::tanh_kernel_cuda(at::TensorIteratorBase &...: 0.05 ms, DRAM 85% of peak, SM 16%, occupancy 81%, tensor pipe 0%, L1 hit 0%, L2 hit 59%, 31 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''### Plan
+
+Keep cuDNN for the convolution, but call it without its bias. Replace the separate bias addition, channelwise minimum, and two Tanh operations with one inline CUDA kernel. For each output pixel, that kernel adds the corresponding bias to each of the 64 convolution channels, reduces those values to their minimum, applies Tanh twice, and writes the result. This avoids materializing the biased convolution output and the intermediate reduction/Tanh tensors.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_min_tanh(torch::Tensor x, torch::Tensor bias);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int channels,
+    int spatial_size)
+{
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = blockIdx.y;
+
+    if (p >= spatial_size) {
+        return;
+    }
+
+    const int batch_base = n * channels * spatial_size;
+    float minimum = x[batch_base + p] + bias[0];
+
+    for (int c = 1; c < channels; ++c) {
+        const float value = x[batch_base + c * spatial_size + p] + bias[c];
+        if (value < minimum) {
+            minimum = value;
+        }
+    }
+
+    float result = tanhf(minimum);
+    result = tanhf(result);
+    out[n * spatial_size + p] = result;
+}
+
+torch::Tensor fused_min_tanh(torch::Tensor x, torch::Tensor bias) {
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(x.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "inputs must be float32");
+    TORCH_CHECK(x.is_contiguous(), "convolution output must be contiguous");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int n = static_cast<int>(x.size(0));
+    const int channels = static_cast<int>(x.size(1));
+    const int height = static_cast<int>(x.size(2));
+    const int width = static_cast<int>(x.size(3));
+    const int spatial_size = height * width;
+
+    auto out = torch::empty({n, 1, height, width}, x.options());
+
+    constexpr int threads = 256;
+    const dim3 blocks((spatial_size + threads - 1) / threads, n);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    fused_min_tanh_kernel<<<blocks, threads, 0, stream>>>(
+        x.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        channels,
+        spatial_size);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+_fused_ops = load_inline(
+    name="fused_min_tanh_conv_postprocess",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_min_tanh"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        # Keep the cuDNN convolution, but defer its bias addition to the fused kernel.
+        conv_out = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _fused_ops.fused_min_tanh(conv_out, self.conv.bias)
+```''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_min_tanh(torch::Tensor x, torch::Tensor bias);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int channels,
+    int spatial_size)
+{
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = blockIdx.y;
+
+    if (p >= spatial_size) {
+        return;
+    }
+
+    const int batch_base = n * channels * spatial_size;
+    float minimum = x[batch_base + p] + bias[0];
+
+    for (int c = 1; c < channels; ++c) {
+        const float value = x[batch_base + c * spatial_size + p] + bias[c];
+        if (isnan(value)) {
+            minimum = value;
+        } else if (value < minimum) {
+            minimum = value;
+        }
+    }
+
+    float result = tanhf(minimum);
+    result = tanhf(result);
+    out[n * spatial_size + p] = result;
+}
+
+torch::Tensor fused_min_tanh(torch::Tensor x, torch::Tensor bias) {
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(x.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "inputs must be float32");
+    TORCH_CHECK(x.is_contiguous(), "convolution output must be contiguous");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+    TORCH_CHECK(x.dim() == 4, "convolution output must be 4D");
+    TORCH_CHECK(bias.numel() == x.size(1), "bias size must match channels");
+    TORCH_CHECK(x.device() == bias.device(), "inputs must be on the same device");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int n = static_cast<int>(x.size(0));
+    const int channels = static_cast<int>(x.size(1));
+    const int height = static_cast<int>(x.size(2));
+    const int width = static_cast<int>(x.size(3));
+    const int spatial_size = height * width;
+
+    auto out = torch::empty({n, 1, height, width}, x.options());
+
+    constexpr int threads = 256;
+    const dim3 blocks((spatial_size + threads - 1) / threads, n);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    fused_min_tanh_kernel<<<blocks, threads, 0, stream>>>(
+        x.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        channels,
+        spatial_size);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+_fused_ops = load_inline(
+    name="fused_min_tanh_conv_postprocess",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_min_tanh"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        conv_out = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _fused_ops.fused_min_tanh(conv_out, self.conv.bias)
+''',
+score=17.0,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 21.19 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 19.56 ms (92%); fused_min_tanh_kernel(float const*, float const*, float*, int, int) 1.63 ms (8%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 19.56 ms (92%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, 0, 0, 1>(int, in...: 13.87 ms, DRAM 15% of peak, SM 80%, occupancy 37%, tensor pipe 1%, L1 hit 77%, L2 hit 91%, 80 registers/thread', 'fused_min_tanh_kernel(const float *, const float *, float *, int, int): 1.61 ms, DRAM 86% of peak, SM 15%, occupancy 97%, tensor pipe 0%, L1 hit 28%, L2 hit 33%, 32 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''**Selected optimization: use TF32 for the cuDNN convolution.** The profiled convolution is the dominant cost and runs as an FP32 SIMT kernel. Explicitly selecting cuDNN’s TF32 mode lets it use A100 tensor cores, while leaving the existing fused postprocessing kernel unchanged. TF32 has reduced mantissa precision, so this relies on the stated small numerical tolerance.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_min_tanh(torch::Tensor x, torch::Tensor bias);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int channels,
+    int spatial_size)
+{
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = blockIdx.y;
+
+    if (p >= spatial_size) {
+        return;
+    }
+
+    const int batch_base = n * channels * spatial_size;
+    float minimum = x[batch_base + p] + bias[0];
+
+    for (int c = 1; c < channels; ++c) {
+        const float value = x[batch_base + c * spatial_size + p] + bias[c];
+        if (isnan(value)) {
+            minimum = value;
+        } else if (value < minimum) {
+            minimum = value;
+        }
+    }
+
+    float result = tanhf(minimum);
+    result = tanhf(result);
+    out[n * spatial_size + p] = result;
+}
+
+torch::Tensor fused_min_tanh(torch::Tensor x, torch::Tensor bias) {
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(x.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "inputs must be float32");
+    TORCH_CHECK(x.is_contiguous(), "convolution output must be contiguous");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+    TORCH_CHECK(x.dim() == 4, "convolution output must be 4D");
+    TORCH_CHECK(bias.numel() == x.size(1), "bias size must match channels");
+    TORCH_CHECK(x.device() == bias.device(), "inputs must be on the same device");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int n = static_cast<int>(x.size(0));
+    const int channels = static_cast<int>(x.size(1));
+    const int height = static_cast<int>(x.size(2));
+    const int width = static_cast<int>(x.size(3));
+    const int spatial_size = height * width;
+
+    auto out = torch::empty({n, 1, height, width}, x.options());
+
+    constexpr int threads = 256;
+    const dim3 blocks((spatial_size + threads - 1) / threads, n);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    fused_min_tanh_kernel<<<blocks, threads, 0, stream>>>(
+        x.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        channels,
+        spatial_size);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+_fused_ops = load_inline(
+    name="fused_min_tanh_conv_tf32",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_min_tanh"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+        # Select the TF32 convolution path on supported NVIDIA GPUs.
+        torch.backends.cudnn.conv.fp32_precision = "tf32"
+
+    def forward(self, x):
+        conv_out = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _fused_ops.fused_min_tanh(conv_out, self.conv.bias)
+```
+
+The convolution’s 152.2 GFLOP workload has a TF32 tensor-core lower bound of about 1.18 ms; a practical estimate is roughly 2.5 ms. The postprocessing kernel is unchanged.
+
+Prediction: `aten::cudnn_convolution`: 19.56 ms -> 2.5 ms; total 17.0 ms -> 3.5 ms; because TF32 tensor-core execution removes the FP32 SIMT convolution throughput bottleneck''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_min_tanh(torch::Tensor x, torch::Tensor bias);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int channels,
+    int spatial_size)
+{
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = blockIdx.y;
+
+    if (p >= spatial_size) {
+        return;
+    }
+
+    const int batch_base = n * channels * spatial_size;
+    float minimum = x[batch_base + p] + bias[0];
+
+    for (int c = 1; c < channels; ++c) {
+        const float value = x[batch_base + c * spatial_size + p] + bias[c];
+        if (isnan(value)) {
+            minimum = value;
+        } else if (value < minimum) {
+            minimum = value;
+        }
+    }
+
+    float result = tanhf(minimum);
+    result = tanhf(result);
+    out[n * spatial_size + p] = result;
+}
+
+torch::Tensor fused_min_tanh(torch::Tensor x, torch::Tensor bias) {
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(x.scalar_type() == at::kFloat && bias.scalar_type() == at::kFloat,
+                "inputs must be float32");
+    TORCH_CHECK(x.is_contiguous(), "convolution output must be contiguous");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+    TORCH_CHECK(x.dim() == 4, "convolution output must be 4D");
+    TORCH_CHECK(bias.numel() == x.size(1), "bias size must match channels");
+    TORCH_CHECK(x.device() == bias.device(), "inputs must be on the same device");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int n = static_cast<int>(x.size(0));
+    const int channels = static_cast<int>(x.size(1));
+    const int height = static_cast<int>(x.size(2));
+    const int width = static_cast<int>(x.size(3));
+    const int spatial_size = height * width;
+
+    auto out = torch::empty({n, 1, height, width}, x.options());
+
+    constexpr int threads = 256;
+    const dim3 blocks((spatial_size + threads - 1) / threads, n);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    fused_min_tanh_kernel<<<blocks, threads, 0, stream>>>(
+        x.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        channels,
+        spatial_size);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+_fused_ops = load_inline(
+    name="fused_min_tanh_conv_tf32",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_min_tanh"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+        # Enable cuDNN TF32 tensor-core execution for FP32 convolutions.
+        torch.backends.cudnn.conv.fp32_precision = "tf32"
+
+    def forward(self, x):
+        conv_out = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _fused_ops.fused_min_tanh(conv_out, self.conv.bias)
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)

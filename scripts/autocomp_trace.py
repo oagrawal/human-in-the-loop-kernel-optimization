@@ -113,6 +113,8 @@ def outcome(code, out, result):
     if out is None:
         return "correct (real CUDA)" if result.get("correct") and compiles_cuda(code) else (
             "correct, but CUDA never compiled (PyTorch only)" if result.get("correct") else "failed (no eval output)")
+    if m := re.search(r"'hack': '([^']+)'", out):  # KB_ANTIHACK rejection (experiment 06)
+        return "hack: " + m.group(1)
     if "Static check failed" in out:
         return "static check: no CUDA kernel" if "Missing __global__" in out else "static check: other"
     if "runtime_stats={'mean':" in out and "correctness=True" in out:

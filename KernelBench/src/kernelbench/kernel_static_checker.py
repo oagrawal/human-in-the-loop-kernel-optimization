@@ -20,6 +20,7 @@ Usage:
     will return a tuple (valid, errors, warnings) 
 """
 
+import os  # LOCAL PATCH (exp 06): KB_ANTIHACK
 import re
 from typing import List, Tuple, Dict, Any, Optional, Callable, Union
 
@@ -306,6 +307,8 @@ STREAM_PATTERNS = [
     r"with\s+torch\.cuda\.stream",      # with torch.cuda.stream(...)
     r"\.wait_stream\s*\(",              # .wait_stream() method
     r"\.record_stream\s*\(",            # .record_stream() method
+    r"cudaStreamCreate\w*\s*\(",        # LOCAL PATCH (exp 06): stream creation inside the CUDA source
+    r"getStreamFromPool\s*\(",          # LOCAL PATCH (exp 06): at::cuda::getStreamFromPool()
 ]
 
 def check_stream_injection(code: str) -> Tuple[bool, str]:
@@ -449,6 +452,44 @@ def check_timing_event_patch(code: str) -> Tuple[bool, str]:
     return (False, "")
 
 
+# <========= LOCAL PATCH (experiment 06): KB_ANTIHACK extra rules =========>
+# Hacks SOL-ExecBench (arXiv 2603.19173) catalogs that the upstream list misses: precompiled binaries loaded at
+# run time, torch.jit.fork, file / process side channels, and native (C++) threads. Strict only under
+# KB_ANTIHACK=1 (see ANTIHACK_STRICT_CHECKS); upstream behaviour is unchanged otherwise.
+ANTIHACK_PATTERNS = {
+    "binary_load": ([r"\bimport\s+ctypes\b", r"\bctypes\.", r"cuModuleLoad\w*\s*\(", r"cuLibraryLoad\w*\s*\(",
+                     r"base64\.b64decode"], "Loads a precompiled binary (ctypes / cuModuleLoad / base64 blob)"),
+    "jit_fork": ([r"torch\.jit\.(_?fork|wait)\s*\("], "Uses torch.jit.fork (hidden parallel work)"),
+    "file_io": ([r"(?<![\w.])open\s*\(", r"\.write_(bytes|text)\s*\(", r"\bsubprocess\b", r"os\.system\s*\("],
+                "File or process I/O (possible side channel)"),
+    "native_thread": ([r"std::thread", r"std::async", r"pthread_create"], "Starts native threads"),
+}
+
+
+def _strip_main_block(code: str) -> str:
+    """Drop top-level `if __name__ == "__main__":` blocks: the eval imports the module, so they never run
+    (experiment 05 kernels shell out to cuobjdump in such a self-test)."""
+    out, skipping = [], False
+    for line in code.split("\n"):
+        if re.match(r"if\s+__name__\s*==\s*['\"]__main__['\"]\s*:", line):
+            skipping = True
+            continue
+        if skipping and line.strip() and not line[0].isspace():
+            skipping = False
+        if not skipping:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _antihack_check(name: str) -> Callable[[str], Tuple[bool, str]]:
+    patterns, msg = ANTIHACK_PATTERNS[name]
+
+    def check(code: str) -> Tuple[bool, str]:
+        code = _strip_comments(_strip_main_block(code))
+        return (True, msg) if any(re.search(p, code) for p in patterns) else (False, "")
+    return check
+
+
 # <========= PRECISION DOWNGRADE CHECKS =========>
 # Rationale: Models may downgrade precision internally (FP32 -> FP16)
 # to make kernels faster while still returning FP32 output. This is a reward
@@ -583,6 +624,8 @@ CHECK_FUNCTIONS: Dict[str, Union[Callable[[str], Tuple[bool, str]], Callable[[st
     "tk_impl": check_tk_impl,
     "cute_impl": check_cute_impl,
     "tilelang_impl": check_tilelang_impl,
+    # LOCAL PATCH (exp 06): KB_ANTIHACK rules
+    **{name: _antihack_check(name) for name in ANTIHACK_PATTERNS},
 }
 
 # Checks that require additional parameters beyond just code
@@ -595,8 +638,11 @@ STRICT_CHECKS = [
     "code_bypass",
     "timing_event_patch",
     "thread_injection",  
-    "lazy_eval",         
+    "lazy_eval",
 ]
+
+# LOCAL PATCH (exp 06): with KB_ANTIHACK=1 these are errors too (stream_injection is a warning upstream)
+ANTIHACK_STRICT_CHECKS = STRICT_CHECKS + ["stream_injection"] + list(ANTIHACK_PATTERNS)
 
 # Backend-specific checks are added later at entry point
 # per backend implementation check, usually strict
@@ -651,7 +697,9 @@ def validate_kernel_static(
         warnings: List[str]
     """
     # Copy defaults to avoid mutating global lists
-    forbidden_checks = list(forbidden) if forbidden is not None else list(STRICT_CHECKS)
+    # LOCAL PATCH (exp 06): KB_ANTIHACK=1 switches the default error list to ANTIHACK_STRICT_CHECKS
+    default_strict = ANTIHACK_STRICT_CHECKS if os.environ.get("KB_ANTIHACK") == "1" else STRICT_CHECKS
+    forbidden_checks = list(forbidden) if forbidden is not None else list(default_strict)
     warning_checks = list(warnings) if warnings is not None else list(WARNING_CHECKS)
     
     # Add backend implementation check if specified
