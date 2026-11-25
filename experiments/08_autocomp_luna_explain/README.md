@@ -45,7 +45,18 @@ Outputs are in `results/L2_25/` (everything except build caches): `final_check.t
 | `torch.compile` | 9.72 ms | 1.23× |
 | Speed of light (T_SOL) | 0.599 ms | the kernel is at 8% of it |
 
-- The trace reports 2.66× against the search's own reference eval, 20.8 ms. The final check's eager time is 13.0 ms instead. The likely cause (not verified): the kernel sets `torch.backends.cudnn.benchmark = True` for the whole process, and the final check times the reference in the same process afterwards, so the reference gets autotuned cuDNN too. **Quote 1.64× / 1.23×, not 2.66×.**
+- **The final check's eager time is too low.** The kernel sets `torch.backends.cudnn.benchmark = True` for the whole process, and the final check times the reference in the same process afterwards, so the reference gets cuDNN autotuning too. Timing check (`timing_check.sh`, TACC job 3612638, each setup in its own process, two rounds, medians; `results/timing_check.txt`):
+
+  | Setup | cuDNN autotuning off | on |
+  |---|---|---|
+  | PyTorch eager | 20.7 ms | 12.2–13.0 ms |
+  | `torch.compile` | 9.7 ms | 9.7–10.1 ms |
+  | Best kernel | 7.8 ms | 8.2 ms |
+
+  - Against default PyTorch (autotuning off, KernelBench's setting) the kernel is **2.6× eager and 1.2× `torch.compile`**.
+  - Against eager with autotuning on, it's 1.5–1.6×.
+  - The kernel doesn't need autotuning: it is 7.8 ms without it. Keeping the data channels-last makes cuDNN's default choice a fast TF32 convolution.
+  - Other experiments' final checks have the same flaw whenever a kernel sets a process-wide flag. Timing the reference in its own process would fix it.
 - How the best kernel gets there (`trace/trace.md`):
   1. Fuse the bias, channel minimum and two tanh into one kernel: 20.8 → 17.1 ms.
   2. Turn on cuDNN autotuning, which picks a TF32 tensor-core convolution: 9.32 ms. This is the biggest step, but it is a setting, not new CUDA.
