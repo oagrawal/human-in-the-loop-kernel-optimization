@@ -41,7 +41,7 @@ Outputs are in `results/L2_25/` (everything except build caches): `final_check.t
 | | Latency | Best kernel's speedup |
 |---|---|---|
 | Best kernel (7.5) | 7.91 ms | |
-| PyTorch eager | 13.0 ms | 1.64× |
+| PyTorch eager | 13.0 ms (too low: 20.7 ms timed on its own, see below) | 1.64× (2.6× against 20.7 ms) |
 | `torch.compile` | 9.72 ms | 1.23× |
 | Speed of light (T_SOL) | 0.599 ms | the kernel is at 8% of it |
 
