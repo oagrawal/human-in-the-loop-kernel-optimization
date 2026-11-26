@@ -141,6 +141,10 @@ class KBEvalBackend(EvalBackend):
             stdout = result.stdout
             output_file = tmp_dir / f"output_{i}.txt"
             output_file.write_text(stdout + "\n=== stderr ===\n" + result.stderr)  # LOCAL PATCH: keep errors
+            # LOCAL PATCH: a container on a shared server can lose its GPUs mid-run (experiment 10's first `none` run:
+            # every eval after round 3 failed with this). Stop the search instead of scoring every kernel as failed.
+            if "No CUDA GPUs are available" in stdout + result.stderr:
+                raise RuntimeError(f"GPU access lost (GPU {gpu}): every later eval would fail; see {output_file}")
             outcome = _outcome(stdout, result.stderr)
             rel = re.findall(r"'relative_l2_error': \[([^\]]*)\]", stdout)
             err = re.search(r"(error: [^\n]{0,300}|Error[^\n]{0,300}|Static check failed[^\n]{0,300})", stdout + result.stderr)

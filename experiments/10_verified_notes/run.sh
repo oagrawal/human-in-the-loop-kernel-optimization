@@ -61,6 +61,9 @@ for MODE in "${MODES[@]}"; do
   GUARD=$!
   wait $PID || true
   kill $GUARD 2>/dev/null || true
+  if grep -q "GPU access lost" "$R/search.log"; then   # kb_eval stops the search if the container lost its GPUs
+    echo "$MODE: GPU access lost; run moved to ${R%/*}_gpu_lost, rerun this mode"; mv "${R%/*}" "${R%/*}_gpu_lost"; continue
+  fi
   # Final check (same checks, PyTorch timed in the same call) and per-process timing check (experiment 08)
   REF=$(ls "$REPO"/KernelBench/KernelBench/level$LEVEL/${PROBLEM}_*.py); K=$R/autocomp_output/best_candidate_so_far.py
   KB_MEASURE_REFERENCE=1 "$REPO/scripts/kb.sh" "${GPUS%%,*}" "$KB_PYTHON" scripts/run_and_check.py ref_origin=local \
