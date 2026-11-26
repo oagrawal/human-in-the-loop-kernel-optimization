@@ -1,0 +1,134 @@
+### Plan
+
+The profiler shows a separate `aten::add_` after the transposed convolution. This is the convolution layer’s bias addition; the existing CUDA kernel already adds `add_input` and applies HardSwish. Move the convolution bias addition into that kernel so the convolution output is not read and written by a separate full-tensor operation. Keep the cuDNN transposed convolution unchanged otherwise, and preserve its original bias parameter and initialization.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_post_cpp = r"""
+torch::Tensor fused_post(
+    torch::Tensor conv_output,
+    torch::Tensor add_input,
+    torch::Tensor conv_bias,
+    int64_t channels,
+    int64_t spatial_size);
+"""
+
+_fused_post_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+__global__ void fused_post_kernel(
+    const float* conv_output,
+    const float* add_input,
+    const float* conv_bias,
+    float* output,
+    int64_t numel,
+    int64_t channels,
+    int64_t spatial_size) {
+    const int64_t i =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (i < numel) {
+        // conv_output is contiguous NCDHW.
+        const int64_t c = (i / spatial_size) % channels;
+
+        // Match the original order: convolution, convolution bias, then add_input.
+        const float z = (conv_output[i] + conv_bias[c]) + add_input[i];
+        const float clipped = fminf(fmaxf(z + 3.0f, 0.0f), 6.0f);
+        const float h = z * clipped / 6.0f;
+        output[i] = z * h;
+    }
+}
+
+torch::Tensor fused_post(
+    torch::Tensor conv_output,
+    torch::Tensor add_input,
+    torch::Tensor conv_bias,
+    int64_t channels,
+    int64_t spatial_size) {
+    auto output = torch::empty_like(conv_output);
+    const int64_t numel = conv_output.numel();
+
+    if (numel == 0) {
+        return output;
+    }
+
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((numel + threads - 1) / threads);
+
+    fused_post_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        conv_output.data_ptr<float>(),
+        add_input.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        output.data_ptr<float>(),
+        numel,
+        channels,
+        spatial_size);
+
+    return output;
+}
+"""
+
+_fused_post_module = load_inline(
+    name="fused_convtranspose_post_ops_with_bias",
+    cpp_sources=_fused_post_cpp,
+    cuda_sources=_fused_post_cuda,
+    functions=["fused_post"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Performs a 3D transposed convolution, adds an input tensor, and applies
+    HardSwish activation.
+    """
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        stride,
+        padding,
+        output_padding,
+        bias_shape,
+    ):
+        super().__init__()
+
+        # Construct with the original bias initialization, then move that
+        # parameter's application into the fused CUDA post-operation.
+        conv_transpose = nn.ConvTranspose3d(
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride=stride,
+            padding=padding,
+            output_padding=output_padding,
+        )
+        self.conv_bias = conv_transpose.bias
+        conv_transpose.register_parameter("bias", None)
+        self.conv_transpose = conv_transpose
+
+        # Retain the original parameter, which is not used by forward.
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+
+    def forward(self, x, add_input):
+        conv_output = self.conv_transpose(x)
+        spatial_size = (
+            conv_output.shape[2] * conv_output.shape[3] * conv_output.shape[4]
+        )
+        return _fused_post_module.fused_post(
+            conv_output,
+            add_input,
+            self.conv_bias,
+            conv_output.shape[1],
+            spatial_size,
+        )
+```

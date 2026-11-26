@@ -1,0 +1,182 @@
+--- 2.3 (parent)
++++ 3.4
+@@ -37,54 +37,54 @@
+     return y * (h * (1.0f / 6.0f));
+ }
+ 
+-__global__ void fused_epilogue_kernel(
+-    const float4* __restrict__ conv,
+-    const float4* __restrict__ add,
++// A CTA loads a 32-spatial-position by 32-channel tile in channels-last
++// order, transposes it through shared memory, and stores NCDHW output.
++__global__ void tiled_epilogue_kernel(
++    const float* __restrict__ conv,
++    const float* __restrict__ add,
+     const float* __restrict__ bias,
+-    float4* __restrict__ out,
+-    long long nvec,
+-    long long n,
++    float* __restrict__ out,
++    long long batch_size,
+     long long channels,
+     long long spatial_size)
+ {
+-    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+-    const long long step = (long long)gridDim.x * blockDim.x;
++    __shared__ float tile[32][33];
+ 
+-    for (long long v = tid; v < nvec; v += step) {
+-        const float4 a = conv[v];
+-        const float4 b = add[v];
+-        const long long base = v * 4;
+-        const long long spatial_pos = base % spatial_size;
+-        float4 r;
++    const int tx = threadIdx.x;  // channel when loading, spatial when storing
++    const int ty = threadIdx.y;
++    const long long batch = blockIdx.z;
++    const long long spatial_base = (long long)blockIdx.x * 32;
++    const long long channel_base = (long long)blockIdx.y * 32;
+ 
+-        // Most vectors stay within one channel's spatial region.
+-        if (spatial_pos + 3 < spatial_size) {
+-            const long long c = (base / spatial_size) % channels;
+-            const float bias_value = bias[c];
+-            r.x = apply_epilogue(a.x, b.x, bias_value);
+-            r.y = apply_epilogue(a.y, b.y, bias_value);
+-            r.z = apply_epilogue(a.z, b.z, bias_value);
+-            r.w = apply_epilogue(a.w, b.w, bias_value);
+-        } else {
+-            const long long c0 = (base / spatial_size) % channels;
+-            const long long c1 = ((base + 1) / spatial_size) % channels;
+-            const long long c2 = ((base + 2) / spatial_size) % channels;
+-            const long long c3 = ((base + 3) / spatial_size) % channels;
+-            r.x = apply_epilogue(a.x, b.x, bias[c0]);
+-            r.y = apply_epilogue(a.y, b.y, bias[c1]);
+-            r.z = apply_epilogue(a.z, b.z, bias[c2]);
+-            r.w = apply_epilogue(a.w, b.w, bias[c3]);
++    // Threads load coalesced channel-last data. The 8 thread rows each
++    // process four spatial rows to cover the 32x32 tile.
++    #pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const long long s = spatial_base + ty + j * 8;
++        const long long c = channel_base + tx;
++        if (s < spatial_size && c < channels) {
++            const long long input_offset =
++                (batch * spatial_size + s) * channels + c;
++            tile[ty + j * 8][tx] = conv[input_offset];
+         }
+-        out[v] = r;
+     }
+ 
+-    // Handle a possible tail when the number of elements is not divisible by 4.
+-    float* out_scalar = reinterpret_cast<float*>(out);
+-    const float* conv_scalar = reinterpret_cast<const float*>(conv);
+-    const float* add_scalar = reinterpret_cast<const float*>(add);
+-    for (long long i = nvec * 4 + tid; i < n; i += step) {
+-        const long long c = (i / spatial_size) % channels;
+-        out_scalar[i] = apply_epilogue(conv_scalar[i], add_scalar[i], bias[c]);
++    __syncthreads();
++
++    // Read the transposed tile and write contiguous NCDHW output.
++    #pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const long long c = channel_base + ty + j * 8;
++        const long long s = spatial_base + tx;
++        if (s < spatial_size && c < channels) {
++            const float conv_value = tile[tx][ty + j * 8];
++            const long long output_offset =
++                (batch * channels + c) * spatial_size + s;
++            out[output_offset] = apply_epilogue(
++                conv_value,
++                add[output_offset],
++                bias[c]);
++        }
+     }
+ }
+ 
+@@ -99,9 +99,10 @@
+                 add.scalar_type() == at::kFloat &&
+                 bias.scalar_type() == at::kFloat,
+                 "inputs must be float32");
+-    TORCH_CHECK(conv.is_contiguous() && add.is_contiguous() &&
+-                bias.is_contiguous(),
+-                "inputs must be contiguous");
++    TORCH_CHECK(add.is_contiguous() && bias.is_contiguous(),
++                "add and bias must be contiguous");
++    TORCH_CHECK(conv.is_contiguous(at::MemoryFormat::ChannelsLast3d),
++                "convolution output must be channels_last_3d");
+     TORCH_CHECK(conv.sizes() == add.sizes(), "input shapes must match");
+     TORCH_CHECK(conv.dim() == 5, "conv output must be 5D");
+     TORCH_CHECK(bias.numel() == conv.size(1),
+@@ -111,35 +112,30 @@
+                 "inputs must be on the same device");
+ 
+     const c10::cuda::CUDAGuard device_guard(conv.device());
+-    const long long n = conv.numel();
++
++    const long long batch_size = conv.size(0);
+     const long long channels = conv.size(1);
+     const long long spatial_size =
+         conv.size(2) * conv.size(3) * conv.size(4);
+ 
+     auto out = torch::empty_like(conv, torch::MemoryFormat::Contiguous);
+-    if (n == 0) {
++    if (out.numel() == 0) {
+         return out;
+     }
+ 
+-    const long long nvec = n / 4;
+-    constexpr int threads = 256;
+-    const long long work_items = nvec + ((n % 4) != 0 ? 1 : 0);
+-    long long block_count = (work_items + threads - 1) / threads;
+-    if (block_count > 65535) {
+-        block_count = 65535;
+-    }
+-    if (block_count < 1) {
+-        block_count = 1;
+-    }
++    const dim3 threads(32, 8);
++    const dim3 blocks(
++        static_cast<unsigned int>((spatial_size + 31) / 32),
++        static_cast<unsigned int>((channels + 31) / 32),
++        static_cast<unsigned int>(batch_size));
+ 
+-    fused_epilogue_kernel<<<
+-        (unsigned int)block_count, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+-        reinterpret_cast<const float4*>(conv.data_ptr<float>()),
+-        reinterpret_cast<const float4*>(add.data_ptr<float>()),
++    tiled_epilogue_kernel<<<
++        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
++        conv.data_ptr<float>(),
++        add.data_ptr<float>(),
+         bias.data_ptr<float>(),
+-        reinterpret_cast<float4*>(out.data_ptr<float>()),
+-        nvec,
+-        n,
++        out.data_ptr<float>(),
++        batch_size,
+         channels,
+         spatial_size);
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+@@ -149,7 +145,7 @@
+ """
+ 
+ _fused_epilogue = load_inline(
+-    name="conv_transpose3d_fused_bias_epilogue",
++    name="conv_transpose3d_channels_last_tiled_epilogue",
+     cpp_sources=_CPP_SOURCE,
+     cuda_sources=_CUDA_SOURCE,
+     functions=["fused_epilogue"],
+@@ -181,8 +177,11 @@
+         self.bias = nn.Parameter(torch.randn(bias_shape))
+ 
+     def forward(self, x, add_input):
++        x_channels_last = x.contiguous(
++            memory_format=torch.channels_last_3d
++        )
+         conv = F.conv_transpose3d(
+-            x,
++            x_channels_last,
+             self.conv_transpose.weight,
+             None,
+             self.conv_transpose.stride,

@@ -1,0 +1,125 @@
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor gelu_forward(torch::Tensor x);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("forward", &gelu_forward, "Fused vectorized GELU forward");
+}
+"""
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+
+#include <algorithm>
+#include <cstdint>
+
+__device__ __forceinline__ float gelu_value(float x) {
+    constexpr float kSqrtTwoOverPi = 0.7978845608028654f;
+    constexpr float kCubicCoeff = 0.044715f;
+
+    const float x3 = (x * x) * x;
+    const float z = kSqrtTwoOverPi * (x + kCubicCoeff * x3);
+    return 0.5f * x * (1.0f + __tanhf(z));
+}
+
+__global__ void gelu_vec4_kernel(
+    const float4* __restrict__ input,
+    float4* __restrict__ output,
+    int64_t n_vec4)
+{
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+
+    for (int64_t i =
+             static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n_vec4;
+         i += stride) {
+        const float4 v = input[i];
+        float4 r;
+        r.x = gelu_value(v.x);
+        r.y = gelu_value(v.y);
+        r.z = gelu_value(v.z);
+        r.w = gelu_value(v.w);
+        output[i] = r;
+    }
+}
+
+torch::Tensor gelu_forward(torch::Tensor x) {
+    TORCH_CHECK(x.is_cuda(), "input must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32, "input must be float32");
+    TORCH_CHECK(x.is_contiguous(), "input must be contiguous");
+    TORCH_CHECK(x.numel() % 4 == 0,
+                "input element count must be divisible by four");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    auto y = torch::empty_like(x);
+
+    const int64_t n_vec4 = x.numel() / 4;
+    if (n_vec4 == 0) {
+        return y;
+    }
+
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>(
+        std::min<int64_t>(8192, (n_vec4 + threads - 1) / threads));
+
+    gelu_vec4_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const float4*>(x.data_ptr<float>()),
+        reinterpret_cast<float4*>(y.data_ptr<float>()),
+        n_vec4);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y;
+}
+"""
+
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self._cuda_module = load_inline(
+            name="gelu_vec4_graph_inline",
+            cpp_sources=_CPP_SOURCE,
+            cuda_sources=_CUDA_SOURCE,
+            functions=None,
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3"],
+            with_cuda=True,
+            verbose=False,
+        )
+        self._graph = None
+        self._graph_input = None
+        self._graph_output = None
+        self._graph_key = None
+
+    def forward(self, x):
+        # An empty input launches no kernel, so it does not need graph capture.
+        if x.numel() == 0:
+            return self._cuda_module.forward(x)
+
+        key = (x.data_ptr(), x.numel(), x.device, x.dtype, tuple(x.shape))
+
+        if self._graph is None or key != self._graph_key:
+            # Warm up the extension call before capturing it.
+            self._cuda_module.forward(x)
+            torch.cuda.synchronize(x.device)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = self._cuda_module.forward(x)
+
+            self._graph = graph
+            self._graph_input = x  # Keep the captured input storage alive.
+            self._graph_output = output
+            self._graph_key = key
+
+        self._graph.replay()
+        return self._graph_output

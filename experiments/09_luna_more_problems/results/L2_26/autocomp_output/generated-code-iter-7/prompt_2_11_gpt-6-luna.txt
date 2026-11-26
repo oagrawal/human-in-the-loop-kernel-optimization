@@ -1,0 +1,357 @@
+You write custom CUDA operators to replace the pytorch operators in the given architecture to get speedups.
+
+You have complete freedom to choose the set of operators you want to replace. You may make the decision to replace some operators with custom CUDA operators and leave others unchanged. You may replace multiple operators with custom implementations, consider operator fusion opportunities (combining multiple operators into a single kernel, for example, combining matmul+relu), or algorithmic changes (such as online softmax). You are only limited by your imagination.
+
+Here's an example to show you the syntax of inline embedding custom CUDA operators in PyTorch:
+
+Example:
+
+Input architecture:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, a, b):
+        return a + b
+
+
+def get_inputs():
+    # randomly generate input tensors based on the model architecture
+    a = torch.randn(1, 128).cuda()
+    b = torch.randn(1, 128).cuda()
+    return [a, b]
+
+
+def get_init_inputs():
+    # randomly generate tensors required for initialization based on the model architecture
+    return []
+
+
+Optimized with CUDA operators:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Define the custom CUDA kernel for element-wise addition
+elementwise_add_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void elementwise_add_kernel(const float* a, const float* b, float* out, int size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b) {
+    auto size = a.numel();
+    auto out = torch::zeros_like(a);
+
+    const int block_size = 256;
+    const int num_blocks = (size + block_size - 1) / block_size;
+
+    elementwise_add_kernel<<<num_blocks, block_size>>>(a.data_ptr<float>(), b.data_ptr<float>(), out.data_ptr<float>(), size);
+
+    return out;
+}
+"""
+
+elementwise_add_cpp_source = (
+    "torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b);"
+)
+
+# Compile the inline CUDA code for element-wise addition
+elementwise_add = load_inline(
+    name="elementwise_add",
+    cpp_sources=elementwise_add_cpp_source,
+    cuda_sources=elementwise_add_source,
+    functions=["elementwise_add_cuda"],
+    verbose=True,
+    extra_cflags=[""],
+    extra_ldflags=[""],
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.elementwise_add = elementwise_add
+
+    def forward(self, a, b):
+        return self.elementwise_add.elementwise_add_cuda(a, b)
+
+
+Note: The kernels should be optimized for FP32 (32-bit floating point) precision.
+
+
+The original code is as follows:
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_epilogue_cuda(
+    torch::Tensor conv,
+    torch::Tensor add,
+    torch::Tensor bias);
+
+torch::Tensor fused_epilogue(
+    torch::Tensor conv,
+    torch::Tensor add,
+    torch::Tensor bias) {
+    return fused_epilogue_cuda(conv, add, bias);
+}
+"""
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+__device__ __forceinline__ float apply_epilogue(
+    float conv_value,
+    float add_value,
+    float bias_value)
+{
+    float y = (conv_value + bias_value) + add_value;
+    float h = y * fminf(fmaxf(y + 3.0f, 0.0f), 6.0f);
+    return y * (h * (1.0f / 6.0f));
+}
+
+// Each CTA stages a 128-spatial-position by 32-channel tile of the
+// channels-last convolution output, then transposes it into contiguous
+// N,C,S output order. Output threads process four adjacent spatial values.
+__global__ void tiled_vectorized_epilogue_kernel(
+    const float* __restrict__ conv,
+    const float* __restrict__ add,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    long long channels,
+    long long spatial_size)
+{
+    __shared__ float tile[128][33];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const long long batch = blockIdx.z;
+    const long long spatial_base = (long long)blockIdx.x * 128;
+    const long long channel_base = (long long)blockIdx.y * 32;
+
+    // Load 16 spatial positions per thread, coalesced across channels.
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const long long local_s = ty + (long long)j * 8;
+        const long long s = spatial_base + local_s;
+        const long long c = channel_base + tx;
+        if (s < spatial_size && c < channels) {
+            const long long input_offset =
+                (batch * spatial_size + s) * channels + c;
+            tile[local_s][tx] = conv[input_offset];
+        }
+    }
+
+    __syncthreads();
+
+    // Each thread handles four adjacent spatial values for each of four
+    // channel positions. Use float4 accesses when the row is aligned and
+    // all four values are inside the spatial extent; otherwise mask scalars.
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const long long c = channel_base + ty + (long long)j * 8;
+        if (c < channels) {
+            const int local_c = ty + j * 8;
+            const long long local_s = (long long)tx * 4;
+            const long long s = spatial_base + local_s;
+            const long long row_offset = (batch * channels + c) * spatial_size;
+
+            if (s + 3 < spatial_size) {
+                const long long offset = row_offset + s;
+                const float* add_ptr = add + offset;
+                float* out_ptr = out + offset;
+
+                const bool aligned =
+                    ((reinterpret_cast<uintptr_t>(add_ptr) & 15u) == 0u) &&
+                    ((reinterpret_cast<uintptr_t>(out_ptr) & 15u) == 0u);
+
+                if (aligned) {
+                    const float4 add_v =
+                        *reinterpret_cast<const float4*>(add_ptr);
+                    float4 out_v;
+                    const float b = bias[c];
+
+                    out_v.x = apply_epilogue(tile[local_s + 0][local_c], add_v.x, b);
+                    out_v.y = apply_epilogue(tile[local_s + 1][local_c], add_v.y, b);
+                    out_v.z = apply_epilogue(tile[local_s + 2][local_c], add_v.z, b);
+                    out_v.w = apply_epilogue(tile[local_s + 3][local_c], add_v.w, b);
+
+                    *reinterpret_cast<float4*>(out_ptr) = out_v;
+                } else {
+                    const float b = bias[c];
+                    #pragma unroll
+                    for (int lane = 0; lane < 4; ++lane) {
+                        const long long lane_s = s + lane;
+                        const long long lane_offset = row_offset + lane_s;
+                        out[lane_offset] = apply_epilogue(
+                            tile[local_s + lane][local_c],
+                            add[lane_offset],
+                            b);
+                    }
+                }
+            } else {
+                const float b = bias[c];
+                #pragma unroll
+                for (int lane = 0; lane < 4; ++lane) {
+                    const long long lane_s = s + lane;
+                    if (lane_s < spatial_size) {
+                        const long long lane_offset = row_offset + lane_s;
+                        out[lane_offset] = apply_epilogue(
+                            tile[local_s + lane][local_c],
+                            add[lane_offset],
+                            b);
+                    }
+                }
+            }
+        }
+    }
+}
+
+torch::Tensor fused_epilogue_cuda(
+    torch::Tensor conv,
+    torch::Tensor add,
+    torch::Tensor bias)
+{
+    TORCH_CHECK(conv.is_cuda() && add.is_cuda() && bias.is_cuda(),
+                "inputs must be CUDA tensors");
+    TORCH_CHECK(conv.scalar_type() == at::kFloat &&
+                add.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat,
+                "inputs must be float32");
+    TORCH_CHECK(add.is_contiguous() && bias.is_contiguous(),
+                "add and bias must be contiguous");
+    TORCH_CHECK(conv.is_contiguous(at::MemoryFormat::ChannelsLast3d),
+                "convolution output must be channels_last_3d");
+    TORCH_CHECK(conv.sizes() == add.sizes(), "input shapes must match");
+    TORCH_CHECK(conv.dim() == 5, "conv output must be 5D");
+    TORCH_CHECK(bias.numel() == conv.size(1),
+                "bias size must match output channels");
+    TORCH_CHECK(conv.device() == add.device() &&
+                conv.device() == bias.device(),
+                "inputs must be on the same device");
+
+    const c10::cuda::CUDAGuard device_guard(conv.device());
+
+    const long long batch_size = conv.size(0);
+    const long long channels = conv.size(1);
+    const long long spatial_size =
+        conv.size(2) * conv.size(3) * conv.size(4);
+
+    auto out = torch::empty_like(conv, torch::MemoryFormat::Contiguous);
+    if (out.numel() == 0) {
+        return out;
+    }
+
+    const dim3 threads(32, 8);
+    const dim3 blocks(
+        static_cast<unsigned int>((spatial_size + 127) / 128),
+        static_cast<unsigned int>((channels + 31) / 32),
+        static_cast<unsigned int>(batch_size));
+
+    tiled_vectorized_epilogue_kernel<<<
+        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        conv.data_ptr<float>(),
+        add.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        channels,
+        spatial_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_fused_epilogue = load_inline(
+    name="conv_transpose3d_vectorized_tiled_epilogue",
+    cpp_sources=_CPP_SOURCE,
+    cuda_sources=_CUDA_SOURCE,
+    functions=["fused_epilogue"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        stride,
+        padding,
+        output_padding,
+        bias_shape,
+    ):
+        super().__init__()
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride=stride,
+            padding=padding,
+            output_padding=output_padding,
+        )
+        # Retained for parity with the original module; unused in forward.
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+
+    def forward(self, x, add_input):
+        x_channels_last = x.contiguous(
+            memory_format=torch.channels_last_3d
+        )
+        conv = F.conv_transpose3d(
+            x_channels_last,
+            self.conv_transpose.weight,
+            None,
+            self.conv_transpose.stride,
+            self.conv_transpose.padding,
+            self.conv_transpose.output_padding,
+            self.conv_transpose.groups,
+            self.conv_transpose.dilation,
+        )
+        return _fused_epilogue.fused_epilogue(
+            conv, add_input, self.conv_transpose.bias
+        )
+
+```
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Let's optimize the original code based on the following plan:
+**Selected optimization: fuse the transposed convolution and epilogue.**
+
+Replace the separate `F.conv_transpose3d(...)` and `_fused_epilogue.fused_epilogue(...)` calls with one custom CUDA operation. Implement the transposed convolution as an implicit-GEMM kernel that accumulates each output tile, then applies the existing bias, `add_input`, and hard-swish expression before storing the final result in contiguous N,C,S order. Preserve the current FP32 behavior and output shape.
+
+This removes the intermediate convolution tensor’s write and subsequent read, as well as the standalone epilogue launch. Those are the main opportunity: the epilogue is already near the GPU’s DRAM bandwidth limit, so tuning its tile alone cannot remove much of its traffic. Keep the change scoped to this fusion; do not also alter input layout or convolution math.
+
+Prediction: the transposed-convolution-plus-epilogue path: 5.41 ms -> 3.40 ms; total 4.51 ms -> 3.63 ms; because it removes the materialized convolution intermediate and its DRAM write/read.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Wrap the generated code with ```python at the beginning and ``` at the end.
+Optimized code:

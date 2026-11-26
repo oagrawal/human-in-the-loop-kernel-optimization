@@ -1,0 +1,217 @@
+
+The original unoptimized code was:
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_epilogue_cuda(
+    torch::Tensor conv,
+    torch::Tensor add,
+    torch::Tensor bias);
+
+torch::Tensor fused_epilogue(
+    torch::Tensor conv,
+    torch::Tensor add,
+    torch::Tensor bias) {
+    return fused_epilogue_cuda(conv, add, bias);
+}
+"""
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_epilogue_kernel(
+    const float4* __restrict__ conv,
+    const float4* __restrict__ add,
+    const float* __restrict__ bias,
+    float4* __restrict__ out,
+    long long nvec,
+    long long channels,
+    long long spatial_volume)
+{
+    long long v = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long step = (long long)gridDim.x * blockDim.x;
+
+    for (; v < nvec; v += step) {
+        const float4 a = conv[v];
+        const float4 b = add[v];
+        const long long base = v * 4;
+        float4 r;
+
+        long long i = base;
+        float y = a.x + bias[(i / spatial_volume) % channels];
+        y = y + b.x;
+        float h = y * fminf(fmaxf(y + 3.0f, 0.0f), 6.0f);
+        r.x = y * (h * (1.0f / 6.0f));
+
+        i = base + 1;
+        y = a.y + bias[(i / spatial_volume) % channels];
+        y = y + b.y;
+        h = y * fminf(fmaxf(y + 3.0f, 0.0f), 6.0f);
+        r.y = y * (h * (1.0f / 6.0f));
+
+        i = base + 2;
+        y = a.z + bias[(i / spatial_volume) % channels];
+        y = y + b.z;
+        h = y * fminf(fmaxf(y + 3.0f, 0.0f), 6.0f);
+        r.z = y * (h * (1.0f / 6.0f));
+
+        i = base + 3;
+        y = a.w + bias[(i / spatial_volume) % channels];
+        y = y + b.w;
+        h = y * fminf(fmaxf(y + 3.0f, 0.0f), 6.0f);
+        r.w = y * (h * (1.0f / 6.0f));
+
+        out[v] = r;
+    }
+}
+
+torch::Tensor fused_epilogue_cuda(
+    torch::Tensor conv,
+    torch::Tensor add,
+    torch::Tensor bias) {
+    TORCH_CHECK(conv.is_cuda() && add.is_cuda() && bias.is_cuda(),
+                "inputs must be CUDA tensors");
+    TORCH_CHECK(conv.scalar_type() == at::kFloat &&
+                add.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat,
+                "inputs must be float32");
+    TORCH_CHECK(conv.is_contiguous() && add.is_contiguous() &&
+                bias.is_contiguous(),
+                "inputs must be contiguous");
+    TORCH_CHECK(conv.sizes() == add.sizes(), "input shapes must match");
+    TORCH_CHECK(conv.dim() == 5, "conv must be a 5D tensor");
+
+    const c10::cuda::CUDAGuard device_guard(conv.device());
+    const long long channels = conv.size(1);
+    const long long spatial_volume = conv.size(2) * conv.size(3) * conv.size(4);
+    TORCH_CHECK(bias.numel() == channels, "bias size must match channel count");
+
+    const long long n = conv.numel();
+    TORCH_CHECK(n % 4 == 0, "element count must be divisible by 4");
+
+    auto out = torch::empty_like(conv, torch::MemoryFormat::Contiguous);
+    const long long nvec = n / 4;
+    if (nvec == 0) {
+        return out;
+    }
+
+    constexpr int threads = 256;
+    const int blocks = (int)((nvec + threads * 4 - 1) / (threads * 4));
+
+    fused_epilogue_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const float4*>(conv.data_ptr<float>()),
+        reinterpret_cast<const float4*>(add.data_ptr<float>()),
+        bias.data_ptr<float>(),
+        reinterpret_cast<float4*>(out.data_ptr<float>()),
+        nvec,
+        channels,
+        spatial_volume);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_fused_epilogue = load_inline(
+    name="conv_transpose3d_fused_bias_epilogue",
+    cpp_sources=_CPP_SOURCE,
+    cuda_sources=_CUDA_SOURCE,
+    functions=["fused_epilogue"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        stride,
+        padding,
+        output_padding,
+        bias_shape,
+    ):
+        super().__init__()
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride=stride,
+            padding=padding,
+            output_padding=output_padding,
+        )
+        # Retained for parity with the original module; it is unused in forward.
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+
+    def forward(self, x, add_input):
+        conv = F.conv_transpose3d(
+            x,
+            self.conv_transpose.weight,
+            bias=None,
+            stride=self.conv_transpose.stride,
+            padding=self.conv_transpose.padding,
+            output_padding=self.conv_transpose.output_padding,
+            groups=self.conv_transpose.groups,
+            dilation=self.conv_transpose.dilation,
+        )
+        return _fused_epilogue.fused_epilogue(
+            conv, add_input, self.conv_transpose.bias
+        )
+
+The latency of this code was 6.04 ms (3.8x T_SOL).
+Profile of this code (torch.profiler, GPU time per forward call, total 5.69 ms):
+GPU kernels: fused_epilogue_kernel(float4 const*, float4 const*, float const*, float4*, long long, long long, long long) 2.35 ms (41%); sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x32_stage3_warpsize4x... 1.66 ms (29%); void cudnn::engines_precompiled::nhwcToNchwKernel<float, float, float, true, false, (cudnnKernelDataType_t)... 1.53 ms (27%); void cudnn::engines_precompiled::nchwToNhwcKernel<float, float, float, false, true, (cudnnKernelDataType_t)... 0.11 ms (2%); void xmma__5x_cudnn::implicit_gemm::strided_dgrad_indexed::kernel_helper_stage_3<xmma__5x_cudnn::implicit_g... 0.02 ms (0%); void xmma__5x_cudnn::implicit_gemm::strided_dgrad_indexed::kernel_helper_stage_2<xmma__5x_cudnn::implicit_g... 0.00 ms (0%)
+PyTorch operators (self GPU time): aten::cudnn_convolution_transpose 3.33 ms (59%)
+Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):
+fused_epilogue_kernel(const float4 *, const float4 *, const float *, float4 *, long lon...: 2.35 ms, DRAM 88% of peak, SM 40%, occupancy 60%, tensor pipe 0%, L1 hit 8%, L2 hit 50%, 44 registers/thread
+sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x...: 1.63 ms, DRAM 64% of peak, SM 37%, occupancy 12%, tensor pipe 23%, L1 hit 2%, L2 hit 83%, 227 registers/thread
+void cudnn::nhwcToNchwKernel<float, float, float, 1, 0, 0>(cudnn::nhwc2nchw_params_t<T3...: 1.54 ms, DRAM 90% of peak, SM 23%, occupancy 96%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 32 registers/thread
+void cudnn::nchwToNhwcKernel<float, float, float, 0, 1, 2>(cudnn::nchw2nhwc_params_t<T3...: 0.10 ms, DRAM 84% of peak, SM 26%, occupancy 94%, tensor pipe 0%, L1 hit 0%, L2 hit 61%, 32 registers/thread
+
+Hardware facts (measured on this run's GPU): NVIDIA A100-PCIE-40GB, DRAM bandwidth 1381 GB/s, dense matmul rates FP32 18 / TF32 129 / FP16 256 TFLOP/s.
+This problem: 58.0 GFLOP of matmul/convolution work and 2215 MB that must cross DRAM at least once, so no kernel can be faster than T_SOL = 1.60 ms (speed of light; the problem is memory-bound at that limit). Latencies above are also given as multiples of T_SOL: aim at the largest gap.
+Please carefully review the program to identify any inefficiencies. 
+Speedup can be increased by using the following optimizations:
+<optimizations>: 
+1. Use shared memory to reduce global memory bandwidth usage
+2. Cache redundantly computed data in shared memory
+3. Use pointers to global memory rather than copying to shared memory
+4. Minimize number of synchronization points
+5. Store more data and reduce at the end rather than using atomic operations
+6. Use grid-stride loops
+7. Tile operations for optimal cache utilization
+8. overlap host-to-device transfers with the CUDA-Graph replay
+9. Loop unrolling (#pragma unroll)
+10. Use PyTorch's tensor core APIs (torch.eval_backends.cuda.matmul.allow_tf32, torch.eval_backends.cudnn.allow_tf32, torch.amp) to enable Tensor Cores
+11. Leverage fused operations in cuDNN (e.g. convolution + bias + ReLU)
+12. Memory Coalescing: optimize CUDA kernel performance by ensuring threads in the same warp access contiguous memory locations
+13. Pre-allocate input and output tensors during graph initialization and reuse them
+14. Merge low-level operations
+15. Minimize data movement
+16. Use built-in CUDA primitive functions
+17. Simplify operations where possible
+18. Any other optimizations that you think are relevant
+
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Come up with a plan to apply exactly one of the <optimizations> to address the inefficiencies of the above code and reduce its execution time. The plan should be specific to this code and explain how to change it.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Limit the scope of the plan to the selected optimization.
+
+End the plan with exactly one line of the form `Prediction: <the kernel or op that gets faster>: <X> ms -> <Y> ms; total <A> ms -> <B> ms; because <the bottleneck this removes>`, using the profile and hardware facts above for the numbers.
+Remember that this is phase 3 out of 8 optimization phases.

@@ -1,0 +1,569 @@
+{'correct': False}
+Prev latency: 0.413
+New latency: N/A
+Plan: **Apply optimization 11: CUDA graph capture.** The kernel already uses `float4` accesses, and the profile shows it is near the DRAM bandwidth limit, so changing its memory access pattern is unlikely to reduce its 0.39 ms GPU time. The remaining opportunity is the gap between the 0.39 ms GPU time and 0.413 ms end-to-end latency.
+
+Keep `gelu_vectorized_kernel` unchanged. In the extension wrapper, capture its launch in a CUDA graph once per device and element count. On each `forward`, allocate a fresh output as before, update the graph’s kernel-node parameters with the current input and output pointers using `cudaGraphExecKernelNodeSetParams`, and replay the graph on the current stream. Use separate graph-exec instances if needed to avoid updating one while a prior replay is in flight. This preserves fresh outputs and supports changing input pointers, while reducing repeated launch overhead; it does not reduce the irreducible input/output memory traffic.
+
+Prediction: CUDA graph replay dispatch: 0.023 ms -> 0.020 ms; total 0.413 ms -> 0.410 ms; because it reduces repeated host-side kernel launch overhead while the GPU kernel remains DRAM-bandwidth-bound.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
+
+# From https://github.com/karpathy/minGPT/blob/master/mingpt/model.py
+
+class ModelNew(nn.Module):
+    """
+    Implementation of the GELU activation function currently in Google BERT repo (identical to OpenAI GPT).
+    Reference: Gaussian Error Linear Units (GELU) paper: https://arxiv.org/abs/1606.08415
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x):
+        return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
+
+batch_size = 8192
+dim = 8192
+
+def get_inputs():
+    return [torch.rand(batch_size, dim)]
+
+def get_init_inputs():
+    return []''',
+score=3.55,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 3.50 ms):', 'GPU kernels: void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, float, at::native... 1.17 ms (33%); void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native... 0.58 ms (17%); void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul... 0.58 ms (16%); void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<float>, std::array<char... 0.39 ms (11%); void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{l... 0.39 ms (11%); void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::pow_tensor_scalar_kern... 0.39 ms (11%)', 'PyTorch operators (self GPU time): aten::mul 1.75 ms (50%); aten::add 0.97 ms (28%); aten::tanh 0.39 ms (11%); aten::pow 0.39 ms (11%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void vectorized_elementwise_kernel<4, BinaryFunctor<float, float, float, binary_interna...: 0.58 ms, DRAM 88% of peak, SM 3%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 32 registers/thread', 'void vectorized_elementwise_kernel<4, CUDAFunctor_add<float>, array<char *, 3>, 0>(int,...: 0.58 ms, DRAM 88% of peak, SM 3%, occupancy 83%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 32 registers/thread', 'void vectorized_elementwise_kernel<4, AUnaryFunctor<float, float, float, binary_interna...: 0.38 ms, DRAM 88% of peak, SM 4%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 28 registers/thread', 'void vectorized_elementwise_kernel<4, void unnamed>::pow_tensor_scalar_kernel_impl<floa...: 0.38 ms, DRAM 89% of peak, SM 5%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 30 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''### Selected optimization: fuse GELU into one inline CUDA kernel
+
+Replace the separate PyTorch `pow`, `add`, `tanh`, and `mul` operations with a single custom CUDA kernel compiled using `torch.utils.cpp_extension.load_inline`.
+
+`ModelNew.forward` would allocate an output tensor with `torch.empty_like(x)`, then call a C++ launcher that starts one CUDA kernel over the contiguous input. Each thread loads one element, computes the existing expression, and writes one output element:
+
+```text
+x3 = x * x * x
+t  = tanhf(0.7978845608028654f * (x + 0.044715f * x3))
+y  = (0.5f * x) * (1.0f + t)
+```
+
+Use the input’s element count to configure the launch, with bounds checking in the kernel. Keep the computation in FP32 and avoid `--use_fast_math` to preserve numerical accuracy; the small rounding differences from fused arithmetic should remain within tolerance.
+
+This changes the operation from multiple full-tensor passes and intermediate allocations to one pass that reads `x` and writes `y`. It directly targets the profiled overhead from the separate elementwise kernels while retaining the same shape, dtype, and GELU approximation. The CUDA kernel and its launcher should be defined in `cuda_sources` and `cpp_sources` passed to `load_inline`, respectively.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+gelu_cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor gelu_cuda(torch::Tensor x);
+"""
+
+gelu_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+
+__global__ void gelu_kernel(const float* x, float* y, int64_t n) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        const float v = x[idx];
+        const float x3 = v * v * v;
+        const float t = tanhf(0.7978845608028654f * (v + 0.044715f * x3));
+        y[idx] = (0.5f * v) * (1.0f + t);
+    }
+}
+
+torch::Tensor gelu_cuda(torch::Tensor x) {
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == at::kFloat, "x must be float32");
+    TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    auto y = torch::empty_like(x);
+    const int64_t n = x.numel();
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((n + threads - 1) / threads);
+
+    if (n > 0) {
+        gelu_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            x.data_ptr<float>(), y.data_ptr<float>(), n);
+    }
+    return y;
+}
+"""
+
+gelu_extension = load_inline(
+    name="fused_gelu_cuda",
+    cpp_sources=gelu_cpp_source,
+    cuda_sources=gelu_cuda_source,
+    functions=["gelu_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x):
+        return gelu_extension.gelu_cuda(x)
+''',
+score=0.594,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 0.60 ms):', 'GPU kernels: gelu_kernel(float const*, float*, long) 0.60 ms (100%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'gelu_kernel(const float *, float *, long): 0.40 ms, DRAM 84% of peak, SM 39%, occupancy 85%, tensor pipe 2%, L1 hit 0%, L2 hit 62%, 16 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''### Plan
+
+The GELU operation is already implemented as an inline CUDA kernel, so there is no remaining PyTorch GELU operation to convert. I would keep the operation fused in CUDA and change its scalar-per-thread implementation to process four adjacent elements per thread. This enables aligned `float4` loads and stores for the common case, while handling unaligned tensors and the final partial vector safely. The GELU formula remains unchanged.
+
+The kernel is already close to the DRAM bandwidth limit, so the potential gain is limited. Vectorized memory instructions and four times fewer threads/blocks may reduce overhead without adding intermediate tensors or launches.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+gelu_cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor gelu_cuda(torch::Tensor x);
+"""
+
+gelu_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+__device__ __forceinline__ float gelu_one(float v) {
+    const float x3 = v * v * v;
+    const float t = tanhf(0.7978845608028654f * (v + 0.044715f * x3));
+    return (0.5f * v) * (1.0f + t);
+}
+
+__global__ void gelu_vectorized_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int64_t n
+) {
+    const int64_t base =
+        (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+
+    if (base >= n) {
+        return;
+    }
+
+    // PyTorch allocations are normally aligned; retain a safe path for
+    // contiguous tensors whose storage offset makes their data pointer unaligned.
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) |
+          reinterpret_cast<uintptr_t>(y)) & 0xF) == 0;
+
+    if (aligned && base + 3 < n) {
+        const float4 a = reinterpret_cast<const float4*>(x)[base / 4];
+        float4 b;
+        b.x = gelu_one(a.x);
+        b.y = gelu_one(a.y);
+        b.z = gelu_one(a.z);
+        b.w = gelu_one(a.w);
+        reinterpret_cast<float4*>(y)[base / 4] = b;
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int64_t idx = base + k;
+            if (idx < n) {
+                y[idx] = gelu_one(x[idx]);
+            }
+        }
+    }
+}
+
+torch::Tensor gelu_cuda(torch::Tensor x) {
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == at::kFloat, "x must be float32");
+    TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    auto y = torch::empty_like(x);
+    const int64_t n = x.numel();
+
+    constexpr int threads = 256;
+    constexpr int elements_per_thread = 4;
+    const int64_t elements_per_block = threads * elements_per_thread;
+    const int blocks = static_cast<int>(
+        (n + elements_per_block - 1) / elements_per_block
+    );
+
+    if (n > 0) {
+        gelu_vectorized_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            x.data_ptr<float>(), y.data_ptr<float>(), n
+        );
+    }
+    return y;
+}
+"""
+
+gelu_extension = load_inline(
+    name="fused_gelu_vectorized_cuda",
+    cpp_sources=gelu_cpp_source,
+    cuda_sources=gelu_cuda_source,
+    functions=["gelu_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x):
+        return gelu_extension.gelu_cuda(x)
+```''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+gelu_cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor gelu_cuda(torch::Tensor x);
+"""
+
+gelu_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+__device__ __forceinline__ float gelu_one(float v) {
+    const float x3 = v * v * v;
+    const float t = tanhf(0.7978845608028654f * (v + 0.044715f * x3));
+    return (0.5f * v) * (1.0f + t);
+}
+
+__global__ void gelu_vectorized_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int64_t n
+) {
+    const int64_t base =
+        (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+
+    if (base >= n) {
+        return;
+    }
+
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) |
+          reinterpret_cast<uintptr_t>(y)) & 0xF) == 0;
+
+    if (aligned && base + 3 < n) {
+        const float4 a = reinterpret_cast<const float4*>(x)[base / 4];
+        float4 b;
+        b.x = gelu_one(a.x);
+        b.y = gelu_one(a.y);
+        b.z = gelu_one(a.z);
+        b.w = gelu_one(a.w);
+        reinterpret_cast<float4*>(y)[base / 4] = b;
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int64_t idx = base + k;
+            if (idx < n) {
+                y[idx] = gelu_one(x[idx]);
+            }
+        }
+    }
+}
+
+torch::Tensor gelu_cuda(torch::Tensor x) {
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == at::kFloat, "x must be float32");
+    TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    auto y = torch::empty_like(x);
+    const int64_t n = x.numel();
+
+    constexpr int threads = 256;
+    constexpr int elements_per_thread = 4;
+    constexpr int64_t elements_per_block = threads * elements_per_thread;
+    const int blocks = static_cast<int>(
+        (n + elements_per_block - 1) / elements_per_block
+    );
+
+    if (n > 0) {
+        gelu_vectorized_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            x.data_ptr<float>(), y.data_ptr<float>(), n
+        );
+    }
+    return y;
+}
+"""
+
+gelu_extension = load_inline(
+    name="fused_gelu_vectorized_cuda",
+    cpp_sources=gelu_cpp_source,
+    cuda_sources=gelu_cuda_source,
+    functions=["gelu_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x):
+        return gelu_extension.gelu_cuda(x)
+''',
+score=0.413,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 0.39 ms):', 'GPU kernels: gelu_vectorized_kernel(float const*, float*, long) 0.39 ms (100%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'gelu_vectorized_kernel(const float *, float *, long): 0.37 ms, DRAM 90% of peak, SM 30%, occupancy 87%, tensor pipe 1%, L1 hit 0%, L2 hit 62%, 27 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''**Apply optimization 11: CUDA graph capture.** The kernel already uses `float4` accesses, and the profile shows it is near the DRAM bandwidth limit, so changing its memory access pattern is unlikely to reduce its 0.39 ms GPU time. The remaining opportunity is the gap between the 0.39 ms GPU time and 0.413 ms end-to-end latency.
+
+Keep `gelu_vectorized_kernel` unchanged. In the extension wrapper, capture its launch in a CUDA graph once per device and element count. On each `forward`, allocate a fresh output as before, update the graph’s kernel-node parameters with the current input and output pointers using `cudaGraphExecKernelNodeSetParams`, and replay the graph on the current stream. Use separate graph-exec instances if needed to avoid updating one while a prior replay is in flight. This preserves fresh outputs and supports changing input pointers, while reducing repeated launch overhead; it does not reduce the irreducible input/output memory traffic.
+
+Prediction: CUDA graph replay dispatch: 0.023 ms -> 0.020 ms; total 0.413 ms -> 0.410 ms; because it reduces repeated host-side kernel launch overhead while the GPU kernel remains DRAM-bandwidth-bound.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+gelu_cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor gelu_cuda(torch::Tensor x);
+"""
+
+gelu_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <vector>
+
+__device__ __forceinline__ float gelu_one(float v) {
+    const float x3 = v * v * v;
+    const float t = tanhf(0.7978845608028654f * (v + 0.044715f * x3));
+    return (0.5f * v) * (1.0f + t);
+}
+
+__global__ void gelu_vectorized_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int64_t n
+) {
+    const int64_t base =
+        (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+
+    if (base >= n) {
+        return;
+    }
+
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(x) |
+          reinterpret_cast<uintptr_t>(y)) & 0xF) == 0;
+
+    if (aligned && base + 3 < n) {
+        const float4 a = reinterpret_cast<const float4*>(x)[base / 4];
+        float4 b;
+        b.x = gelu_one(a.x);
+        b.y = gelu_one(a.y);
+        b.z = gelu_one(a.z);
+        b.w = gelu_one(a.w);
+        reinterpret_cast<float4*>(y)[base / 4] = b;
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int64_t idx = base + k;
+            if (idx < n) {
+                y[idx] = gelu_one(x[idx]);
+            }
+        }
+    }
+}
+
+struct GraphSlot {
+    cudaGraphExec_t exec = nullptr;
+    cudaEvent_t done = nullptr;
+    bool has_launch = false;
+};
+
+struct GraphEntry {
+    cudaGraph_t graph = nullptr;
+    cudaGraphNode_t kernel_node = nullptr;
+    std::vector<GraphSlot> slots;
+};
+
+static std::mutex graph_mutex;
+static std::map<std::pair<int, int64_t>, GraphEntry> graph_cache;
+
+static void add_graph_slot(GraphEntry& entry) {
+    GraphSlot slot;
+    C10_CUDA_CHECK(cudaGraphInstantiate(
+        &slot.exec, entry.graph, nullptr, nullptr, 0));
+    C10_CUDA_CHECK(cudaEventCreateWithFlags(
+        &slot.done, cudaEventDisableTiming));
+    entry.slots.push_back(slot);
+}
+
+torch::Tensor gelu_cuda(torch::Tensor x) {
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == at::kFloat, "x must be float32");
+    TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    auto y = torch::empty_like(x);
+    const int64_t n = x.numel();
+
+    if (n == 0) {
+        return y;
+    }
+
+    constexpr int threads = 256;
+    constexpr int elements_per_thread = 4;
+    constexpr int64_t elements_per_block = threads * elements_per_thread;
+    const int blocks = static_cast<int>(
+        (n + elements_per_block - 1) / elements_per_block
+    );
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const auto key = std::make_pair(x.get_device(), n);
+
+    std::lock_guard<std::mutex> lock(graph_mutex);
+    auto it = graph_cache.find(key);
+
+    if (it == graph_cache.end()) {
+        C10_CUDA_CHECK(cudaStreamBeginCapture(
+            stream, cudaStreamCaptureModeThreadLocal));
+
+        gelu_vectorized_kernel<<<blocks, threads, 0, stream>>>(
+            x.data_ptr<float>(), y.data_ptr<float>(), n);
+
+        cudaGraph_t graph = nullptr;
+        C10_CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+
+        GraphEntry entry;
+        entry.graph = graph;
+
+        size_t node_count = 0;
+        C10_CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &node_count));
+        std::vector<cudaGraphNode_t> nodes(node_count);
+        C10_CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &node_count));
+
+        for (cudaGraphNode_t node : nodes) {
+            cudaGraphNodeType type;
+            C10_CUDA_CHECK(cudaGraphNodeGetType(node, &type));
+            if (type == cudaGraphNodeTypeKernel) {
+                entry.kernel_node = node;
+                break;
+            }
+        }
+        TORCH_CHECK(entry.kernel_node != nullptr, "GELU graph has no kernel node");
+
+        add_graph_slot(entry);
+        it = graph_cache.emplace(key, std::move(entry)).first;
+    }
+
+    GraphEntry& entry = it->second;
+    GraphSlot* selected = nullptr;
+
+    for (auto& slot : entry.slots) {
+        if (!slot.has_launch) {
+            selected = &slot;
+            break;
+        }
+
+        cudaError_t status = cudaEventQuery(slot.done);
+        if (status == cudaSuccess) {
+            selected = &slot;
+            break;
+        }
+        if (status != cudaErrorNotReady) {
+            C10_CUDA_CHECK(status);
+        }
+    }
+
+    // Keep separate executable instances when earlier replays are still in flight.
+    if (selected == nullptr) {
+        add_graph_slot(entry);
+        selected = &entry.slots.back();
+    }
+
+    const float* x_ptr = x.data_ptr<float>();
+    float* y_ptr = y.data_ptr<float>();
+    int64_t kernel_n = n;
+    void* kernel_args[] = {&x_ptr, &y_ptr, &kernel_n};
+
+    cudaKernelNodeParams params{};
+    params.func = reinterpret_cast<void*>(gelu_vectorized_kernel);
+    params.gridDim = dim3(blocks);
+    params.blockDim = dim3(threads);
+    params.sharedMemBytes = 0;
+    params.kernelParams = kernel_args;
+    params.extra = nullptr;
+
+    C10_CUDA_CHECK(cudaGraphExecKernelNodeSetParams(
+        selected->exec, entry.kernel_node, &params));
+    C10_CUDA_CHECK(cudaGraphLaunch(selected->exec, stream));
+    C10_CUDA_CHECK(cudaEventRecord(selected->done, stream));
+    selected->has_launch = true;
+
+    return y;
+}
+"""
+
+gelu_extension = load_inline(
+    name="fused_gelu_cuda_graph",
+    cpp_sources=gelu_cpp_source,
+    cuda_sources=gelu_cuda_source,
+    functions=["gelu_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x):
+        return gelu_extension.gelu_cuda(x)
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)
