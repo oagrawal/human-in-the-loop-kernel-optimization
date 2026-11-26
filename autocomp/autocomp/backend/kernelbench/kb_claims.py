@@ -1,0 +1,341 @@
+# LOCAL PATCH (new file, experiment 10): claims about one optimization step, and the deterministic checker.
+#
+# A plan's prediction and an explainer's note are both written as a JSON object of claims at three levels:
+#   source   (what changed in the code)   checked against the profile's kernel list and the code (parent vs child)
+#   hardware (why it is faster / slower)  checked against Nsight Compute counters (parent vs child)
+#   amount   (by how much)                checked against measured times
+# Every claim gets "verified", "refuted" or "unverifiable" (malformed, or the data to test it is missing).
+# Used inside the search (AUTOCOMP_CLAIMS=1, search.py) and by experiments/10_verified_notes/analyze.py.
+# Stdlib only (scripts/tests/test_kb_claims.py loads it without torch).
+#
+# A measurement ("meas") of one kernel is a dict:
+#   {"total_ms": eval latency, "kernels": {gpu kernel name: ms per call} (torch.profiler),
+#    "ncu": [{"name", "ms", "dram_pct", "sm_pct", "occupancy_pct", "l1_hit_pct", "l2_hit_pct", "tensor_pct", "regs",
+#             "dram_bytes", "bank_conflicts", "instructions"}] (kb_ncu.parse_csv), "code": source}
+import difflib
+import json
+import re
+
+# ---------------------------------------------------------------- vocabulary
+
+# source: change -> (what it means, how it is checked)
+SOURCE = {
+    "fused": "the named kernels were merged into fewer kernels (named kernels gone, fewer kernels in total)",
+    "removed_kernel": "the named kernel no longer runs (e.g. a layout conversion or a library kernel was removed)",
+    "custom_kernel_added": "more custom CUDA kernels (__global__) in the code",
+    "layout_change": "a different tensor memory layout (channels_last / memory_format / NHWC) in the code",
+    "tensor_core_code": "Tensor Core code or settings added (mma / wmma / TF32)",
+    "shared_memory": "more shared memory (__shared__) use in the code",
+    "vectorized_access": "wider loads / stores (float2 / float4 / int4) in the code",
+    "async_copy": "asynchronous copies (cp.async / memcpy_async / __pipeline) in the code",
+    "loop_unrolling": "more unrolled loops (#pragma unroll) in the code",
+    "autotune": "library autotuning turned on (cudnn.benchmark) in the code",
+}
+# hardware: mechanism -> (ncu field, direction, what it means)
+HARDWARE = {
+    "tensor_cores_up": ("tensor_pct", +1, "more Tensor Core use"),
+    "dram_bytes_down": ("dram_bytes", -1, "fewer bytes moved to / from main memory (DRAM)"),
+    "occupancy_up": ("occupancy_pct", +1, "more warps active per SM (more parallelism)"),
+    "sm_busy_up": ("sm_pct", +1, "the SMs (processors) are busier"),
+    "l1_hit_up": ("l1_hit_pct", +1, "more L1 cache hits (better reuse)"),
+    "l2_hit_up": ("l2_hit_pct", +1, "more L2 cache hits (better reuse)"),
+    "bank_conflicts_down": ("bank_conflicts", -1, "fewer shared-memory bank conflicts"),
+    "instructions_down": ("instructions", -1, "fewer instructions executed (less work)"),
+    "registers_down": ("regs", -1, "fewer registers per thread"),
+    "fewer_launches": (None, -1, "fewer GPU kernels launched per call"),
+}
+PCT_FIELDS = {"tensor_pct", "occupancy_pct", "sm_pct", "l1_hit_pct", "l2_hit_pct"}
+PCT_MIN = 3.0       # percentage fields: a change must be at least 3 points
+REL_MIN = 0.10      # other counters: at least 10%
+AMOUNT_TOL = 0.25   # a predicted time is right if the measured time is within 25% of it
+_STOP = {"kernel", "kernels", "the", "op", "ops", "and", "of", "custom", "cuda", "void", "float", "const", "int",
+         "unnamed", "native", "at", "launch", "time"}
+
+TEMPLATE = (
+    '{"source": [{"change": "<one of: ' + " | ".join(SOURCE) + '>", "kernels": ["<kernel name>", ...], '
+    '"detail": "<free text>"}],\n'
+    ' "hardware": [{"mechanism": "<one of: ' + " | ".join(HARDWARE) + '>", '
+    '"kernel": "<kernel name, or empty for the whole program>", "detail": "<free text>"}],\n'
+    ' "amount": {"kernel": "<kernel name>", "kernel_ms": [<before>, <after>], "total_ms": [<before>, <after>]},\n'
+    ' "summary": "<one plain-English sentence for a human reader>"}\n'
+    '"change" and "mechanism" must be exactly one of the listed words; put any description in "detail".')
+
+
+def vocabulary_text() -> str:
+    return ("Allowed source changes: " + "; ".join(f"{k} ({v})" for k, v in SOURCE.items()) + ".\n"
+            "Allowed hardware mechanisms: " + "; ".join(f"{k} ({v[2]})" for k, v in HARDWARE.items()) + ".\n"
+            "Kernel names: as they appear in the profile (a distinctive part of the name is enough).")
+
+
+PREDICTION_RULE = (
+    "End the plan with a JSON block (```json ... ```) predicting the effect of this change, in this format:\n"
+    + TEMPLATE + "\n" + vocabulary_text() + "\nUse the profile above for the before times. Claim only what you expect.")
+
+# ---------------------------------------------------------------- parsing
+
+
+def parse(text):
+    """The last JSON object in text with any of source / hardware / amount; None if there is none."""
+    if not text:
+        return None
+    for block in reversed(re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S) or []):
+        obj = _load(block)
+        if obj is not None:
+            return obj
+    starts = [m.start() for m in re.finditer(r"\{", text)]
+    for s in reversed(starts):  # a bare object: try from each '{' to the last '}'
+        obj = _load(text[s:text.rfind("}") + 1])
+        if obj is not None:
+            return obj
+    return None
+
+
+def _load(s):
+    try:
+        obj = json.loads(s)
+    except (ValueError, TypeError):
+        return None
+    return obj if isinstance(obj, dict) and any(k in obj for k in ("source", "hardware", "amount")) else None
+
+
+def claims_of(obj) -> list:
+    """Flat list of claims: {"level", "key", "kernels" / "kernel", "values"}; malformed entries become key None."""
+    out = []
+    if not obj:
+        return out
+    for c in obj.get("source") or []:
+        c = c if isinstance(c, dict) else {}
+        out.append({"level": "source", "key": c.get("change"), "kernels": [k for k in c.get("kernels") or [] if k],
+                    "detail": c.get("detail")})
+    for c in obj.get("hardware") or []:
+        c = c if isinstance(c, dict) else {}
+        out.append({"level": "hardware", "key": c.get("mechanism"), "kernel": c.get("kernel") or "",
+                    "detail": c.get("detail")})
+    a = obj.get("amount") or {}
+    if isinstance(a, dict):
+        if a.get("total_ms") is not None:
+            out.append({"level": "amount", "key": "total_ms", "values": a.get("total_ms")})
+        if a.get("kernel_ms") is not None:
+            out.append({"level": "amount", "key": "kernel_ms", "kernel": a.get("kernel") or "", "values": a.get("kernel_ms")})
+    return out
+
+# ---------------------------------------------------------------- matching measurements
+
+
+def _words(name):
+    return [w for w in re.findall(r"[a-z0-9]+", (name or "").lower()) if len(w) >= 3 and w not in _STOP]
+
+
+def _matches(claim_name, kernel_name):
+    """At least half of the claim name's distinctive words appear in the kernel name."""
+    words = _words(claim_name)
+    return bool(words) and 2 * sum(w in kernel_name.lower() for w in words) >= len(words)
+
+
+def _kernel_ms(meas, name):
+    """Summed ms of the profile's kernels matching name; None if none match."""
+    hit = [ms for k, ms in (meas.get("kernels") or {}).items() if _matches(name, k)]
+    return sum(hit) if hit else None
+
+
+def _ncu_rows(meas, name=""):
+    rows = meas.get("ncu") or []
+    return [r for r in rows if _matches(name, r["name"])] if name else rows
+
+
+def _counter(rows, field):
+    """A counter over rows: summed for bytes / counts, time-weighted mean for percentages, max for registers."""
+    vals = [(r.get(field), r.get("ms") or 0.0) for r in rows if r.get(field) is not None]
+    if not vals:
+        return None
+    if field in PCT_FIELDS:
+        w = sum(ms for _, ms in vals)
+        return sum(v * ms for v, ms in vals) / w if w > 0 else sum(v for v, _ in vals) / len(vals)
+    return max(v for v, _ in vals) if field == "regs" else sum(v for v, _ in vals)
+
+
+def _moved(before, after, field, direction):
+    if before is None or after is None:
+        return None
+    delta = (after - before) * direction
+    if field in PCT_FIELDS:
+        return delta >= PCT_MIN
+    return delta >= REL_MIN * max(abs(before), 1e-12)
+
+
+def _count(code, pattern):
+    return len(re.findall(pattern, code or ""))
+
+
+CODE_PATTERNS = {
+    "custom_kernel_added": r"__global__",
+    "layout_change": r"channels_last|memory_format|NHWC|nhwc",
+    "tensor_core_code": r"\bmma\b|mma\.sync|wmma|tf32|TF32",
+    "shared_memory": r"__shared__",
+    "vectorized_access": r"\b(float2|float4|int4|half2)\b",
+    "async_copy": r"cp\.async|memcpy_async|__pipeline",
+    "loop_unrolling": r"#pragma\s+unroll",
+    "autotune": r"cudnn\.benchmark\s*=\s*True",
+}
+
+# ---------------------------------------------------------------- the checker
+
+
+def check(claim, parent, child):
+    """(verdict, evidence) for one claim, given the parent's and child's measurements."""
+    level, key = claim["level"], claim.get("key")
+    if level == "source":
+        if key not in SOURCE:
+            return "unverifiable", f"unknown change {key!r}"
+        if key in ("fused", "removed_kernel"):
+            names = claim.get("kernels") or []
+            if not names:
+                return "unverifiable", "no kernel named"
+            # each name stands for the parent kernels it matches; those exact kernels must be gone from the child
+            # (a new fused kernel whose name shares a word, e.g. "min", must not count as the old one still running)
+            pk, ck = parent.get("kernels") or {}, child.get("kernels") or {}
+            matched = {n: [k for k in pk if _matches(n, k)] for n in names}
+            before = [n for n in names if matched[n]]
+            if not before:
+                return "unverifiable", f"no parent kernel matches {names}"
+            gone = [n for n in before if all(k not in ck for k in matched[n])]
+            fewer = len(child.get("kernels") or {}) < len(parent.get("kernels") or {})
+            ok = len(gone) == len(before) and (fewer or key == "removed_kernel")
+            n_p, n_c = len(parent.get("kernels") or {}), len(child.get("kernels") or {})
+            return ("verified" if ok else "refuted"), f"{len(gone)}/{len(before)} named kernels gone; kernels {n_p} -> {n_c}"
+        b, a = _count(parent.get("code"), CODE_PATTERNS[key]), _count(child.get("code"), CODE_PATTERNS[key])
+        if key in ("layout_change", "autotune", "tensor_core_code"):
+            ok = a > b or (key == "layout_change" and a != b)
+        else:
+            ok = a > b
+        return ("verified" if ok else "refuted"), f"occurrences in code {b} -> {a}"
+    if level == "hardware":
+        if key not in HARDWARE:
+            return "unverifiable", f"unknown mechanism {key!r}"
+        field, direction, _ = HARDWARE[key]
+        if field is None:  # fewer_launches
+            b, a = len(parent.get("kernels") or {}), len(child.get("kernels") or {})
+            if not b or not a:
+                return "unverifiable", "no profile"
+            return ("verified" if a < b else "refuted"), f"kernels per call {b} -> {a}"
+        name = claim.get("kernel") or ""
+        pr, cr = _ncu_rows(parent, name), _ncu_rows(child, name)
+        scope = name
+        if not pr or not cr:  # the named kernel is new or gone: compare the whole program
+            pr, cr, scope = _ncu_rows(parent), _ncu_rows(child), "whole program"
+        b, a = _counter(pr, field), _counter(cr, field)
+        moved = _moved(b, a, field, direction)
+        if moved is None:
+            return "unverifiable", f"no {field} counter"
+        return ("verified" if moved else "refuted"), f"{field} ({scope}) {_fmt(b)} -> {_fmt(a)}"
+    if level == "amount":
+        v = claim.get("values")
+        if not (isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v)):
+            return "unverifiable", f"not [before, after] numbers: {v!r}"
+        if key == "total_ms":
+            m = child.get("total_ms")
+        else:
+            m = _kernel_ms(child, claim.get("kernel") or "")
+            if m is None and _kernel_ms(parent, claim.get("kernel") or "") is not None:
+                m = 0.0  # the kernel is gone
+        if m is None:
+            return "unverifiable", "no measured time for it"
+        ok = abs(m - v[1]) <= AMOUNT_TOL * max(v[1], 0.05)
+        return ("verified" if ok else "refuted"), f"predicted {v[1]:.3g} ms, measured {m:.3g} ms"
+    return "unverifiable", f"unknown level {level!r}"
+
+
+def _fmt(x):
+    return "?" if x is None else (f"{x:.3g}" if abs(x) < 1e4 else f"{x:.3e}")
+
+
+def check_all(obj, parent, child) -> list:
+    """Every claim with its verdict and evidence."""
+    out = []
+    for c in claims_of(obj):
+        v, ev = check(c, parent, child)
+        out.append(c | {"verdict": v, "evidence": ev})
+    return out
+
+
+def coverage(checked, parent, child):
+    """Share of the step's measured GPU-time reduction in kernels named by verified claims (None if not faster)."""
+    pk, ck = parent.get("kernels") or {}, child.get("kernels") or {}
+    saved = sum(pk.values()) - sum(ck.values())
+    if saved <= 0:
+        return None
+    names = [n for c in checked if c["verdict"] == "verified" for n in (c.get("kernels") or [c.get("kernel") or ""]) if n]
+    hit = {k for k in pk if any(_matches(n, k) for n in names)}
+    explained = sum(pk[k] - ck.get(k, 0.0) for k in hit)
+    return max(0.0, min(1.0, explained / saved))
+
+
+def tally(checked) -> dict:
+    t = {"verified": 0, "refuted": 0, "unverifiable": 0}
+    for c in checked:
+        t[c["verdict"]] += 1
+    return t
+
+# ---------------------------------------------------------------- explainer prompt and notes
+
+
+def diff_text(parent_code, child_code, max_lines=400):
+    d = list(difflib.unified_diff((parent_code or "").splitlines(), (child_code or "").splitlines(),
+                                  "parent.py", "child.py", lineterm="", n=2))
+    return "\n".join(d[:max_lines]) + ("\n... (diff truncated)" if len(d) > max_lines else "")
+
+
+def measurements_text(parent, child):
+    def ncu_line(r):
+        return (f"  {r['name'][:80]}: {_fmt(r.get('ms'))} ms, tensor {_fmt(r.get('tensor_pct'))}%, DRAM "
+                f"{_fmt(r.get('dram_bytes'))} B, occupancy {_fmt(r.get('occupancy_pct'))}%, SM {_fmt(r.get('sm_pct'))}%, "
+                f"L1 hit {_fmt(r.get('l1_hit_pct'))}%, L2 hit {_fmt(r.get('l2_hit_pct'))}%, bank conflicts "
+                f"{_fmt(r.get('bank_conflicts'))}, instructions {_fmt(r.get('instructions'))}, {r.get('regs')} regs")
+    L = [f"Total latency: {_fmt(parent.get('total_ms'))} ms -> {_fmt(child.get('total_ms'))} ms."]
+    for tag, m in (("Before", parent), ("After", child)):
+        ks = sorted((m.get("kernels") or {}).items(), key=lambda kv: -kv[1])
+        L.append(f"{tag}, GPU kernels per call (torch.profiler): " + "; ".join(f"{k[:80]} {ms:.3g} ms" for k, ms in ks[:8]))
+        L.append(f"{tag}, Nsight Compute counters per kernel:")
+        L += [ncu_line(r) for r in (m.get("ncu") or [])[:6]]
+    return "\n".join(L)
+
+
+def explainer_prompt(mode, parent, child):
+    """mode 'diff': the code change only; 'grounded': plus the measured before / after profile and counters."""
+    p = ["You are explaining one step of an automated GPU kernel optimization to a human reader.",
+         "The step changed the parent program into the child program. Both compute the same result.",
+         "Code change (unified diff, parent -> child):", "```diff", diff_text(parent.get("code"), child.get("code")), "```"]
+    if mode == "grounded":
+        p += ["Measurements of the parent (before) and the child (after), on the same GPU:", measurements_text(parent, child)]
+    p += ["Explain what changed (source), why it made the program faster or slower (hardware), and by how much (amount).",
+          "Answer with only a JSON object in this format:", TEMPLATE, vocabulary_text(),
+          "Claim only what you can support; each claim will be checked against measurements."]
+    return "\n".join(p)
+
+
+_MARK = {"verified": "✓", "refuted": "✗", "unverifiable": "?"}
+
+
+def _claim_text(c):
+    k = c.get("key")
+    if c["level"] == "source":
+        return f"{k} {c.get('kernels') or ''}".strip()
+    if c["level"] == "hardware":
+        return f"{k}" + (f" in {c['kernel']}" if c.get("kernel") else "")
+    return f"{k} {c.get('kernel') or ''} {c.get('values')}".replace("  ", " ")
+
+
+def note_text(step, parent_ms, child_ms, outcome, prediction, explanation=None, summary=None):
+    """One line per step for the planner: what it predicted / what the explainer said, each claim checked."""
+    head = f"Step {step}: {_fmt(parent_ms)} -> {_fmt(child_ms)} ms" if outcome == "correct" else f"Step {step}: {outcome}"
+    parts = [head]
+    for tag, checked in (("predicted", prediction), ("explained", explanation)):
+        if checked:
+            parts.append(f"{tag}: " + "; ".join(f"{_MARK[c['verdict']]} {_claim_text(c)} ({c['evidence']})" for c in checked))
+    if summary:
+        parts.append(f"summary: {summary}")
+    return " | ".join(parts)
+
+
+NOTES_HEADER = ("Notes from earlier steps on this kernel and its ancestors. Each claim was checked against "
+                "measurements: ✓ verified, ✗ refuted, ? unverifiable.")

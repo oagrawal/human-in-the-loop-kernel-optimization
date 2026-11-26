@@ -29,6 +29,21 @@ KB_PROFILE = os.environ.get("AUTOCOMP_KB_PROFILE") == "1"
 # Prediction line, which scripts/explain_run.py checks against measurements. See hw_facts.py.
 from autocomp.agents.cuda import hw_facts
 HW_SOL = hw_facts.load_sol()
+# LOCAL PATCH (experiment 10): AUTOCOMP_CLAIMS=1: plans end with kb_claims.py's JSON claim template (instead of the
+# Prediction line), and the plan prompt shows the checked notes of the kernel's lineage and of steps already tried
+# from it (search.py _check_steps).
+from autocomp.backend.kernelbench import kb_claims
+CLAIMS = os.environ.get("AUTOCOMP_CLAIMS") == "1"
+NOTES_LINEAGE, NOTES_TRIED = 4, 6  # notes per plan prompt: steps that led to this kernel, steps tried from it
+
+
+def _notes(cand) -> list:
+    lineage, c = [], cand
+    while c is not None and len(lineage) < NOTES_LINEAGE:
+        if c.step_note:
+            lineage.append(c.step_note)
+        c = c.parent
+    return lineage[::-1] + cand.child_notes[-NOTES_TRIED:]
 PLAN_PREDICTION = os.environ.get("AUTOCOMP_PLAN_PREDICTION") == "1"
 MENU_V2_DROP = ["Use lower precision (e.g. bfloat16, float16, float8_e4m3fn) for computations",
                 "Quantize weights or activations where accuracy permits (e.g. bfloat16)"]
@@ -208,6 +223,8 @@ class CudaLLMAgent(LLMAgent):
         # Initialize the prompt with the parents info
         # prompt_text = tensor_examples.PROMPT()
         prompt_text = parents_prompt
+        if CLAIMS and _notes(candidate):  # LOCAL PATCH: see CLAIMS
+            prompt_text += "\n" + kb_claims.NOTES_HEADER + "\n" + "".join(f"- {n}\n" for n in _notes(candidate))
         if HW_SOL:  # LOCAL PATCH: see HW_SOL
             prompt_text += "\n" + hw_facts.facts_text(HW_SOL, hw_facts.problem_key(prob), multiples=include_score_feedback)
 
@@ -230,7 +247,9 @@ Speedup can be increased by using the following optimizations:
 
         prompt_text += "\nMake sure to follow these rules:"
         prompt_text += self._get_prompt_rules(planning=True, coding=False)
-        if PLAN_PREDICTION and not translate:  # LOCAL PATCH: see PLAN_PREDICTION
+        if CLAIMS and not translate:  # LOCAL PATCH: see CLAIMS
+            prompt_text += "\n" + kb_claims.PREDICTION_RULE
+        elif PLAN_PREDICTION and not translate:  # LOCAL PATCH: see PLAN_PREDICTION
             prompt_text += "\n" + hw_facts.PREDICTION_RULE
 
         if prompt_end:

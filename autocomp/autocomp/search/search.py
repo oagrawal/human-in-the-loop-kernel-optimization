@@ -8,7 +8,7 @@ from pathlib import Path
 import wandb
 
 from autocomp.common import logger, SOLS_DIR, REPO_ROOT
-from autocomp.common.llm_utils import aggregate_usage
+from autocomp.common.llm_utils import aggregate_usage, llm_phase  # LOCAL PATCH: llm_phase
 from autocomp.search.code_repo import CodeCandidate, CodeRepository
 from autocomp.search.prob import Prob
 from autocomp.agents.llm_ensemble import LLMEnsemble
@@ -289,6 +289,17 @@ def _find_latest_candidates_dir(output_dir: pathlib.Path) -> pathlib.Path | None
             except ValueError:
                 continue
     return best_dir
+
+
+# LOCAL PATCH (experiment 10): after each round's evals, check every step's claims against measurements
+# (backend/kernelbench/kb_claims.py) and attach a note for later plan prompts.
+#   AUTOCOMP_CLAIMS=1                      the plan's prediction (claim template) is checked; notes carry its verdicts
+#   AUTOCOMP_EXPLAINER=none|diff|grounded  an explainer LLM call per correct step writes claims from the code diff
+#                                          ("diff") or the diff + measured before / after profile and counters ("grounded")
+#   AUTOCOMP_CLAIMS_LOG=<file.jsonl>       one record per step: claims, verdicts, measurements, codes
+CLAIMS = os.environ.get("AUTOCOMP_CLAIMS") == "1"
+EXPLAINER = os.environ.get("AUTOCOMP_EXPLAINER", "none")
+CLAIMS_LOG = os.environ.get("AUTOCOMP_CLAIMS_LOG")
 
 
 class SearchStrategy:
@@ -598,6 +609,50 @@ class SearchStrategy:
                 len(beam_scores), min(beam_scores), cur_iter, self.translate_iters,
             )
             self.translate_iters = cur_iter
+
+    def _check_steps(self, cands: list[CodeCandidate], cur_iter: int) -> None:
+        """LOCAL PATCH (experiment 10): for every evaluated child, check its plan's prediction and (AUTOCOMP_EXPLAINER)
+        an explainer's claims against the parent's and child's measurements; attach the note to the child and to its
+        parent; log one record per step. Step ids are <round>.<index>, as in scripts/autocomp_trace.py."""
+        from autocomp.backend.kernelbench import kb_claims
+        ok = [c for c in cands if c.score != float("inf") and c.parent is not None]
+        parents = list({id(c.parent): c.parent for c in ok}.values())
+        measured = self.eval_backend.measure(self.prob, [c.code for c in parents + ok])
+        meas = {id(c): m | {"total_ms": c.score, "code": c.code} for c, m in zip(parents + ok, measured)}
+        explanation = {}
+        if EXPLAINER in ("diff", "grounded") and ok:
+            prompts = [kb_claims.explainer_prompt(EXPLAINER, meas[id(c.parent)], meas[id(c)]) for c in ok]
+            llm_phase.set("explanation")
+            answers = self.agent.llms[0].llm_client.chat_async(prompts, num_samples=1)  # the (first) planning model
+            explanation = {id(c): a[0] if a else "" for c, a in zip(ok, answers)}
+        for j, c in enumerate(cands):
+            step = f"{cur_iter}.{j}"
+            pred_obj = kb_claims.parse(c.plan)
+            rec = {"iter": cur_iter, "step": step, "explainer": EXPLAINER, "correct": id(c) in meas,
+                   "parent_ms": c.parent.score if c.parent else None, "child_ms": c.score if id(c) in meas else None,
+                   "plan": c.plan, "prediction_obj": pred_obj}
+            if id(c) not in meas:
+                note = kb_claims.note_text(step, rec["parent_ms"], None, "failed (wrong output, build error or rejected)", [])
+            else:
+                parent_m, child_m = meas[id(c.parent)], meas[id(c)]
+                prediction = kb_claims.check_all(pred_obj, parent_m, child_m)
+                expl_text = explanation.get(id(c))
+                expl_obj = kb_claims.parse(expl_text) if expl_text is not None else None
+                expl = kb_claims.check_all(expl_obj, parent_m, child_m) if expl_text is not None else None
+                note = kb_claims.note_text(step, c.parent.score, c.score, "correct", prediction, expl,
+                                           (expl_obj or {}).get("summary") if expl_obj else None)
+                rec |= {"prediction": prediction, "explanation_text": expl_text, "explanation_obj": expl_obj,
+                        "explanation": expl, "coverage_prediction": kb_claims.coverage(prediction, parent_m, child_m),
+                        "coverage_explanation": kb_claims.coverage(expl, parent_m, child_m) if expl else None,
+                        "parent_meas": parent_m, "child_meas": child_m}
+            c.step_note = note
+            if c.parent is not None:
+                c.parent.child_notes.append(note)
+            rec["note"] = note
+            if CLAIMS_LOG:
+                with open(CLAIMS_LOG, "a") as f:
+                    f.write(json.dumps(rec) + "\n")
+        logger.info(f"Checked claims of {len(cands)} steps ({len(ok)} correct; explainer: {EXPLAINER}).")
 
     def add_feedback(self, candidates: list[CodeCandidate]) -> list[CodeCandidate]:
         # NOTE: Assumes that feedback for a particular candidate only gets added once and does not get updated
@@ -1434,6 +1489,9 @@ class BeamSearchStrategy(SearchStrategy):
 
                     # Add successful reimplementations to the evaluated list
                     evaluated_code_candidates.extend(reimplemented_evaluated)
+
+            if CLAIMS:  # LOCAL PATCH (experiment 10)
+                self._check_steps(evaluated_code_candidates, i)
 
             # Step 3.75: Score translation completeness during translate iters
             if translate and self.translate_score:

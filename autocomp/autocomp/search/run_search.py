@@ -48,6 +48,10 @@ def main():
 
     # LOCAL PATCH: problem from the command line: python -m autocomp.search.run_search <level> <problem_id>
     prob_type, prob_id = f"kb-level{sys.argv[1]}", int(sys.argv[2])  # upstream "trn-tutorial-nki1", 1
+    # LOCAL PATCH (experiment 10): AUTOCOMP_SEED fixes Python's random (menu dropout, "invent an optimization" draws),
+    # so runs that differ in one setting start from the same draws. LLM sampling is not seeded.
+    if os.environ.get("AUTOCOMP_SEED"):
+        random.seed(int(os.environ["AUTOCOMP_SEED"]))
 
     # ------------------------------------------------------------------
     # Models

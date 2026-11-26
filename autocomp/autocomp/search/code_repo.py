@@ -51,6 +51,10 @@ class CodeCandidate:
         self.code_gen_model = code_gen_model
         self.stdout = stdout
         self.stderr = stderr
+        # LOCAL PATCH (experiment 10, AUTOCOMP_CLAIMS): checked note on the step that made this kernel, and the notes
+        # of the steps tried from it (search.py _check_steps; shown in later plan prompts by cuda_agent.py)
+        self.step_note = None
+        self.child_notes = []
 
     def __repr__(self):
         repr_str = f"CodeCandidate(parent={repr(self.parent)},\nplan="

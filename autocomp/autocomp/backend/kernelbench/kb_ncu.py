@@ -19,6 +19,9 @@ FIELDS = {  # parsed field -> ncu metric
     "tensor_pct": "sm__pipe_tensor_op_hmma_cycles_active.avg.pct_of_peak_sustained_active",
     "regs": "launch__registers_per_thread",
     "dram_bytes": "dram__bytes.sum",
+    # LOCAL PATCH (experiment 10): counters for kb_claims.py's bank_conflicts_down / instructions_down
+    "bank_conflicts": "l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum",
+    "instructions": "smsp__inst_executed.sum",
 }
 METRICS = ",".join(FIELDS.values())
 TOP = 4

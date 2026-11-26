@@ -4,7 +4,7 @@ import subprocess
 from typing import List
 import os
 import uuid  # LOCAL PATCH
-import json, re, threading, time  # LOCAL PATCH
+import hashlib, json, re, threading, time  # LOCAL PATCH
 from concurrent.futures import ThreadPoolExecutor  # LOCAL PATCH
 import shutil
 from datetime import datetime
@@ -45,6 +45,13 @@ KB_PROFILE = os.environ.get("AUTOCOMP_KB_PROFILE") == "1"
 KB_NCU = os.environ.get("AUTOCOMP_KB_NCU") == "1"  # LOCAL PATCH (explainability)
 KB_NCU_BIN = os.environ.get("AUTOCOMP_KB_NCU_BIN", "ncu")
 _LOG_LOCK = threading.Lock()
+
+
+_MEASURED: dict = {}  # LOCAL PATCH: code hash -> KBEvalBackend.measure() result
+
+
+def _code_key(code: str) -> str:
+    return hashlib.sha1(code.encode()).hexdigest()
 
 
 def _log_eval(rec: dict) -> None:
@@ -167,8 +174,18 @@ class KBEvalBackend(EvalBackend):
         """LOCAL PATCH (experiment 05): per-op GPU time of each kernel (kb_profile.py), if AUTOCOMP_KB_PROFILE=1."""
         if not KB_PROFILE:
             return [[] for _ in code_strs]
+        return [m["feedback"] for m in self.measure(prob, code_strs)]
+
+    def measure(self, prob: Prob, code_strs: list[str]) -> list[dict]:
+        """LOCAL PATCH (experiments 05, 10): profile each kernel (kb_profile.py) and, with AUTOCOMP_KB_NCU=1, read its
+        Nsight Compute counters (kb_ncu.py). Returns per kernel {"kernels": {gpu kernel: ms per call}, "ncu": [counters per
+        gpu kernel], "feedback": [plan-prompt lines]}, empty fields if profiling failed. Cached by code, so a kernel that
+        stays in the beam, or is profiled and then explained (kb_claims.py), is measured once."""
         level_str = prob.prob_type.split("-")[1]
         ref_file = glob.glob(f"{KERNELBENCH_DIR}/KernelBench/{level_str}/{prob.prob_id}_*.py")[0]
+        todo = [c for c in dict.fromkeys(code_strs) if _code_key(c) not in _MEASURED]
+        if not todo:
+            return [_MEASURED[_code_key(c)] for c in code_strs]
         eval_root = pathlib.Path(os.environ.get("AUTOCOMP_EVAL_DIR") or pathlib.Path(__file__).parent / "tmp_files")
         out_dir = eval_root / f"profile_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -181,31 +198,38 @@ class KBEvalBackend(EvalBackend):
             cmd = [KB_PYTHON, str(pathlib.Path(__file__).parent / "kb_profile.py"), ref_file, str(src), str(out)]
             t0 = time.time()
             env_build = {"TORCH_EXTENSIONS_DIR": str(pathlib.Path(KB_BUILD_DIR or out_dir) / "profile_build" / f"{out_dir.name}_{i}")}
+            env = dict(os.environ) | env_build | ({"CUDA_VISIBLE_DEVICES": gpu} if gpu is not None else {})
+            m = {"kernels": {}, "ncu": [], "feedback": []}
             try:
-                env = dict(os.environ) | env_build | ({"CUDA_VISIBLE_DEVICES": gpu} if gpu is not None else {})
                 r = subprocess.run(cmd, cwd=KERNELBENCH_DIR, capture_output=True, text=True, timeout=KB_EVAL_TIMEOUT, env=env)
                 (out_dir / f"profile_{i}.log").write_text(r.stdout + "\n=== stderr ===\n" + r.stderr)
-                fb = json.load(open(out))["feedback"] if out.exists() else []
+                if out.exists():
+                    prof = json.load(open(out))
+                    m["feedback"] = prof["feedback"]
+                    for name, ms, _pct in prof.get("kernels", []):
+                        m["kernels"][name] = m["kernels"].get(name, 0.0) + float(ms)
             except Exception as e:
-                fb, r = [], None
                 (out_dir / f"profile_{i}.log").write_text(repr(e))
-            if KB_NCU and fb:  # LOCAL PATCH (explainability): counters; on failure the torch.profiler lines stand alone
+            if KB_NCU and m["feedback"]:  # LOCAL PATCH (explainability): counters; on failure the torch.profiler lines stand alone
                 from autocomp.backend.kernelbench import kb_ncu
                 try:
                     n = subprocess.run(kb_ncu.command(KB_NCU_BIN, KB_PYTHON, ref_file, str(src)), cwd=KERNELBENCH_DIR,
                                        capture_output=True, text=True, timeout=KB_EVAL_TIMEOUT, env=env)
                     (out_dir / f"ncu_{i}.csv").write_text(n.stdout)
                     (out_dir / f"ncu_{i}.log").write_text(n.stderr)
-                    fb = fb + kb_ncu.feedback_lines(kb_ncu.parse_csv(n.stdout))
+                    m["ncu"] = kb_ncu.parse_csv(n.stdout)
+                    m["feedback"] = m["feedback"] + kb_ncu.feedback_lines(m["ncu"])
                 except Exception as e:
                     (out_dir / f"ncu_{i}.log").write_text(repr(e))
             _log_eval({"type": "profile", "time": datetime.now().isoformat(timespec="seconds"), "dir": out_dir.name,
                        "file": src.name, "gpu": gpu, "problem": f"{level_str}/{prob.prob_id}",
-                       "seconds": round(time.time() - t0, 1), "ok": bool(fb), "feedback": fb})
-            return fb
+                       "seconds": round(time.time() - t0, 1), "ok": bool(m["feedback"]), "feedback": m["feedback"]})
+            _MEASURED[_code_key(code_str)] = m
+            return m
 
         with ThreadPoolExecutor(max_workers=len(gpus)) as pool:
-            return list(pool.map(lambda a: _one(*a), enumerate(code_strs)))
+            list(pool.map(lambda a: _one(*a), enumerate(todo)))
+        return [_MEASURED[_code_key(c)] for c in code_strs]
 
 def main():
     prob_type = "kb-level1"
