@@ -1,0 +1,185 @@
+The main bottleneck is the FP32 convolution: it accounts for 91% of the measured GPU time and uses no Tensor Cores. The change below stores the convolution input and weights in channels-last format, enabling cuDNN to use a Tensor-Core-friendly path with TF32. It also changes the postprocess kernel to assign one warp to each output position, so the 64 channel values are contiguous and reduced cooperatively rather than loaded serially by one thread. The input layout conversion has a cost, but the expected convolution improvement should outweigh it.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_postprocess_cpp = r"""
+torch::Tensor postprocess_cuda(torch::Tensor raw, torch::Tensor bias);
+"""
+
+_postprocess_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdint>
+
+__global__ void reduce_bias_tanh_nhwc_kernel(
+    const float* __restrict__ raw,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int64_t total_positions,
+    int channels) {
+
+    constexpr int WARPS_PER_BLOCK = 8;
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const unsigned mask = 0xffffffffu;
+
+    const int64_t first_pos =
+        static_cast<int64_t>(blockIdx.x) * WARPS_PER_BLOCK + warp_in_block;
+    const int64_t pos_step =
+        static_cast<int64_t>(gridDim.x) * WARPS_PER_BLOCK;
+
+    for (int64_t pos = first_pos; pos < total_positions; pos += pos_step) {
+        float local_min = CUDART_INF_F;
+        int local_nan = 0;
+
+        // Channels are contiguous in NHWC storage. Each lane handles
+        // channels lane, lane+32, ... for this output position.
+        for (int c = lane; c < channels; c += 32) {
+            const float v = raw[pos * channels + c] + bias[c];
+            if (isnan(v)) {
+                local_nan = 1;
+            } else {
+                local_min = fminf(local_min, v);
+            }
+        }
+
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other =
+                __shfl_down_sync(mask, local_min, offset);
+            local_min = fminf(local_min, other);
+        }
+
+        const int has_nan = __any_sync(mask, local_nan);
+        if (lane == 0) {
+            const float value = has_nan ? nanf("") : local_min;
+            out[pos] = tanhf(tanhf(value));
+        }
+    }
+}
+
+torch::Tensor postprocess_cuda(torch::Tensor raw, torch::Tensor bias) {
+    c10::cuda::CUDAGuard device_guard(raw.device());
+
+    const int64_t batch = raw.size(0);
+    const int channels = static_cast<int>(raw.size(1));
+    const int64_t height = raw.size(2);
+    const int64_t width = raw.size(3);
+    const int64_t total_positions = batch * height * width;
+
+    auto out = torch::empty({batch, 1, height, width}, raw.options());
+
+    constexpr int warps_per_block = 8;
+    constexpr int positions_per_block_iteration = warps_per_block;
+    constexpr int iterations_per_block = 128;
+    constexpr int positions_per_block =
+        positions_per_block_iteration * iterations_per_block;
+
+    const int blocks = static_cast<int>(
+        (total_positions + positions_per_block - 1) / positions_per_block);
+
+    reduce_bias_tanh_nhwc_kernel<<<
+        blocks, warps_per_block * 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+        raw.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        total_positions,
+        channels);
+
+    return out;
+}
+"""
+
+_postprocess_module = load_inline(
+    name="fused_bias_min_tanh_nhwc",
+    cpp_sources=_postprocess_cpp,
+    cuda_sources=_postprocess_cuda,
+    functions=["postprocess_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3", "--use_fast_math"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by channel-wise minimum and two tanh operations.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+        # Use the NHWC-compatible weight layout for cuDNN.
+        with torch.no_grad():
+            self.conv.weight.data = self.conv.weight.data.contiguous(
+                memory_format=torch.channels_last
+            )
+
+        # Permit cuDNN to use TF32 Tensor Core convolution on supported GPUs.
+        torch.backends.cudnn.allow_tf32 = True
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+
+        raw = F.conv2d(
+            x,
+            self.conv.weight,
+            bias=None,
+            stride=self.conv.stride,
+            padding=self.conv.padding,
+            dilation=self.conv.dilation,
+            groups=self.conv.groups,
+        )
+
+        # The custom reduction kernel expects contiguous NHWC storage.
+        raw = raw.contiguous(memory_format=torch.channels_last)
+        return _postprocess_module.postprocess_cuda(raw, self.conv.bias)
+
+
+def get_inputs():
+    return [torch.rand(128, 16, 256, 256)]
+
+
+def get_init_inputs():
+    return [16, 64, 3]
+```
+
+The predicted improvement is primarily from faster convolution execution; the channels-last postprocess also makes channel reduction more cooperative and avoids the original serial per-thread channel loop.
+
+```json
+{
+  "source": [
+    {
+      "change": "layout_change",
+      "kernels": ["cudnn_convolution", "reduce_bias_tanh_nhwc_kernel"],
+      "detail": "Use channels-last convolution storage and reduce contiguous channel values cooperatively within a warp."
+    }
+  ],
+  "hardware": [
+    {
+      "mechanism": "tensor_cores_up",
+      "kernel": "cudnn_convolution",
+      "detail": "TF32-enabled channels-last convolution should allow cuDNN to use Tensor Core-capable kernels."
+    },
+    {
+      "mechanism": "instructions_down",
+      "kernel": "reduce_bias_tanh_nhwc_kernel",
+      "detail": "Parallel channel reduction avoids the original serial 64-channel loop per output thread."
+    }
+  ],
+  "amount": {
+    "kernel": "cudnn_convolution",
+    "kernel_ms": [13.99, 3.0],
+    "total_ms": [16.1, 4.4]
+  },
+  "summary": "Channels-last TF32 convolution and warp-cooperative channel reduction are expected to substantially reduce the dominant convolution time and improve postprocess access efficiency."
+}
+```

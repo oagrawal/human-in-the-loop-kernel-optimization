@@ -1,0 +1,1191 @@
+{'correct': False}
+Prev latency: 16.1
+New latency: N/A
+Plan: Replace only `F.conv2d` with an inline CUDA implementation. It lowers the convolution to an im2col matrix and uses cuBLAS TF32 tensor-core GEMMs. To retain FP32 accuracy, split each value into a TF32-rounded high part and a residual, then compute the high×high and two cross terms. The existing bias/minimum/double-tanh postprocessing remains in a CUDA kernel; it reads the GEMM’s `[M, out_channels]` layout directly.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor conv_post_cuda(
+    torch::Tensor input,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dilation_h,
+    int64_t dilation_w);
+"""
+
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CublasHandlePool.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <cmath>
+#include <cstdint>
+
+namespace {
+
+constexpr int kThreads = 256;
+
+__global__ void split_weights_kernel(
+    const float* __restrict__ weight,
+    float* __restrict__ weight_hi,
+    float* __restrict__ weight_lo,
+    int64_t count)
+{
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    const float value = weight[i];
+    const float hi = __float_to_tf32(value);
+    weight_hi[i] = hi;
+    weight_lo[i] = isfinite(value) ? value - hi : 0.0f;
+}
+
+__global__ void im2col_split_kernel(
+    const float* __restrict__ input,
+    float* __restrict__ col_hi,
+    float* __restrict__ col_lo,
+    int64_t count,
+    int64_t m_size,
+    int64_t k_size,
+    int channels,
+    int height,
+    int width,
+    int out_h,
+    int out_w,
+    int kernel_h,
+    int kernel_w,
+    int stride_h,
+    int stride_w,
+    int pad_h,
+    int pad_w,
+    int dilation_h,
+    int dilation_w)
+{
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    // The matrix is stored as [M, K] row-major, equivalent to [K, M]
+    // column-major for the cuBLAS call below.
+    const int64_t m = i / k_size;
+    const int64_t k = i - m * k_size;
+
+    const int64_t spatial = static_cast<int64_t>(out_h) * out_w;
+    const int64_t n = m / spatial;
+    const int64_t out_pos = m - n * spatial;
+    const int out_y = static_cast<int>(out_pos / out_w);
+    const int out_x = static_cast<int>(out_pos - static_cast<int64_t>(out_y) * out_w);
+
+    const int kernel_area = kernel_h * kernel_w;
+    const int channel = static_cast<int>(k / kernel_area);
+    const int kernel_pos = static_cast<int>(k - static_cast<int64_t>(channel) * kernel_area);
+    const int kernel_y = kernel_pos / kernel_w;
+    const int kernel_x = kernel_pos - kernel_y * kernel_w;
+
+    const int in_y = out_y * stride_h - pad_h + kernel_y * dilation_h;
+    const int in_x = out_x * stride_w - pad_w + kernel_x * dilation_w;
+
+    float value = 0.0f;
+    if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+        const int64_t input_idx =
+            ((n * channels + channel) * height + in_y) * width + in_x;
+        value = input[input_idx];
+    }
+
+    const float hi = __float_to_tf32(value);
+    col_hi[i] = hi;
+    col_lo[i] = isfinite(value) ? value - hi : 0.0f;
+}
+
+__global__ void fused_post_nhwc_kernel(
+    const float* __restrict__ conv,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int channels,
+    int64_t total)
+{
+    const int64_t m = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (m >= total) return;
+
+    float minimum = conv[m * channels] + bias[0];
+    for (int c = 1; c < channels; ++c) {
+        minimum = fminf(minimum, conv[m * channels + c] + bias[c]);
+    }
+    output[m] = tanhf(tanhf(minimum));
+}
+
+inline void check_cublas(cublasStatus_t status) {
+    TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "cuBLAS call failed: ", int(status));
+}
+
+} // namespace
+
+
+torch::Tensor conv_post_cuda(
+    torch::Tensor input,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dilation_h,
+    int64_t dilation_w)
+{
+    TORCH_CHECK(input.is_cuda() && weight.is_cuda() && bias.is_cuda(),
+                "tensors must be CUDA");
+    TORCH_CHECK(input.scalar_type() == at::kFloat &&
+                weight.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat,
+                "tensors must be float32");
+    TORCH_CHECK(input.is_contiguous() && weight.is_contiguous() && bias.is_contiguous(),
+                "tensors must be contiguous");
+    TORCH_CHECK(input.dim() == 4 && weight.dim() == 4 && bias.dim() == 1,
+                "expected NCHW input, OIHW weight, and 1D bias");
+
+    c10::cuda::CUDAGuard device_guard(input.device());
+
+    const int64_t batch = input.size(0);
+    const int channels = static_cast<int>(input.size(1));
+    const int height = static_cast<int>(input.size(2));
+    const int width = static_cast<int>(input.size(3));
+    const int out_channels = static_cast<int>(weight.size(0));
+    const int kernel_h = static_cast<int>(weight.size(2));
+    const int kernel_w = static_cast<int>(weight.size(3));
+
+    TORCH_CHECK(weight.size(1) == channels, "this implementation requires groups=1");
+    TORCH_CHECK(bias.size(0) == out_channels, "bias size must match output channels");
+
+    const int64_t out_h =
+        (height + 2 * pad_h - dilation_h * (kernel_h - 1) - 1) / stride_h + 1;
+    const int64_t out_w =
+        (width + 2 * pad_w - dilation_w * (kernel_w - 1) - 1) / stride_w + 1;
+    TORCH_CHECK(out_h > 0 && out_w > 0, "invalid convolution output dimensions");
+
+    const int64_t m_size = batch * out_h * out_w;
+    const int64_t k_size = static_cast<int64_t>(channels) * kernel_h * kernel_w;
+    TORCH_CHECK(m_size <= INT_MAX && k_size <= INT_MAX && out_channels <= INT_MAX,
+                "convolution dimensions exceed cuBLAS limits");
+
+    const int64_t col_count = m_size * k_size;
+    const int64_t weight_count = static_cast<int64_t>(out_channels) * k_size;
+    TORCH_CHECK(col_count <= static_cast<int64_t>(INT_MAX) * kThreads &&
+                weight_count <= static_cast<int64_t>(INT_MAX) * kThreads,
+                "temporary matrix is too large");
+
+    auto options = input.options();
+    auto col_hi = torch::empty({m_size, k_size}, options);
+    auto col_lo = torch::empty({m_size, k_size}, options);
+    auto weight_hi = torch::empty({out_channels, k_size}, options);
+    auto weight_lo = torch::empty({out_channels, k_size}, options);
+    auto conv = torch::empty({m_size, out_channels}, options);
+    auto output = torch::empty({batch, 1, out_h, out_w}, options);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
+
+    const int col_blocks = static_cast<int>((col_count + kThreads - 1) / kThreads);
+    const int weight_blocks = static_cast<int>((weight_count + kThreads - 1) / kThreads);
+    const int post_blocks = static_cast<int>((m_size + kThreads - 1) / kThreads);
+
+    split_weights_kernel<<<weight_blocks, kThreads, 0, stream>>>(
+        weight.data_ptr<float>(), weight_hi.data_ptr<float>(),
+        weight_lo.data_ptr<float>(), weight_count);
+
+    im2col_split_kernel<<<col_blocks, kThreads, 0, stream>>>(
+        input.data_ptr<float>(), col_hi.data_ptr<float>(), col_lo.data_ptr<float>(),
+        col_count, m_size, k_size, channels, height, width,
+        static_cast<int>(out_h), static_cast<int>(out_w),
+        kernel_h, kernel_w,
+        static_cast<int>(stride_h), static_cast<int>(stride_w),
+        static_cast<int>(pad_h), static_cast<int>(pad_w),
+        static_cast<int>(dilation_h), static_cast<int>(dilation_w));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+    check_cublas(cublasSetStream(handle, stream));
+    check_cublas(cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_HOST));
+
+    const float alpha = 1.0f;
+    const float beta_zero = 0.0f;
+    const float beta_one = 1.0f;
+    const auto compute_type = CUBLAS_COMPUTE_32F_FAST_TF32;
+    const auto algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+
+    // Row-major [out_channels, K] weights and [M, K] im2col are treated as
+    // column-major [K, out_channels] and [K, M], respectively.
+    check_cublas(cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_channels, static_cast<int>(m_size), static_cast<int>(k_size),
+        &alpha, weight_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        col_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        &beta_zero, conv.data_ptr<float>(), CUDA_R_32F, out_channels,
+        compute_type, algo));
+
+    // Add the two cross terms of (hi + lo) * (hi + lo). The lo*lo term
+    // is below FP32 rounding scale for this TF32 decomposition.
+    check_cublas(cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_channels, static_cast<int>(m_size), static_cast<int>(k_size),
+        &alpha, weight_lo.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        col_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        &beta_one, conv.data_ptr<float>(), CUDA_R_32F, out_channels,
+        compute_type, algo));
+
+    check_cublas(cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_channels, static_cast<int>(m_size), static_cast<int>(k_size),
+        &alpha, weight_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        col_lo.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        &beta_one, conv.data_ptr<float>(), CUDA_R_32F, out_channels,
+        compute_type, algo));
+
+    fused_post_nhwc_kernel<<<post_blocks, kThreads, 0, stream>>>(
+        conv.data_ptr<float>(), bias.data_ptr<float>(), output.data_ptr<float>(),
+        out_channels, m_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return output;
+}
+"""
+
+
+_fused_conv_ext = load_inline(
+    name="inline_tf32x3_conv_post",
+    cpp_sources=_CPP_SOURCE,
+    cuda_sources=_CUDA_SOURCE,
+    functions=["conv_post_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    extra_ldflags=["-lcublas"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        return _fused_conv_ext.conv_post_cuda(
+            x,
+            self.conv.weight,
+            self.conv.bias,
+            self.conv.stride[0],
+            self.conv.stride[1],
+            self.conv.padding[0],
+            self.conv.padding[1],
+            self.conv.dilation[0],
+            self.conv.dilation[1],
+        )
+```
+
+This targets the dominant convolution kernel rather than the already-custom postprocessing kernel. The TF32 decomposition is intended to recover near-FP32 accuracy while using A100 tensor cores; benchmark the compiled version and verify the evaluation tolerance for the workload.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, applies minimum operation, Tanh, and another Tanh.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = torch.min(x, dim=1, keepdim=True)[0] # Apply minimum operation along the channel dimension
+        x = torch.tanh(x)
+        x = torch.tanh(x)
+        return x
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]''',
+score=19.4,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 18.53 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 13.97 ms (75%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 2.86 ms (15%); void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::MinOps<float>, unsigned int,... 1.62 ms (9%); void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{l... 0.08 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 13.97 ms (75%); aten::add_ 2.86 ms (15%); aten::min 1.62 ms (9%); aten::tanh 0.08 ms (0%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, 0, 0, 1>(int, in...: 13.79 ms, DRAM 12% of peak, SM 80%, occupancy 37%, tensor pipe 1%, L1 hit 77%, L2 hit 91%, 80 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 2.79 ms, DRAM 78% of peak, SM 52%, occupancy 91%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread', 'void at::reduce_kernel<128, 4, at::ReduceOp<float, at::MinOps<float>, unsigned int, flo...: 1.60 ms, DRAM 71% of peak, SM 56%, occupancy 35%, tensor pipe 0%, L1 hit 12%, L2 hit 33%, 80 registers/thread', 'void at::vectorized_elementwise_kernel<4, at::tanh_kernel_cuda(at::TensorIteratorBase &...: 0.04 ms, DRAM 83% of peak, SM 20%, occupancy 79%, tensor pipe 0%, L1 hit 0%, L2 hit 59%, 31 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''### Plan
+
+Keep the cuDNN convolution, but run it **without bias**. Replace the separate bias addition, channel-wise minimum, and two `tanh` calls with one inline CUDA kernel. For each output pixel, the kernel adds the corresponding convolution bias to each of the 64 channel values, computes their minimum, applies `tanh` twice, and writes the result. This preserves the operation order while avoiding separate full-output passes and launches.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_post_cuda(torch::Tensor input, torch::Tensor bias);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("fused_post", &fused_post_cuda, "Add bias, channel min, and double tanh");
+}
+"""
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_post_kernel(
+    const float* __restrict__ input,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int channels,
+    int64_t spatial,
+    int64_t total)
+{
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x
+                      + threadIdx.x;
+    if (idx >= total) return;
+
+    const int64_t n = idx / spatial;
+    const int64_t pos = idx % spatial;
+    const int64_t base = n * channels * spatial + pos;
+
+    float minimum = input[base] + bias[0];
+    for (int c = 1; c < channels; ++c) {
+        const float value = input[base + static_cast<int64_t>(c) * spatial]
+                          + bias[c];
+        minimum = fminf(minimum, value);
+    }
+
+    output[idx] = tanhf(tanhf(minimum));
+}
+
+torch::Tensor fused_post_cuda(torch::Tensor input, torch::Tensor bias) {
+    TORCH_CHECK(input.is_cuda() && bias.is_cuda(), "tensors must be CUDA");
+    TORCH_CHECK(input.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat, "tensors must be float32");
+    TORCH_CHECK(input.is_contiguous() && bias.is_contiguous(),
+                "tensors must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(input.device());
+
+    const int batch = static_cast<int>(input.size(0));
+    const int channels = static_cast<int>(input.size(1));
+    const int height = static_cast<int>(input.size(2));
+    const int width = static_cast<int>(input.size(3));
+    const int64_t spatial = static_cast<int64_t>(height) * width;
+    const int64_t total = static_cast<int64_t>(batch) * spatial;
+
+    auto output = torch::empty({batch, 1, height, width}, input.options());
+
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    fused_post_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        input.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        output.data_ptr<float>(),
+        channels,
+        spatial,
+        total);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return output;
+}
+"""
+
+_fused_ext = load_inline(
+    name="fused_min_double_tanh_cuda",
+    cpp_sources=_CPP_SOURCE,
+    cuda_sources=_CUDA_SOURCE,
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        # Leave bias addition to the fused post-processing kernel.
+        y = F.conv2d(
+            x,
+            self.conv.weight,
+            bias=None,
+            stride=self.conv.stride,
+            padding=self.conv.padding,
+            dilation=self.conv.dilation,
+            groups=self.conv.groups,
+        )
+        return _fused_ext.fused_post(y, self.conv.bias)
+```''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_post_cuda(torch::Tensor input, torch::Tensor bias);
+"""
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_post_kernel(
+    const float* __restrict__ input,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int channels,
+    int64_t spatial,
+    int64_t total)
+{
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x
+                      + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+
+    const int64_t n = idx / spatial;
+    const int64_t pos = idx % spatial;
+    const int64_t base = n * static_cast<int64_t>(channels) * spatial + pos;
+
+    float minimum = input[base] + bias[0];
+    for (int c = 1; c < channels; ++c) {
+        const float value =
+            input[base + static_cast<int64_t>(c) * spatial] + bias[c];
+        minimum = fminf(minimum, value);
+    }
+
+    output[idx] = tanhf(tanhf(minimum));
+}
+
+torch::Tensor fused_post_cuda(torch::Tensor input, torch::Tensor bias) {
+    TORCH_CHECK(input.is_cuda() && bias.is_cuda(), "tensors must be CUDA");
+    TORCH_CHECK(input.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat,
+                "tensors must be float32");
+    TORCH_CHECK(input.is_contiguous() && bias.is_contiguous(),
+                "tensors must be contiguous");
+    TORCH_CHECK(input.dim() == 4 && bias.dim() == 1,
+                "expected a 4D input and 1D bias");
+
+    c10::cuda::CUDAGuard device_guard(input.device());
+
+    const int batch = static_cast<int>(input.size(0));
+    const int channels = static_cast<int>(input.size(1));
+    const int height = static_cast<int>(input.size(2));
+    const int width = static_cast<int>(input.size(3));
+    TORCH_CHECK(bias.size(0) == channels, "bias size must match channels");
+
+    const int64_t spatial = static_cast<int64_t>(height) * width;
+    const int64_t total = static_cast<int64_t>(batch) * spatial;
+    auto output = torch::empty({batch, 1, height, width}, input.options());
+
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    fused_post_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        input.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        output.data_ptr<float>(),
+        channels,
+        spatial,
+        total);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return output;
+}
+"""
+
+_fused_post_ext = load_inline(
+    name="fused_min_double_tanh_cuda",
+    cpp_sources=_CPP_SOURCE,
+    cuda_sources=_CUDA_SOURCE,
+    functions=["fused_post_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        y = F.conv2d(
+            x,
+            self.conv.weight,
+            bias=None,
+            stride=self.conv.stride,
+            padding=self.conv.padding,
+            dilation=self.conv.dilation,
+            groups=self.conv.groups,
+        )
+        return _fused_post_ext.fused_post_cuda(y, self.conv.bias)
+''',
+score=16.1,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 15.25 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 13.85 ms (91%); fused_post_kernel(float const*, float const*, float*, int, long, long) 1.41 ms (9%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 13.85 ms (91%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, 0, 0, 1>(int, in...: 13.78 ms, DRAM 12% of peak, SM 80%, occupancy 37%, tensor pipe 1%, L1 hit 77%, L2 hit 91%, 80 registers/thread', 'fused_post_kernel(const float *, const float *, float *, int, long, long): 1.40 ms, DRAM 79% of peak, SM 18%, occupancy 97%, tensor pipe 0%, L1 hit 28%, L2 hit 33%, 32 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''Replace only `F.conv2d` with an inline CUDA implementation. It lowers the convolution to an im2col matrix and uses cuBLAS TF32 tensor-core GEMMs. To retain FP32 accuracy, split each value into a TF32-rounded high part and a residual, then compute the high×high and two cross terms. The existing bias/minimum/double-tanh postprocessing remains in a CUDA kernel; it reads the GEMM’s `[M, out_channels]` layout directly.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor conv_post_cuda(
+    torch::Tensor input,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dilation_h,
+    int64_t dilation_w);
+"""
+
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CublasHandlePool.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <cmath>
+#include <cstdint>
+
+namespace {
+
+constexpr int kThreads = 256;
+
+__global__ void split_weights_kernel(
+    const float* __restrict__ weight,
+    float* __restrict__ weight_hi,
+    float* __restrict__ weight_lo,
+    int64_t count)
+{
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    const float value = weight[i];
+    const float hi = __float_to_tf32(value);
+    weight_hi[i] = hi;
+    weight_lo[i] = isfinite(value) ? value - hi : 0.0f;
+}
+
+__global__ void im2col_split_kernel(
+    const float* __restrict__ input,
+    float* __restrict__ col_hi,
+    float* __restrict__ col_lo,
+    int64_t count,
+    int64_t m_size,
+    int64_t k_size,
+    int channels,
+    int height,
+    int width,
+    int out_h,
+    int out_w,
+    int kernel_h,
+    int kernel_w,
+    int stride_h,
+    int stride_w,
+    int pad_h,
+    int pad_w,
+    int dilation_h,
+    int dilation_w)
+{
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    // The matrix is stored as [M, K] row-major, equivalent to [K, M]
+    // column-major for the cuBLAS call below.
+    const int64_t m = i / k_size;
+    const int64_t k = i - m * k_size;
+
+    const int64_t spatial = static_cast<int64_t>(out_h) * out_w;
+    const int64_t n = m / spatial;
+    const int64_t out_pos = m - n * spatial;
+    const int out_y = static_cast<int>(out_pos / out_w);
+    const int out_x = static_cast<int>(out_pos - static_cast<int64_t>(out_y) * out_w);
+
+    const int kernel_area = kernel_h * kernel_w;
+    const int channel = static_cast<int>(k / kernel_area);
+    const int kernel_pos = static_cast<int>(k - static_cast<int64_t>(channel) * kernel_area);
+    const int kernel_y = kernel_pos / kernel_w;
+    const int kernel_x = kernel_pos - kernel_y * kernel_w;
+
+    const int in_y = out_y * stride_h - pad_h + kernel_y * dilation_h;
+    const int in_x = out_x * stride_w - pad_w + kernel_x * dilation_w;
+
+    float value = 0.0f;
+    if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+        const int64_t input_idx =
+            ((n * channels + channel) * height + in_y) * width + in_x;
+        value = input[input_idx];
+    }
+
+    const float hi = __float_to_tf32(value);
+    col_hi[i] = hi;
+    col_lo[i] = isfinite(value) ? value - hi : 0.0f;
+}
+
+__global__ void fused_post_nhwc_kernel(
+    const float* __restrict__ conv,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int channels,
+    int64_t total)
+{
+    const int64_t m = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (m >= total) return;
+
+    float minimum = conv[m * channels] + bias[0];
+    for (int c = 1; c < channels; ++c) {
+        minimum = fminf(minimum, conv[m * channels + c] + bias[c]);
+    }
+    output[m] = tanhf(tanhf(minimum));
+}
+
+inline void check_cublas(cublasStatus_t status) {
+    TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "cuBLAS call failed: ", int(status));
+}
+
+} // namespace
+
+
+torch::Tensor conv_post_cuda(
+    torch::Tensor input,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dilation_h,
+    int64_t dilation_w)
+{
+    TORCH_CHECK(input.is_cuda() && weight.is_cuda() && bias.is_cuda(),
+                "tensors must be CUDA");
+    TORCH_CHECK(input.scalar_type() == at::kFloat &&
+                weight.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat,
+                "tensors must be float32");
+    TORCH_CHECK(input.is_contiguous() && weight.is_contiguous() && bias.is_contiguous(),
+                "tensors must be contiguous");
+    TORCH_CHECK(input.dim() == 4 && weight.dim() == 4 && bias.dim() == 1,
+                "expected NCHW input, OIHW weight, and 1D bias");
+
+    c10::cuda::CUDAGuard device_guard(input.device());
+
+    const int64_t batch = input.size(0);
+    const int channels = static_cast<int>(input.size(1));
+    const int height = static_cast<int>(input.size(2));
+    const int width = static_cast<int>(input.size(3));
+    const int out_channels = static_cast<int>(weight.size(0));
+    const int kernel_h = static_cast<int>(weight.size(2));
+    const int kernel_w = static_cast<int>(weight.size(3));
+
+    TORCH_CHECK(weight.size(1) == channels, "this implementation requires groups=1");
+    TORCH_CHECK(bias.size(0) == out_channels, "bias size must match output channels");
+
+    const int64_t out_h =
+        (height + 2 * pad_h - dilation_h * (kernel_h - 1) - 1) / stride_h + 1;
+    const int64_t out_w =
+        (width + 2 * pad_w - dilation_w * (kernel_w - 1) - 1) / stride_w + 1;
+    TORCH_CHECK(out_h > 0 && out_w > 0, "invalid convolution output dimensions");
+
+    const int64_t m_size = batch * out_h * out_w;
+    const int64_t k_size = static_cast<int64_t>(channels) * kernel_h * kernel_w;
+    TORCH_CHECK(m_size <= INT_MAX && k_size <= INT_MAX && out_channels <= INT_MAX,
+                "convolution dimensions exceed cuBLAS limits");
+
+    const int64_t col_count = m_size * k_size;
+    const int64_t weight_count = static_cast<int64_t>(out_channels) * k_size;
+    TORCH_CHECK(col_count <= static_cast<int64_t>(INT_MAX) * kThreads &&
+                weight_count <= static_cast<int64_t>(INT_MAX) * kThreads,
+                "temporary matrix is too large");
+
+    auto options = input.options();
+    auto col_hi = torch::empty({m_size, k_size}, options);
+    auto col_lo = torch::empty({m_size, k_size}, options);
+    auto weight_hi = torch::empty({out_channels, k_size}, options);
+    auto weight_lo = torch::empty({out_channels, k_size}, options);
+    auto conv = torch::empty({m_size, out_channels}, options);
+    auto output = torch::empty({batch, 1, out_h, out_w}, options);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
+
+    const int col_blocks = static_cast<int>((col_count + kThreads - 1) / kThreads);
+    const int weight_blocks = static_cast<int>((weight_count + kThreads - 1) / kThreads);
+    const int post_blocks = static_cast<int>((m_size + kThreads - 1) / kThreads);
+
+    split_weights_kernel<<<weight_blocks, kThreads, 0, stream>>>(
+        weight.data_ptr<float>(), weight_hi.data_ptr<float>(),
+        weight_lo.data_ptr<float>(), weight_count);
+
+    im2col_split_kernel<<<col_blocks, kThreads, 0, stream>>>(
+        input.data_ptr<float>(), col_hi.data_ptr<float>(), col_lo.data_ptr<float>(),
+        col_count, m_size, k_size, channels, height, width,
+        static_cast<int>(out_h), static_cast<int>(out_w),
+        kernel_h, kernel_w,
+        static_cast<int>(stride_h), static_cast<int>(stride_w),
+        static_cast<int>(pad_h), static_cast<int>(pad_w),
+        static_cast<int>(dilation_h), static_cast<int>(dilation_w));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+    check_cublas(cublasSetStream(handle, stream));
+    check_cublas(cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_HOST));
+
+    const float alpha = 1.0f;
+    const float beta_zero = 0.0f;
+    const float beta_one = 1.0f;
+    const auto compute_type = CUBLAS_COMPUTE_32F_FAST_TF32;
+    const auto algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+
+    // Row-major [out_channels, K] weights and [M, K] im2col are treated as
+    // column-major [K, out_channels] and [K, M], respectively.
+    check_cublas(cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_channels, static_cast<int>(m_size), static_cast<int>(k_size),
+        &alpha, weight_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        col_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        &beta_zero, conv.data_ptr<float>(), CUDA_R_32F, out_channels,
+        compute_type, algo));
+
+    // Add the two cross terms of (hi + lo) * (hi + lo). The lo*lo term
+    // is below FP32 rounding scale for this TF32 decomposition.
+    check_cublas(cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_channels, static_cast<int>(m_size), static_cast<int>(k_size),
+        &alpha, weight_lo.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        col_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        &beta_one, conv.data_ptr<float>(), CUDA_R_32F, out_channels,
+        compute_type, algo));
+
+    check_cublas(cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_channels, static_cast<int>(m_size), static_cast<int>(k_size),
+        &alpha, weight_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        col_lo.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        &beta_one, conv.data_ptr<float>(), CUDA_R_32F, out_channels,
+        compute_type, algo));
+
+    fused_post_nhwc_kernel<<<post_blocks, kThreads, 0, stream>>>(
+        conv.data_ptr<float>(), bias.data_ptr<float>(), output.data_ptr<float>(),
+        out_channels, m_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return output;
+}
+"""
+
+
+_fused_conv_ext = load_inline(
+    name="inline_tf32x3_conv_post",
+    cpp_sources=_CPP_SOURCE,
+    cuda_sources=_CUDA_SOURCE,
+    functions=["conv_post_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    extra_ldflags=["-lcublas"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        return _fused_conv_ext.conv_post_cuda(
+            x,
+            self.conv.weight,
+            self.conv.bias,
+            self.conv.stride[0],
+            self.conv.stride[1],
+            self.conv.padding[0],
+            self.conv.padding[1],
+            self.conv.dilation[0],
+            self.conv.dilation[1],
+        )
+```
+
+This targets the dominant convolution kernel rather than the already-custom postprocessing kernel. The TF32 decomposition is intended to recover near-FP32 accuracy while using A100 tensor cores; benchmark the compiled version and verify the evaluation tolerance for the workload.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor conv_post_cuda(
+    torch::Tensor input,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dilation_h,
+    int64_t dilation_w);
+"""
+
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CublasHandlePool.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <climits>
+#include <cstdint>
+
+namespace {
+
+constexpr int kThreads = 256;
+
+__global__ void split_weights_kernel(
+    const float* __restrict__ weight,
+    float* __restrict__ weight_hi,
+    float* __restrict__ weight_lo,
+    int64_t count)
+{
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    const float value = weight[i];
+    const float hi = __float_to_tf32(value);
+    weight_hi[i] = hi;
+    weight_lo[i] = isfinite(value) ? value - hi : 0.0f;
+}
+
+__global__ void im2col_split_kernel(
+    const float* __restrict__ input,
+    float* __restrict__ col_hi,
+    float* __restrict__ col_lo,
+    int64_t count,
+    int64_t k_size,
+    int channels,
+    int height,
+    int width,
+    int out_h,
+    int out_w,
+    int kernel_h,
+    int kernel_w,
+    int stride_h,
+    int stride_w,
+    int pad_h,
+    int pad_w,
+    int dilation_h,
+    int dilation_w)
+{
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+
+    // Row-major [M, K], viewed by cuBLAS as column-major [K, M].
+    const int64_t m = i / k_size;
+    const int64_t k = i - m * k_size;
+
+    const int64_t spatial = static_cast<int64_t>(out_h) * out_w;
+    const int64_t n = m / spatial;
+    const int64_t out_pos = m - n * spatial;
+    const int out_y = static_cast<int>(out_pos / out_w);
+    const int out_x = static_cast<int>(out_pos - static_cast<int64_t>(out_y) * out_w);
+
+    const int kernel_area = kernel_h * kernel_w;
+    const int channel = static_cast<int>(k / kernel_area);
+    const int kernel_pos = static_cast<int>(k - static_cast<int64_t>(channel) * kernel_area);
+    const int kernel_y = kernel_pos / kernel_w;
+    const int kernel_x = kernel_pos - kernel_y * kernel_w;
+
+    const int in_y = out_y * stride_h - pad_h + kernel_y * dilation_h;
+    const int in_x = out_x * stride_w - pad_w + kernel_x * dilation_w;
+
+    float value = 0.0f;
+    if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+        const int64_t input_idx =
+            ((n * channels + channel) * height + in_y) * width + in_x;
+        value = input[input_idx];
+    }
+
+    const float hi = __float_to_tf32(value);
+    col_hi[i] = hi;
+    col_lo[i] = isfinite(value) ? value - hi : 0.0f;
+}
+
+__global__ void fused_post_nhwc_kernel(
+    const float* __restrict__ conv,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int channels,
+    int64_t total)
+{
+    const int64_t m = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (m >= total) return;
+
+    float minimum = conv[m * channels] + bias[0];
+    for (int c = 1; c < channels; ++c) {
+        minimum = fminf(minimum, conv[m * channels + c] + bias[c]);
+    }
+    output[m] = tanhf(tanhf(minimum));
+}
+
+inline void check_cublas(cublasStatus_t status) {
+    TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS,
+                "cuBLAS call failed: ", static_cast<int>(status));
+}
+
+} // namespace
+
+
+torch::Tensor conv_post_cuda(
+    torch::Tensor input,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    int64_t stride_h,
+    int64_t stride_w,
+    int64_t pad_h,
+    int64_t pad_w,
+    int64_t dilation_h,
+    int64_t dilation_w)
+{
+    TORCH_CHECK(input.is_cuda() && weight.is_cuda() && bias.is_cuda(),
+                "tensors must be CUDA");
+    TORCH_CHECK(input.scalar_type() == at::kFloat &&
+                weight.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat,
+                "tensors must be float32");
+    TORCH_CHECK(input.is_contiguous() && weight.is_contiguous() && bias.is_contiguous(),
+                "tensors must be contiguous");
+    TORCH_CHECK(input.dim() == 4 && weight.dim() == 4 && bias.dim() == 1,
+                "expected NCHW input, OIHW weight, and 1D bias");
+
+    c10::cuda::CUDAGuard device_guard(input.device());
+
+    const int64_t batch = input.size(0);
+    const int channels = static_cast<int>(input.size(1));
+    const int height = static_cast<int>(input.size(2));
+    const int width = static_cast<int>(input.size(3));
+    const int out_channels = static_cast<int>(weight.size(0));
+    const int kernel_h = static_cast<int>(weight.size(2));
+    const int kernel_w = static_cast<int>(weight.size(3));
+
+    TORCH_CHECK(weight.size(1) == channels,
+                "this implementation requires groups=1");
+    TORCH_CHECK(bias.size(0) == out_channels,
+                "bias size must match output channels");
+    TORCH_CHECK(stride_h > 0 && stride_w > 0 &&
+                dilation_h > 0 && dilation_w > 0,
+                "stride and dilation must be positive");
+
+    const int64_t out_h =
+        (height + 2 * pad_h - dilation_h * (kernel_h - 1) - 1) / stride_h + 1;
+    const int64_t out_w =
+        (width + 2 * pad_w - dilation_w * (kernel_w - 1) - 1) / stride_w + 1;
+    TORCH_CHECK(out_h > 0 && out_w > 0,
+                "invalid convolution output dimensions");
+
+    const int64_t m_size = batch * out_h * out_w;
+    const int64_t k_size = static_cast<int64_t>(channels) * kernel_h * kernel_w;
+    TORCH_CHECK(m_size <= INT_MAX && k_size <= INT_MAX && out_channels <= INT_MAX,
+                "convolution dimensions exceed cuBLAS limits");
+
+    const int64_t col_count = m_size * k_size;
+    const int64_t weight_count = static_cast<int64_t>(out_channels) * k_size;
+    TORCH_CHECK(col_count <= static_cast<int64_t>(INT_MAX) * kThreads &&
+                weight_count <= static_cast<int64_t>(INT_MAX) * kThreads,
+                "temporary matrix is too large");
+
+    auto options = input.options();
+    auto col_hi = torch::empty({m_size, k_size}, options);
+    auto col_lo = torch::empty({m_size, k_size}, options);
+    auto weight_hi = torch::empty({out_channels, k_size}, options);
+    auto weight_lo = torch::empty({out_channels, k_size}, options);
+    auto conv = torch::empty({m_size, out_channels}, options);
+    auto output = torch::empty({batch, 1, out_h, out_w}, options);
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
+
+    const int col_blocks = static_cast<int>((col_count + kThreads - 1) / kThreads);
+    const int weight_blocks =
+        static_cast<int>((weight_count + kThreads - 1) / kThreads);
+    const int post_blocks = static_cast<int>((m_size + kThreads - 1) / kThreads);
+
+    split_weights_kernel<<<weight_blocks, kThreads, 0, stream>>>(
+        weight.data_ptr<float>(),
+        weight_hi.data_ptr<float>(),
+        weight_lo.data_ptr<float>(),
+        weight_count);
+
+    im2col_split_kernel<<<col_blocks, kThreads, 0, stream>>>(
+        input.data_ptr<float>(),
+        col_hi.data_ptr<float>(),
+        col_lo.data_ptr<float>(),
+        col_count,
+        k_size,
+        channels,
+        height,
+        width,
+        static_cast<int>(out_h),
+        static_cast<int>(out_w),
+        kernel_h,
+        kernel_w,
+        static_cast<int>(stride_h),
+        static_cast<int>(stride_w),
+        static_cast<int>(pad_h),
+        static_cast<int>(pad_w),
+        static_cast<int>(dilation_h),
+        static_cast<int>(dilation_w));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+    check_cublas(cublasSetStream(handle, stream));
+    check_cublas(cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_HOST));
+
+    const float alpha = 1.0f;
+    const float beta_zero = 0.0f;
+    const float beta_one = 1.0f;
+    const auto compute_type = CUBLAS_COMPUTE_32F_FAST_TF32;
+    const auto algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+
+    // C = weight * im2col, with row-major matrices represented as
+    // column-major transposes for cuBLAS. C is stored row-major [M, O].
+    check_cublas(cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_channels, static_cast<int>(m_size), static_cast<int>(k_size),
+        &alpha,
+        weight_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        col_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        &beta_zero,
+        conv.data_ptr<float>(), CUDA_R_32F, out_channels,
+        compute_type, algo));
+
+    // Accumulate the two cross terms. The low-by-low term is omitted.
+    check_cublas(cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_channels, static_cast<int>(m_size), static_cast<int>(k_size),
+        &alpha,
+        weight_lo.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        col_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        &beta_one,
+        conv.data_ptr<float>(), CUDA_R_32F, out_channels,
+        compute_type, algo));
+
+    check_cublas(cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_channels, static_cast<int>(m_size), static_cast<int>(k_size),
+        &alpha,
+        weight_hi.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        col_lo.data_ptr<float>(), CUDA_R_32F, static_cast<int>(k_size),
+        &beta_one,
+        conv.data_ptr<float>(), CUDA_R_32F, out_channels,
+        compute_type, algo));
+
+    fused_post_nhwc_kernel<<<post_blocks, kThreads, 0, stream>>>(
+        conv.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        output.data_ptr<float>(),
+        out_channels,
+        m_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return output;
+}
+"""
+
+
+_fused_conv_ext = load_inline(
+    name="inline_tf32x3_conv_post",
+    cpp_sources=_CPP_SOURCE,
+    cuda_sources=_CUDA_SOURCE,
+    functions=["conv_post_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    extra_ldflags=["-lcublas"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        return _fused_conv_ext.conv_post_cuda(
+            x,
+            self.conv.weight,
+            self.conv.bias,
+            self.conv.stride[0],
+            self.conv.stride[1],
+            self.conv.padding[0],
+            self.conv.padding[1],
+            self.conv.dilation[0],
+            self.conv.dilation[1],
+        )
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)

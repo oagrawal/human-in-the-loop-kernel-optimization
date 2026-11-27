@@ -11,10 +11,12 @@ Definitions (README):
 - accuracy / fidelity = verified claims / all claims, over correct steps; prediction accuracy only over optimize
   rounds (translate rounds have no prediction template).
 - coverage = mean share of a faster step's saved GPU time in kernels named by verified claims.
-- shuffle control: each note checked against a different step's measurements (rotated by one); must collapse.
+- shuffle control: each note checked against a step from another round with a different parent; must collapse
+  (reported per level: source / hardware / amount).
 """
 import glob
 import json
+import random
 import re
 import statistics
 import sys
@@ -78,6 +80,18 @@ def timing(run):
     return med
 
 
+def shuffled_pairs(steps, seed=0):
+    """Each step paired with a random step from another round with a different parent (>5% apart). Pairing with the
+    next step (the first version) mostly paired siblings of one parent, which share most measurements."""
+    rng = random.Random(seed)
+    pairs = []
+    for r in steps:
+        others = [o for o in steps if o["iter"] != r["iter"] and abs(o["parent_ms"] - r["parent_ms"]) > 0.05 * r["parent_ms"]]
+        if others:
+            pairs.append((r, rng.choice(others)))
+    return pairs
+
+
 def mode_row(run, mode):
     recs = load(run / "claims.jsonl")
     ok = [r for r in recs if r.get("correct")]
@@ -89,9 +103,8 @@ def mode_row(run, mode):
     cov = mean([r.get("coverage_explanation" if mode != "none" else "coverage_prediction") for r in ok])
     shuffle = None
     if mode != "none" and len(ok) > 1:
-        rot = ok[1:] + ok[:1]  # each note against the next step's measurements
-        shuffle = score([kb_claims.check_all(r.get("explanation_obj"), o["parent_meas"], o["child_meas"])
-                         for r, o in zip(ok, rot)])[2]
+        shuffle = by_level([kb_claims.check_all(r.get("explanation_obj"), o["parent_meas"], o["child_meas"])
+                            for r, o in shuffled_pairs(ok)])
     gens = load(run / "generations.jsonl")
     cost = sum(g.get("cost_usd") or 0 for g in gens)
     cost_expl = sum(g.get("cost_usd") or 0 for g in gens if g.get("phase") == "explanation")
@@ -129,7 +142,7 @@ def main(runs_dir):
     print("\n".join(table_a(runs / "none" / "L2_25")) + "\n")
     print("### B. Search with notes\n")
     print("| Mode | Steps (correct) | Prediction accuracy: all (rounds 3-4 / 5-6 / 7-8) | Fidelity (source / hardware / amount) "
-          "| Coverage | Shuffle control | Best kernel vs eager / compile | Wall-clock | Cost (explanations) |")
+          "| Coverage | Shuffle control (source / hardware / amount) | Best kernel vs eager / compile | Wall-clock | Cost (explanations) |")
     print("|---|---|---|---|---|---|---|---|---|")
     for mode in MODES:
         run = runs / mode / "L2_25"
@@ -138,7 +151,7 @@ def main(runs_dir):
             continue
         r = mode_row(run, mode)
         print(f"| `{mode}` | {r['steps']} ({r['correct']}) | {pct(r['pred_acc'])} ({' / '.join(pct(x) for x in r['pred_rounds'])}) "
-              f"| {pct(r['fidelity'])} ({' / '.join(pct(x) for x in r['levels'].values())}) | {pct(r['coverage'])} | {pct(r['shuffle'])} | {r['speed']} | {r['wall_min']:.0f} min "
+              f"| {pct(r['fidelity'])} ({' / '.join(pct(x) for x in r['levels'].values())}) | {pct(r['coverage'])} | {' / '.join(pct(x) for x in r['shuffle'].values()) if r['shuffle'] else '-'} | {r['speed']} | {r['wall_min']:.0f} min "
               f"| ${r['cost']:.2f} (${r['cost_expl']:.2f}) |")
 
 

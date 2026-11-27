@@ -1,0 +1,161 @@
+### Plan: enable cuDNN TF32 Tensor Core convolution
+
+The convolution dominates runtime: its profiled kernel takes 13.93 ms and uses the Tensor Core pipe only 1% of peak. Explicitly enable cuDNN TF32 so the existing float32 convolution can use A100 Tensor Cores, with float32 accumulation. Keep the fused min-and-tanh CUDA kernel unchanged. This is the single optimization; it may introduce small TF32 rounding differences.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_ops = None
+
+
+def _get_fused_ops():
+    global _fused_ops
+    if _fused_ops is None:
+        cpp_sources = r"""
+        torch::Tensor min_tanh(torch::Tensor x, torch::Tensor bias);
+        """
+
+        cuda_sources = r"""
+        #include <torch/extension.h>
+        #include <ATen/cuda/CUDAContext.h>
+        #include <c10/cuda/CUDAException.h>
+        #include <cuda.h>
+        #include <cuda_runtime.h>
+        #include <cmath>
+
+        __global__ void min_tanh_bias_fused_kernel(
+            const float* __restrict__ input,
+            const float* __restrict__ bias,
+            float* __restrict__ output,
+            int channels,
+            int height,
+            int width)
+        {
+            constexpr int THREADS = 256;
+            const int spatial = height * width;
+            const int p = blockIdx.x * THREADS + threadIdx.x;
+            const int batch = blockIdx.y;
+
+            if (p >= spatial) {
+                return;
+            }
+
+            const int64_t base =
+                static_cast<int64_t>(batch) * channels * spatial + p;
+
+            float m = input[base] + bias[0];
+            for (int c = 1; c < channels; ++c) {
+                const float v =
+                    input[base + static_cast<int64_t>(c) * spatial] + bias[c];
+                if (isnan(v)) {
+                    m = v;
+                } else if (!isnan(m) && v < m) {
+                    m = v;
+                }
+            }
+
+            output[static_cast<int64_t>(batch) * spatial + p] =
+                tanhf(tanhf(m));
+        }
+
+        torch::Tensor min_tanh(torch::Tensor x, torch::Tensor bias) {
+            TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+            TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+            TORCH_CHECK(x.dim() == 4, "x must have shape [N, C, H, W]");
+            TORCH_CHECK(x.scalar_type() == at::kFloat, "x must be float32");
+            TORCH_CHECK(bias.is_cuda(), "bias must be a CUDA tensor");
+            TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+            TORCH_CHECK(bias.dim() == 1, "bias must be one-dimensional");
+            TORCH_CHECK(bias.scalar_type() == at::kFloat, "bias must be float32");
+            TORCH_CHECK(bias.size(0) == x.size(1),
+                        "bias size must match channels");
+            TORCH_CHECK(bias.device() == x.device(),
+                        "bias and x must share a device");
+
+            const int n = static_cast<int>(x.size(0));
+            const int c = static_cast<int>(x.size(1));
+            const int h = static_cast<int>(x.size(2));
+            const int w = static_cast<int>(x.size(3));
+            const int spatial = h * w;
+
+            auto output = torch::empty({n, 1, h, w}, x.options());
+            constexpr int threads = 256;
+            const dim3 blocks((spatial + threads - 1) / threads, n);
+
+            min_tanh_bias_fused_kernel<<<blocks, threads, 0,
+                at::cuda::getCurrentCUDAStream()>>>(
+                    x.data_ptr<float>(),
+                    bias.data_ptr<float>(),
+                    output.data_ptr<float>(),
+                    c, h, w);
+
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return output;
+        }
+        """
+
+        _fused_ops = load_inline(
+            name="conv_min_double_tanh_bias_fused",
+            cpp_sources=cpp_sources,
+            cuda_sources=cuda_sources,
+            functions=["min_tanh"],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3"],
+            verbose=False,
+        )
+    return _fused_ops
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+
+        # Allow cuDNN to use TF32 Tensor Core convolution with FP32 accumulation.
+        torch.backends.cudnn.allow_tf32 = True
+
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self._fused_ops = _get_fused_ops()
+
+    def forward(self, x):
+        x = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return self._fused_ops.min_tanh(x, self.conv.bias)
+```
+
+The expected gain is primarily in the cuDNN convolution; the min-and-tanh kernel is unchanged. The projected times below are estimates, since the exact cuDNN Tensor Core algorithm and its performance depend on the input dimensions.
+
+```json
+{
+  "source": [
+    {
+      "change": "tensor_core_code",
+      "kernels": ["implicit_convolve_sgemm"],
+      "detail": "Enable cuDNN TF32 for the float32 convolution so it can use A100 Tensor Cores with float32 accumulation."
+    }
+  ],
+  "hardware": [
+    {
+      "mechanism": "tensor_cores_up",
+      "kernel": "implicit_convolve_sgemm",
+      "detail": "The convolution should use Tensor Core math rather than relying primarily on conventional FP32 execution."
+    }
+  ],
+  "amount": {
+    "kernel": "implicit_convolve_sgemm",
+    "kernel_ms": [13.93, 2.5],
+    "total_ms": [15.34, 3.9]
+  },
+  "summary": "Enabling cuDNN TF32 targets the dominant convolution with A100 Tensor Cores while leaving the fused reduction-and-activation kernel unchanged."
+}
+```

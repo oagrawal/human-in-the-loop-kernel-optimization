@@ -24,3 +24,5 @@ Open ideas, with where they came from. Not a plan: pick, discuss, then make an e
 ## Menu
 
 - **Human-added menu items can go unused.** exp05's memory-layout item was never chosen (the model found a bigger win); exp08's Luna did use channels_last. Measure when injected expertise helps. (exp05, exp08)
+- **Measurements make explanations faithful at the hardware level, but the search didn't use them** (exp10). Same steps: hardware claims 42% verified from the diff alone vs 70% from diff + measurements; diff-only hardware claims are at chance. Feeding checked notes back changed neither speed nor prediction accuracy. Ideas: notes of failed siblings, choose the next step by verified mechanism, explanation fidelity as a way to compare LLMs. (2026-11-27)
+- **Tighter amount check.** The ±25% time window passes the wrong step half the time once kernels plateau (exp10 shuffle: 47%). Check the claimed *change* (parent -> child ratio) instead. (2026-11-27)

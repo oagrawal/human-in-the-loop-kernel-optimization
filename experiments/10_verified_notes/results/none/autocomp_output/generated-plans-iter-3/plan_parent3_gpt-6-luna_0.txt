@@ -1,0 +1,137 @@
+The dominant cost is the FP32 cuDNN convolution: it takes 13.96 ms and uses the A100’s tensor pipe at only 1%. Enable cuDNN’s TF32 path so the convolution can use Tensor Cores. Keep the convolution and the existing custom min/double-tanh kernel otherwise unchanged; TF32 may introduce small numerical differences.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_ops = None
+
+
+def _get_fused_ops():
+    global _fused_ops
+    if _fused_ops is None:
+        cpp_sources = r"""
+        torch::Tensor min_tanh(torch::Tensor x);
+        """
+
+        cuda_sources = r"""
+        #include <torch/extension.h>
+        #include <ATen/cuda/CUDAContext.h>
+        #include <c10/cuda/CUDAException.h>
+        #include <cuda.h>
+        #include <cuda_runtime.h>
+        #include <cmath>
+
+        __global__ void min_tanh_kernel(
+            const float* __restrict__ input,
+            float* __restrict__ output,
+            int channels,
+            int height,
+            int width)
+        {
+            constexpr int THREADS = 256;
+            const int spatial = height * width;
+            const int p = blockIdx.x * THREADS + threadIdx.x;
+            const int batch = blockIdx.y;
+
+            if (p >= spatial) {
+                return;
+            }
+
+            const int64_t base =
+                static_cast<int64_t>(batch) * channels * spatial + p;
+
+            float m = input[base];
+            for (int c = 1; c < channels; ++c) {
+                const float v = input[base + static_cast<int64_t>(c) * spatial];
+                if (isnan(v)) {
+                    m = v;
+                } else if (!isnan(m) && v < m) {
+                    m = v;
+                }
+            }
+
+            output[static_cast<int64_t>(batch) * spatial + p] =
+                tanhf(tanhf(m));
+        }
+
+        torch::Tensor min_tanh(torch::Tensor x) {
+            TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+            TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+            TORCH_CHECK(x.dim() == 4, "x must have shape [N, C, H, W]");
+            TORCH_CHECK(x.scalar_type() == at::kFloat, "x must be float32");
+
+            const int n = static_cast<int>(x.size(0));
+            const int c = static_cast<int>(x.size(1));
+            const int h = static_cast<int>(x.size(2));
+            const int w = static_cast<int>(x.size(3));
+            const int spatial = h * w;
+
+            auto output = torch::empty({n, 1, h, w}, x.options());
+            constexpr int threads = 256;
+            const dim3 blocks((spatial + threads - 1) / threads, n);
+
+            min_tanh_kernel<<<blocks, threads, 0,
+                at::cuda::getCurrentCUDAStream()>>>(
+                    x.data_ptr<float>(),
+                    output.data_ptr<float>(),
+                    c, h, w);
+
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return output;
+        }
+        """
+
+        _fused_ops = load_inline(
+            name="conv_min_double_tanh_fused",
+            cpp_sources=cpp_sources,
+            cuda_sources=cuda_sources,
+            functions=["min_tanh"],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3"],
+            verbose=False,
+        )
+    return _fused_ops
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+
+        # Allow cuDNN to use TF32 Tensor Core convolution on supported inputs.
+        torch.backends.cudnn.allow_tf32 = True
+
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self._fused_ops = _get_fused_ops()
+
+    def forward(self, x):
+        x = self.conv(x)
+        return self._fused_ops.min_tanh(x)
+```
+
+```json
+{
+  "source": [
+    {
+      "change": "tensor_core_code",
+      "kernels": ["implicit_convolve_sgemm"],
+      "detail": "Enable cuDNN TF32 so the existing FP32 convolution can use A100 Tensor Cores; leave the custom min_tanh kernel and remaining operations unchanged."
+    }
+  ],
+  "hardware": [
+    {
+      "mechanism": "tensor_cores_up",
+      "kernel": "implicit_convolve_sgemm",
+      "detail": "The convolution should use Tensor Cores instead of relying primarily on the FP32 CUDA cores."
+    }
+  ],
+  "amount": {
+    "kernel": "implicit_convolve_sgemm",
+    "kernel_ms": [13.96, 4.0],
+    "total_ms": [18.26, 8.3]
+  },
+  "summary": "Enabling cuDNN TF32 is expected to accelerate the convolution substantially while leaving the custom reduction-and-tanh kernel unchanged."
+}
+```

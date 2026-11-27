@@ -1,0 +1,166 @@
+**Selected optimization: #13 — change the convolution layout to channels-last.**
+
+Store the convolution weights in channels-last format and convert the input with `contiguous(memory_format=torch.channels_last)`. This gives cuDNN an NHWC-style convolution layout that is more likely to select an efficient Tensor Core algorithm on the A100. The custom postprocessing kernel is adapted to read the convolution output in that layout; its warp lanes reduce adjacent channels for each pixel. The input conversion may add overhead when the input arrives in NCHW format, but is a no-op when it is already channels-last.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_post_cuda(torch::Tensor conv, torch::Tensor bias);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cfloat>
+
+__global__ void bias_min_tanh_kernel(
+    const float* __restrict__ conv,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int channels,
+    int height,
+    int width,
+    long long total)
+{
+    // One warp reduces the channels for one output pixel.
+    const int lane = threadIdx.x & 31;
+    const int warp_in_block = threadIdx.x >> 5;
+    const long long pixel =
+        static_cast<long long>(blockIdx.x) * 8 + warp_in_block;
+
+    if (pixel >= total) {
+        return;
+    }
+
+    const int spatial = height * width;
+    const long long batch_idx = pixel / spatial;
+    const int pixel_idx = static_cast<int>(pixel % spatial);
+    const long long base =
+        (batch_idx * spatial + pixel_idx) * channels;
+
+    float value = FLT_MAX;
+    for (int c = lane; c < channels; c += 32) {
+        value = fminf(value, conv[base + c] + bias[c]);
+    }
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value = fminf(value, __shfl_down_sync(0xffffffff, value, offset));
+    }
+
+    if (lane == 0) {
+        out[pixel] = tanhf(tanhf(value));
+    }
+}
+
+torch::Tensor fused_post_cuda(torch::Tensor conv, torch::Tensor bias) {
+    TORCH_CHECK(conv.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(conv.scalar_type() == torch::kFloat32, "conv must be float32");
+    TORCH_CHECK(bias.scalar_type() == torch::kFloat32, "bias must be float32");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+
+    const c10::cuda::CUDAGuard device_guard(conv.device());
+
+    const int batch = static_cast<int>(conv.size(0));
+    const int channels = static_cast<int>(conv.size(1));
+    const int height = static_cast<int>(conv.size(2));
+    const int width = static_cast<int>(conv.size(3));
+
+    // The kernel indexes the convolution result as NHWC in memory.
+    TORCH_CHECK(
+        channels == 1 ||
+        (conv.stride(1) == 1 && conv.stride(3) == channels),
+        "conv output must use channels-last storage");
+
+    const long long total =
+        static_cast<long long>(batch) * height * width;
+
+    auto out = torch::empty({batch, 1, height, width}, conv.options());
+
+    constexpr int threads = 256;  // 8 warps, one pixel per warp
+    const int blocks = static_cast<int>((total + 7) / 8);
+    bias_min_tanh_kernel<<<
+        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        conv.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        channels,
+        height,
+        width,
+        total);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_ext = load_inline(
+    name="fused_bias_min_tanh_channels_last_ext",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_post_cuda"],
+    with_cuda=True,
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.conv.weight.data = self.conv.weight.data.contiguous(
+            memory_format=torch.channels_last
+        )
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+        y = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _ext.fused_post_cuda(y, self.conv.bias)
+```
+
+The estimate below assumes cuDNN selects a faster channels-last convolution algorithm; the actual speedup depends on the input shape and cuDNN’s algorithm choice.
+
+```json
+{
+  "source": [
+    {
+      "change": "layout_change",
+      "kernels": [
+        "implicit_convolve_sgemm",
+        "bias_min_tanh_kernel"
+      ],
+      "detail": "Run the convolution with channels-last input and weights, and adapt the custom reduction to read channels-last output."
+    }
+  ],
+  "hardware": [
+    {
+      "mechanism": "tensor_cores_up",
+      "kernel": "implicit_convolve_sgemm",
+      "detail": "Channels-last storage is expected to let cuDNN select a more Tensor-Core-friendly convolution algorithm on the A100."
+    }
+  ],
+  "amount": {
+    "kernel": "implicit_convolve_sgemm",
+    "kernel_ms": [13.92, 4.8],
+    "total_ms": [16.3, 7.0]
+  },
+  "summary": "Channels-last convolution storage is expected to reduce the dominant convolution time while the custom kernel performs its reduction directly on the resulting layout."
+}
+```

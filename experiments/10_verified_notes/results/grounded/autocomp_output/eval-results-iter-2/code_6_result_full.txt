@@ -1,0 +1,676 @@
+{'correct': False}
+Prev latency: 19.4
+New latency: N/A
+Plan: ### Plan
+
+Replace the cuDNN convolution and separate minimum/tanh operations with one inline CUDA implementation. Each block computes a tile of 128 spatial positions across all 64 output channels. It stages each 3×3 input patch and filter tile in shared memory, uses A100 WMMA FP16 tensor-core instructions with FP32 accumulation, then reduces across channels, adds bias, and applies both tanh operations before writing the final output. This avoids materializing the large convolution output and its separate postprocessing passes.
+
+The WMMA kernel below is specialized for the supplied 16-input-channel, 64-output-channel, 3×3 convolution.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor conv_fused(torch::Tensor x,
+                         torch::Tensor weight,
+                         torch::Tensor bias);
+"""
+
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_fp16.h>
+#include <mma.h>
+
+using namespace nvcuda;
+
+__global__ void conv_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int height,
+    int width,
+    int out_height,
+    int out_width)
+{
+    // One block handles 128 spatial positions and all 64 output channels.
+    __shared__ half  sh_a[128 * 16];
+    __shared__ half  sh_b[64 * 16];
+    __shared__ float sh_c[128 * 64];
+
+    const int batch = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int m_tile = warp >> 2;  // 8 tiles of 16 positions
+    const int n_tile = warp & 3;   // 4 tiles of 16 channels
+    const int spatial_count = out_height * out_width;
+    const int tile_start = blockIdx.x * 128;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
+
+    // Each 3x3 tap is a 16-wide reduction over input channels.
+    #pragma unroll
+    for (int tap = 0; tap < 9; ++tap) {
+        // Stage the input patch tile, row-major [16 positions, 16 channels].
+        for (int i = threadIdx.x; i < 128 * 16; i += 1024) {
+            const int row = i / 16;
+            const int channel = i % 16;
+            const int p = tile_start + row;
+
+            half v = __float2half(0.0f);
+            if (p < spatial_count) {
+                const int oy = p / out_width;
+                const int ox = p % out_width;
+                const int iy = oy + tap / 3;
+                const int ix = ox + tap % 3;
+                const int input_index =
+                    ((batch * 16 + channel) * height + iy) * width + ix;
+                v = __float2half_rn(x[input_index]);
+            }
+            sh_a[i] = v;
+        }
+
+        // Stage weights as row-major [64 output channels, 16 input channels].
+        for (int i = threadIdx.x; i < 64 * 16; i += 1024) {
+            const int channel_out = i / 16;
+            const int channel_in = i % 16;
+            const int weight_index =
+                (channel_out * 16 + channel_in) * 9 + tap;
+            sh_b[i] = __float2half_rn(weight[weight_index]);
+        }
+
+        __syncthreads();
+
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, half,
+                       wmma::row_major> a_frag;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, half,
+                       wmma::col_major> b_frag;
+
+        wmma::load_matrix_sync(
+            a_frag, sh_a + m_tile * 16 * 16, 16);
+        wmma::load_matrix_sync(
+            b_frag, sh_b + n_tile * 16 * 16, 16);
+        wmma::mma_sync(acc, a_frag, b_frag, acc);
+
+        // Ensure all warps have finished reading shared memory before reuse.
+        __syncthreads();
+    }
+
+    // Store this warp's 16x16 result into the block's [128, 64] tile.
+    wmma::store_matrix_sync(
+        sh_c + m_tile * 16 * 64 + n_tile * 16,
+        acc,
+        64,
+        wmma::mem_row_major);
+
+    __syncthreads();
+
+    // Reduce each spatial position over output channels, add bias, and apply
+    // both tanh operations before writing the final [B, 1, OH, OW] tensor.
+    if (threadIdx.x < 128) {
+        const int row = threadIdx.x;
+        const int p = tile_start + row;
+
+        if (p < spatial_count) {
+            float min_value = CUDART_INF_F;
+            #pragma unroll
+            for (int c = 0; c < 64; ++c) {
+                const float v = sh_c[row * 64 + c] + bias[c];
+                min_value = fminf(min_value, v);
+            }
+
+            const float y = tanhf(tanhf(min_value));
+            out[batch * spatial_count + p] = y;
+        }
+    }
+}
+
+torch::Tensor conv_fused(torch::Tensor x,
+                         torch::Tensor weight,
+                         torch::Tensor bias)
+{
+    TORCH_CHECK(x.is_cuda() && weight.is_cuda() && bias.is_cuda(),
+                "All tensors must be CUDA tensors");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32 &&
+                weight.scalar_type() == torch::kFloat32 &&
+                bias.scalar_type() == torch::kFloat32,
+                "This kernel expects float32 tensors");
+    TORCH_CHECK(x.size(1) == 16 && weight.size(0) == 64 &&
+                weight.size(1) == 16 &&
+                weight.size(2) == 3 && weight.size(3) == 3,
+                "This kernel is specialized for Conv2d(16, 64, 3)");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int batch = static_cast<int>(x.size(0));
+    const int height = static_cast<int>(x.size(2));
+    const int width = static_cast<int>(x.size(3));
+    const int out_height = height - 2;
+    const int out_width = width - 2;
+    const int spatial_count = out_height * out_width;
+
+    auto out = torch::empty(
+        {batch, 1, out_height, out_width}, x.options());
+
+    const dim3 grid((spatial_count + 127) / 128, batch);
+    conv_min_tanh_kernel<<<grid, 1024, 0,
+        at::cuda::getCurrentCUDAStream().stream()>>>(
+            x.data_ptr<float>(),
+            weight.data_ptr<float>(),
+            bias.data_ptr<float>(),
+            out.data_ptr<float>(),
+            height,
+            width,
+            out_height,
+            out_width);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+
+_extension = None
+
+
+def _get_extension():
+    global _extension
+    if _extension is None:
+        _extension = load_inline(
+            name="fused_conv_min_tanh_wmma",
+            cpp_sources=_CPP_SOURCE,
+            cuda_sources=_CUDA_SOURCE,
+            functions=["conv_fused"],
+            with_cuda=True,
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_80"],
+            verbose=False,
+        )
+    return _extension
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by channel minimum and two tanh operations.
+    Specialized CUDA kernel for the supplied 16 -> 64, 3x3 case.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        ext = _get_extension()
+        return ext.conv_fused(
+            x.contiguous(),
+            self.conv.weight.contiguous(),
+            self.conv.bias.contiguous(),
+        )
+```
+
+CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, applies minimum operation, Tanh, and another Tanh.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = torch.min(x, dim=1, keepdim=True)[0] # Apply minimum operation along the channel dimension
+        x = torch.tanh(x)
+        x = torch.tanh(x)
+        return x
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]''',
+score=19.4,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 18.54 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 13.97 ms (75%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 2.86 ms (15%); void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::MinOps<float>, unsigned int,... 1.63 ms (9%); void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{l... 0.08 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 13.97 ms (75%); aten::add_ 2.86 ms (15%); aten::min 1.63 ms (9%); aten::tanh 0.08 ms (0%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, 0, 0, 1>(int, in...: 13.86 ms, DRAM 12% of peak, SM 80%, occupancy 37%, tensor pipe 1%, L1 hit 77%, L2 hit 91%, 80 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 2.79 ms, DRAM 78% of peak, SM 52%, occupancy 91%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread', 'void at::reduce_kernel<128, 4, at::ReduceOp<float, at::MinOps<float>, unsigned int, flo...: 1.60 ms, DRAM 72% of peak, SM 56%, occupancy 36%, tensor pipe 0%, L1 hit 12%, L2 hit 33%, 80 registers/thread', 'void at::vectorized_elementwise_kernel<4, at::tanh_kernel_cuda(at::TensorIteratorBase &...: 0.04 ms, DRAM 82% of peak, SM 20%, occupancy 78%, tensor pipe 0%, L1 hit 0%, L2 hit 59%, 31 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''### Plan
+
+Replace the cuDNN convolution and separate minimum/tanh operations with one inline CUDA implementation. Each block computes a tile of 128 spatial positions across all 64 output channels. It stages each 3×3 input patch and filter tile in shared memory, uses A100 WMMA FP16 tensor-core instructions with FP32 accumulation, then reduces across channels, adds bias, and applies both tanh operations before writing the final output. This avoids materializing the large convolution output and its separate postprocessing passes.
+
+The WMMA kernel below is specialized for the supplied 16-input-channel, 64-output-channel, 3×3 convolution.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor conv_fused(torch::Tensor x,
+                         torch::Tensor weight,
+                         torch::Tensor bias);
+"""
+
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_fp16.h>
+#include <mma.h>
+
+using namespace nvcuda;
+
+__global__ void conv_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int height,
+    int width,
+    int out_height,
+    int out_width)
+{
+    // One block handles 128 spatial positions and all 64 output channels.
+    __shared__ half  sh_a[128 * 16];
+    __shared__ half  sh_b[64 * 16];
+    __shared__ float sh_c[128 * 64];
+
+    const int batch = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int m_tile = warp >> 2;  // 8 tiles of 16 positions
+    const int n_tile = warp & 3;   // 4 tiles of 16 channels
+    const int spatial_count = out_height * out_width;
+    const int tile_start = blockIdx.x * 128;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
+
+    // Each 3x3 tap is a 16-wide reduction over input channels.
+    #pragma unroll
+    for (int tap = 0; tap < 9; ++tap) {
+        // Stage the input patch tile, row-major [16 positions, 16 channels].
+        for (int i = threadIdx.x; i < 128 * 16; i += 1024) {
+            const int row = i / 16;
+            const int channel = i % 16;
+            const int p = tile_start + row;
+
+            half v = __float2half(0.0f);
+            if (p < spatial_count) {
+                const int oy = p / out_width;
+                const int ox = p % out_width;
+                const int iy = oy + tap / 3;
+                const int ix = ox + tap % 3;
+                const int input_index =
+                    ((batch * 16 + channel) * height + iy) * width + ix;
+                v = __float2half_rn(x[input_index]);
+            }
+            sh_a[i] = v;
+        }
+
+        // Stage weights as row-major [64 output channels, 16 input channels].
+        for (int i = threadIdx.x; i < 64 * 16; i += 1024) {
+            const int channel_out = i / 16;
+            const int channel_in = i % 16;
+            const int weight_index =
+                (channel_out * 16 + channel_in) * 9 + tap;
+            sh_b[i] = __float2half_rn(weight[weight_index]);
+        }
+
+        __syncthreads();
+
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, half,
+                       wmma::row_major> a_frag;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, half,
+                       wmma::col_major> b_frag;
+
+        wmma::load_matrix_sync(
+            a_frag, sh_a + m_tile * 16 * 16, 16);
+        wmma::load_matrix_sync(
+            b_frag, sh_b + n_tile * 16 * 16, 16);
+        wmma::mma_sync(acc, a_frag, b_frag, acc);
+
+        // Ensure all warps have finished reading shared memory before reuse.
+        __syncthreads();
+    }
+
+    // Store this warp\'s 16x16 result into the block\'s [128, 64] tile.
+    wmma::store_matrix_sync(
+        sh_c + m_tile * 16 * 64 + n_tile * 16,
+        acc,
+        64,
+        wmma::mem_row_major);
+
+    __syncthreads();
+
+    // Reduce each spatial position over output channels, add bias, and apply
+    // both tanh operations before writing the final [B, 1, OH, OW] tensor.
+    if (threadIdx.x < 128) {
+        const int row = threadIdx.x;
+        const int p = tile_start + row;
+
+        if (p < spatial_count) {
+            float min_value = CUDART_INF_F;
+            #pragma unroll
+            for (int c = 0; c < 64; ++c) {
+                const float v = sh_c[row * 64 + c] + bias[c];
+                min_value = fminf(min_value, v);
+            }
+
+            const float y = tanhf(tanhf(min_value));
+            out[batch * spatial_count + p] = y;
+        }
+    }
+}
+
+torch::Tensor conv_fused(torch::Tensor x,
+                         torch::Tensor weight,
+                         torch::Tensor bias)
+{
+    TORCH_CHECK(x.is_cuda() && weight.is_cuda() && bias.is_cuda(),
+                "All tensors must be CUDA tensors");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32 &&
+                weight.scalar_type() == torch::kFloat32 &&
+                bias.scalar_type() == torch::kFloat32,
+                "This kernel expects float32 tensors");
+    TORCH_CHECK(x.size(1) == 16 && weight.size(0) == 64 &&
+                weight.size(1) == 16 &&
+                weight.size(2) == 3 && weight.size(3) == 3,
+                "This kernel is specialized for Conv2d(16, 64, 3)");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int batch = static_cast<int>(x.size(0));
+    const int height = static_cast<int>(x.size(2));
+    const int width = static_cast<int>(x.size(3));
+    const int out_height = height - 2;
+    const int out_width = width - 2;
+    const int spatial_count = out_height * out_width;
+
+    auto out = torch::empty(
+        {batch, 1, out_height, out_width}, x.options());
+
+    const dim3 grid((spatial_count + 127) / 128, batch);
+    conv_min_tanh_kernel<<<grid, 1024, 0,
+        at::cuda::getCurrentCUDAStream().stream()>>>(
+            x.data_ptr<float>(),
+            weight.data_ptr<float>(),
+            bias.data_ptr<float>(),
+            out.data_ptr<float>(),
+            height,
+            width,
+            out_height,
+            out_width);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+
+_extension = None
+
+
+def _get_extension():
+    global _extension
+    if _extension is None:
+        _extension = load_inline(
+            name="fused_conv_min_tanh_wmma",
+            cpp_sources=_CPP_SOURCE,
+            cuda_sources=_CUDA_SOURCE,
+            functions=["conv_fused"],
+            with_cuda=True,
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_80"],
+            verbose=False,
+        )
+    return _extension
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by channel minimum and two tanh operations.
+    Specialized CUDA kernel for the supplied 16 -> 64, 3x3 case.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        ext = _get_extension()
+        return ext.conv_fused(
+            x.contiguous(),
+            self.conv.weight.contiguous(),
+            self.conv.bias.contiguous(),
+        )
+```''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor conv_fused(torch::Tensor x,
+                         torch::Tensor weight,
+                         torch::Tensor bias);
+"""
+
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <mma.h>
+
+using namespace nvcuda;
+
+__global__ void conv_min_tanh_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int height,
+    int width,
+    int out_height,
+    int out_width)
+{
+    // A block covers 128 output positions and all 64 output channels.
+    __shared__ half sh_a[128 * 16];
+    __shared__ half sh_b[64 * 16];
+    __shared__ float sh_c[128 * 64];
+
+    const int batch = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int m_tile = warp >> 2;
+    const int n_tile = warp & 3;
+    const int spatial_count = out_height * out_width;
+    const int tile_start = blockIdx.x * 128;
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
+
+    // Each kernel tap is one 16-wide input-channel reduction.
+    #pragma unroll
+    for (int tap = 0; tap < 9; ++tap) {
+        for (int i = threadIdx.x; i < 128 * 16; i += 1024) {
+            const int row = i / 16;
+            const int channel = i % 16;
+            const int p = tile_start + row;
+
+            half value = __float2half(0.0f);
+            if (p < spatial_count) {
+                const int oy = p / out_width;
+                const int ox = p % out_width;
+                const int iy = oy + tap / 3;
+                const int ix = ox + tap % 3;
+                const int input_index =
+                    ((batch * 16 + channel) * height + iy) * width + ix;
+                value = __float2half_rn(x[input_index]);
+            }
+            sh_a[i] = value;
+        }
+
+        // Row-major [output channel, input channel], interpreted below as
+        // column-major [input channel, output channel].
+        for (int i = threadIdx.x; i < 64 * 16; i += 1024) {
+            const int channel_out = i / 16;
+            const int channel_in = i % 16;
+            const int weight_index =
+                (channel_out * 16 + channel_in) * 9 + tap;
+            sh_b[i] = __float2half_rn(weight[weight_index]);
+        }
+
+        __syncthreads();
+
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, half,
+                       wmma::row_major> a_frag;
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, half,
+                       wmma::col_major> b_frag;
+
+        wmma::load_matrix_sync(a_frag, sh_a + m_tile * 16 * 16, 16);
+        wmma::load_matrix_sync(b_frag, sh_b + n_tile * 16 * 16, 16);
+        wmma::mma_sync(acc, a_frag, b_frag, acc);
+
+        // All warps must finish reading the shared tiles before they are reused.
+        __syncthreads();
+    }
+
+    wmma::store_matrix_sync(
+        sh_c + m_tile * 16 * 64 + n_tile * 16,
+        acc,
+        64,
+        wmma::mem_row_major);
+
+    __syncthreads();
+
+    if (threadIdx.x < 128) {
+        const int row = threadIdx.x;
+        const int p = tile_start + row;
+
+        if (p < spatial_count) {
+            float min_value = CUDART_INF_F;
+            #pragma unroll
+            for (int channel = 0; channel < 64; ++channel) {
+                const float value =
+                    sh_c[row * 64 + channel] + bias[channel];
+                min_value = fminf(min_value, value);
+            }
+
+            out[batch * spatial_count + p] = tanhf(tanhf(min_value));
+        }
+    }
+}
+
+torch::Tensor conv_fused(torch::Tensor x,
+                         torch::Tensor weight,
+                         torch::Tensor bias)
+{
+    TORCH_CHECK(x.is_cuda() && weight.is_cuda() && bias.is_cuda(),
+                "All tensors must be CUDA tensors");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32 &&
+                weight.scalar_type() == torch::kFloat32 &&
+                bias.scalar_type() == torch::kFloat32,
+                "This kernel expects float32 tensors");
+    TORCH_CHECK(x.size(1) == 16 && weight.size(0) == 64 &&
+                weight.size(1) == 16 &&
+                weight.size(2) == 3 && weight.size(3) == 3,
+                "This kernel is specialized for Conv2d(16, 64, 3)");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int batch = static_cast<int>(x.size(0));
+    const int height = static_cast<int>(x.size(2));
+    const int width = static_cast<int>(x.size(3));
+    const int out_height = height - 2;
+    const int out_width = width - 2;
+    const int spatial_count = out_height * out_width;
+
+    auto out = torch::empty(
+        {batch, 1, out_height, out_width}, x.options());
+
+    const dim3 grid((spatial_count + 127) / 128, batch);
+    conv_min_tanh_kernel<<<grid, 1024, 0,
+        at::cuda::getCurrentCUDAStream().stream()>>>(
+            x.data_ptr<float>(),
+            weight.data_ptr<float>(),
+            bias.data_ptr<float>(),
+            out.data_ptr<float>(),
+            height,
+            width,
+            out_height,
+            out_width);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+
+_extension = None
+
+
+def _get_extension():
+    global _extension
+    if _extension is None:
+        _extension = load_inline(
+            name="fused_conv_min_tanh_wmma",
+            cpp_sources=_CPP_SOURCE,
+            cuda_sources=_CUDA_SOURCE,
+            functions=["conv_fused"],
+            with_cuda=True,
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3", "--use_fast_math", "-arch=sm_80"],
+            verbose=False,
+        )
+    return _extension
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        ext = _get_extension()
+        return ext.conv_fused(
+            x.contiguous(),
+            self.conv.weight.contiguous(),
+            self.conv.bias.contiguous(),
+        )
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)

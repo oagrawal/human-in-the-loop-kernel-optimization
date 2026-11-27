@@ -16,7 +16,9 @@ We want the opposite:
 
 The core is technical (automating kernel optimization); the design is built for human-in-the-loop use. Injecting expertise is the foundation, not the novelty (AutoComp, KernelSkill, KLineage, KernelPro do this). Keeping traces is also done (KOPE, CAKE, Conjugate Compilation), but for the *agent's* benefit. Our focus is the trace as something a *human* learns from and acts on.
 
-## Where we are (2026-11-17)
+## Where we are (2026-11-27)
+
+**Short version.** Search + a strong model + profile feedback gives real speedups under strict anti-cheat checks (L2 #25: up to 7.16x eager with GPT-6.2 Sol; about 3x with the 20x cheaper GPT-6 Luna). LLM explanations of *why* a kernel got faster are often wrong, and we now check them automatically: explanations written from measurements are right much more often at the hardware level (70% vs 42%, experiment 10). Feeding the checked explanations back into the search did not make it find faster kernels.
 
 **1. Done: a one-shot baseline** ([experiments/01](experiments/01_kernelbench_qwen36_oneshot/)). Qwen3.6-35B-A3B writes one CUDA kernel per KernelBench problem (250 problems, A100, fp32), no search, no menu:
 
@@ -28,7 +30,7 @@ The core is technical (automating kernel optimization); the design is built for 
 
 Against `torch.compile` almost nothing is faster (2% / 1% / 0%). One-shot kernels are mostly correct-but-naive. That is the headroom search and the menu should close.
 
-**2. In progress: AutoComp search pilot** ([experiments/02](experiments/02_autocomp_qwen36_pilot/)). Same model and settings, AutoComp's beam search on 3 problems (small budget: 4 rounds, 64 kernels total), to find failure modes before scaling up.
+**2. Done, superseded by 03-05: AutoComp search pilot** ([experiments/02](experiments/02_autocomp_qwen36_pilot/)). Same model and settings, AutoComp's beam search on 3 problems (small budget: 4 rounds, 64 kernels total), to find failure modes before scaling up.
 
 > **These pilot numbers are invalid (bug found 2026-11-16).** AutoComp's eval compiled kernels for the wrong GPU (KernelBench's default `Ada`, not our A100's `Ampere`), so a CUDA kernel only ran if the model itself added `-arch=sm_80`. Fixed (`KB_GPU_ARCH`, default `Ampere`); rerun pending.
 
@@ -58,18 +60,29 @@ Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which t
 
 **5. Done (one problem): GPT-6.2 Sol + per-op profiles** ([experiments/05](experiments/05_autocomp_gpt62sol_profile/)). Experiment 04's search on L2 #25 with GPT-6.2 Sol (OpenAI API, high effort) and a per-op GPU profile of each kept kernel in the plan prompt: **2.75 ms = 7.16x eager, 3.28x `torch.compile`** (Qwen in experiment 04: 1.02x). Read by hand: an exact algorithm that screens all 64 channels with TF32 Tensor Cores, bounds the error, and recomputes only possible minima in FP32, so the convolution output is never written. The profile drove the key step (custom convolution, 2.43x); the last two gains were the model's own ideas, not menu items. $19.61, 102 min. Model and feedback changed together; next: separate them.
 
-**Decisions so far** (from pilots, not kept in the repo):
+**6. Done: anti-reward-hacking checks** ([experiments/06](experiments/06_antihack_checks/), `KB_ANTIHACK=1`). Fresh inputs on every timed call, scaled-input variants, timer / thread integrity, stricter static rules, and a speed-of-light floor. Rejects the whole cheat suite (78/78 tests), keeps 5/5 legitimate kernels, and finds 27 kernels that experiments 03-05 had counted correct but were hacks. Experiment 05's 7.16x holds under these checks.
+
+**7. Done: explainability cards** ([experiments/07](experiments/07_explain_reports/), `scripts/explain_run.py`). One card per kernel change: the plan's claim, the measured evidence (latency, per-kernel profile, multiple of speed of light), and a verdict. Only 14-16% of the agent's claims held.
+
+**8-9. Done: GPT-6 Luna, everything on** ([08](experiments/08_autocomp_luna_explain/), [09](experiments/09_luna_more_problems/), TACC). Anti-hack checks, hardware facts, Nsight Compute counters, and a prediction per plan. L2 #25: 2.6x eager, 1.2x `torch.compile` for $0.53. L2 #26: 2.55x / 1.33x (KernelBench-Verified's best single-shot model: 1.47x). L1 #88 GELU: 8.8x, at the speed-of-light bound. No hacks. 11/70 predictions confirmed.
+
+**10. Done (one problem): checked explanations** ([experiments/10](experiments/10_verified_notes/), mew2). Plans and explanations are written as claims at three levels (source: what changed; hardware: why, each mechanism tied to a Nsight Compute counter; amount: times), and a deterministic checker (`kb_claims.py`) marks each one verified / refuted / unverifiable against the measurements. Same L2 #25 search three times, differing only in what the explainer sees (nothing / the code diff / the diff + measurements); checked notes go back into the planner in every mode.
+- **Explanations from measurements are more faithful at the hardware level:** 70% vs 42% verified on the same 69 steps. Diff-only hardware claims are no better than chance (shuffle control).
+- **The search didn't benefit:** same recipe and speed in all modes (2.8-3.0x eager); prediction accuracy rises over rounds in all modes, including without explanations.
+- Limits: one problem, one run per mode; the amount check is too loose; "verified" is not causal.
+
+**Decisions so far** (from pilots, not kept in the repo; the model choice was later replaced by GPT-6 Luna / GPT-6.2 Sol via the OpenAI API, experiments 05 and 08-10):
 - **Model: Qwen3.6-35B-A3B with thinking on**, served locally with vLLM. Qwen3-Coder-30B wrote correct but naive kernels (all ~0.02x on softmax); Qwen3.6 with thinking reached 0.85x. Thinking off was much worse.
 - **Harness: KernelBench**, not SOL-ExecBench. Both judged the same cuDNN softmax kernel the same way, but KernelBench is what nearly every kernel paper reports, has eager and `torch.compile` baselines, and has anti-cheating checks. SOL-ExecBench adds per-shape results, but its headline score needs a hardware profile we never set up, and its environment was hard to build on our server.
 - **Sampling: temperature 0.6.** At temperature 0, Qwen's thinking never ends.
 - **Context window 131K for search.** AutoComp prompts reach ~28K tokens; the output cap stays 60K. (One-shot prompts were at most 7K.)
 - **Correctness checks matter.** In a pilot, the fastest kernel was wrong, and KernelBench-style tolerance passed a softmax kernel with all-zero rows. Never trust speed without correctness.
 
-**Next** (open, pick what interests you):
-- Give the search what experiment 04 lacked: a menu item on memory layout (`channels_last`), and per-op timing (profiler) as feedback so the agent sees the bottleneck. Rerun #25 / #26: a direct test of "humans inject expertise".
-- Cut wasted evals: most failures are build errors, and every eval recompiles.
-- Then a bigger search on a small fixed subset (as AutoComp's own paper did), with and without the menu; a cloud model on the same subset.
-- Record why each transformation helped (ablations on the search tree) and surface it in AutoComp's trace visualizer.
+**What is left** (open; details in each experiment's README and `docs/research_ideas.md`):
+- **Explainability (main thread):** repeat experiment 10's paired comparison (Analysis A) on L2 #26 and L1 #88; tighten the amount check and re-score (no rerun); hand-read ~20 checked hardware claims to confirm the checker agrees with a human; ablations to test cause, not just agreement.
+- **Search:** make the planner use the checked notes (failed siblings' notes, picking steps by verified mechanism); planner memory; MCTS or diversity-preserving selection instead of beam search.
+- **Model vs feedback:** separate the model from the profile feedback (experiment 05 changed both).
+- **Communicating it:** a visual view of the search tree with checked claims per step (AutoComp's trace visualizer); write-up.
 
 ## Repo layout
 
