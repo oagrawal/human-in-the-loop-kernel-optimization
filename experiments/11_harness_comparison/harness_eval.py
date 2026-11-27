@@ -33,11 +33,37 @@ KB = os.path.join(REPO, "KernelBench")
 TIMING_ISOLATED = os.path.join(HERE, "timing_isolated.py")
 
 PUBLISHED_REFS = {
-    "L1_88": "KB-Verified (H200, best-of-5 single-shot): 5.23-8.58x eager (TF32)",
-    "L2_26": "KB-Verified (H200, best-of-5 single-shot): 1.35-1.47x eager (TF32); AutoComp L2 #1-30 geomean (L40S): 2.61x",
-    "L2_25": "AutoComp L2 #1-30 geomean (L40S, KB v0): 2.61x",
-    "L2_21": "AutoComp L2 #1-30 geomean (L40S, KB v0): 2.61x",
-    "L3_8": "AutoComp L3 #1-10 geomean (L40S, KB v0): 2.11x",
+    "L1_40": (
+        "KB-Verified FP32 (H200, best-of-5 single-shot): "
+        "Gemini 3 Flash 2.52x, Opus 4.8 3.14x, Sonnet 4.6 5.27x, Opus 4.7 5.93x, "
+        "GPT-5.5 25.14x, Kimi K2.6 25.14x, Gemini 3.1 Pro 29.96x (no USD cost published)"
+    ),
+    "L1_88": (
+        "KB-Verified FP32 (H200, best-of-5 single-shot): "
+        "5.23-8.58x (Gemini 3.1 Pro 8.58x, Opus 4.7/GPT-5.5 8.52x, Opus 4.8 8.46x); "
+        "exp09 GPT-6 Luna cost: $0.49"
+    ),
+    "L2_21": (
+        "KB-Verified FP32 (H200, best-of-5 single-shot): "
+        "1.17-1.36x (GPT-5.5 1.36x, Opus 4.7 1.34x, Gemini 3.1 Pro 1.23x, Sonnet 4.6/Kimi K2.6 1.21x); "
+        "AutoComp L2 #1-30 geomean (L40S, 10 rounds x 6x6x2 = 720 kernels, no USD cost): "
+        "2.61x vs torch.compile 1.11x, AI CUDA Eng (H100) 1.91x, Kernelsseum 1.14x"
+    ),
+    "L2_25": (
+        "AutoComp L2 #1-30 geomean (L40S, 720 kernels, no USD cost): 2.61x; "
+        "exp05 GPT-6.2 Sol cost: $19.61; exp08 GPT-6 Luna cost: $0.53"
+    ),
+    "L2_26": (
+        "KB-Verified FP32 (H200, best-of-5 single-shot): 1.35-1.47x; "
+        "AutoComp L2 #1-30 geomean (L40S, 720 kernels): 2.61x; "
+        "exp09 GPT-6 Luna cost: $0.63"
+    ),
+    "L3_8": (
+        "KB-Verified FP32 (H200, best-of-5 single-shot): "
+        "0.99-1.03x (Sonnet 4.6 1.03x, Gemini 3.1 Pro/Kimi K2.6 1.02x, Opus 4.7/4.8/Gemini 3 Flash 1.00x, GPT-5.5 0.99x); "
+        "AutoComp L3 #1-10 geomean (L40S, 720 kernels, no USD cost): "
+        "2.11x vs AI CUDA Eng (H100, missing L3 #8) 1.63x, torch.compile 0.93x, Kernelsseum 0.89x"
+    ),
 }
 
 BASELINE_MODES = ("ref_eager", "ref_eager_tf32", "ref_compile", "ref_compile_tf32", "ref_eager_l2flush")

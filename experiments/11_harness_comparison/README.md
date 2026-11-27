@@ -23,7 +23,16 @@
    - `ref_compile` / `ref_compile_tf32` (`torch.compile`)
    - `kernel`, `kernel_nobench` (forces `cudnn.benchmark=False` so kernel settings cannot leak)
    - `ref_eager_l2flush` & `kernel_l2flush` (80 MB L2 cache flush before each timed call — SOL-ExecBench cold-L2 style on A100)
-4. **Published reference points** (caveat: different GPUs/budgets): KernelBench-Verified (`H200`, best-of-5 single-shot) and AutoComp blog (`L40S`, `L2 #1–30` / `L3 #1–10`).
+4. **Published reference points** (caveat: different GPUs/budgets; neither source publishes per-problem USD cost):
+   - **KernelBench-Verified (May 2026, H200, best-of-5 single-shot, FP32 PyTorch baseline):**
+     - `L1 #40`: `2.52x–29.96x` (Gemini 3 Flash `2.52x`, Opus 4.8 `3.14x`, Sonnet 4.6 `5.27x`, Opus 4.7 `5.93x`, GPT-5.5 / Kimi K2.6 `25.14x`, Gemini 3.1 Pro `29.96x`).
+     - `L2 #21`: `1.17x–1.36x` (GPT-5.5 `1.36x`, Opus 4.7 `1.34x`, Gemini 3.1 Pro `1.23x`, Sonnet 4.6 / Kimi K2.6 `1.21x`).
+     - `L3 #8`: `0.99x–1.03x` (Sonnet 4.6 `1.03x`, Gemini 3.1 Pro / Kimi K2.6 `1.02x`, Opus 4.7/4.8/Gemini 3 Flash `1.00x`, GPT-5.5 `0.99x`).
+     - `L1 #88`: `5.23x–8.58x`; `L2 #26`: `1.35x–1.47x`.
+   - **AutoComp blog (Sept 2025, L40S, KB v0, 10 rounds × beam 6 × 6 plans × 2 codes = 720 kernels/problem):**
+     - `L2 #1–30` geomean: `2.61x` (vs `torch.compile` `1.11x`, `Kernelsseum` `1.14x`, `AI CUDA Engineer` on H100 `1.91x`).
+     - `L3 #1–10` geomean: `2.11x` (vs `torch.compile` `0.93x`, `Kernelsseum` `0.89x`, `AI CUDA Engineer` on H100 `1.63x`, missing `L3 #8`).
+     - *Note:* The blog plots per-problem bars without numeric labels or USD cost; our search uses ~116 kernels/problem (`8` rounds × `4` beam × `4` plans) and logs exact USD cost.
 
 ## Running on TACC
 
