@@ -48,7 +48,7 @@ aws_secret_key = _get_key("AWS_SECRET_ACCESS_KEY", default=None)
 aws_region = _get_key("AWS_REGION", default="us-west-2")
 google_cloud_project = _get_key("GOOGLE_CLOUD_PROJECT", default=None)
 google_cloud_location = _get_key("GOOGLE_CLOUD_LOCATION", default=None)
-google_api_key = _get_key("GOOGLE_API_KEY", default=None)
+google_api_key = _get_key("GOOGLE_API_KEY", default=None) or _get_key("GEMINI_API_KEY", default=None)  # LOCAL PATCH
 vllm_api_base = _get_key("VLLM_API_BASE", default="http://localhost:8000/v1")
 
 # Log key availability
@@ -251,6 +251,8 @@ def _normalize_gemini_response(response) -> dict:
     content = candidates[0].content if candidates else None
     parts = (content.parts if content else None) or []
     for part in parts:
+        if getattr(part, "thought", False):  # LOCAL PATCH: keep thinking summaries out of answer content
+            continue
         if part.text:
             content_text += part.text
         if part.function_call:
@@ -566,6 +568,130 @@ def _log_openai_call(kwargs: dict, t0: float, resp=None, error=None) -> None:
         f.write(json.dumps(rec) + "\n")
 
 
+# LOCAL PATCH: Anthropic and Gemini (gcp) env overrides and per-call JSONL logging (same record format as _log_openai_call).
+def _apply_anthropic_env_overrides(kwargs: dict, skip: set[str] | None = None) -> None:
+    env = os.environ
+    skip = skip or set()
+    if "AUTOCOMP_MAX_TOKENS" in env:
+        kwargs["max_tokens"] = int(env["AUTOCOMP_MAX_TOKENS"])
+    if "AUTOCOMP_LLM_TIMEOUT" in env:
+        kwargs["timeout"] = float(env["AUTOCOMP_LLM_TIMEOUT"])
+    effort = env.get("AUTOCOMP_ANTHROPIC_EFFORT")
+    if effort and "output_config" not in skip:
+        kwargs["extra_body"] = {**kwargs.get("extra_body", {}), "output_config": {"effort": effort}}
+
+
+def _log_anthropic_call(kwargs: dict, t0: float, resp=None, error=None) -> None:
+    path = os.environ.get("AUTOCOMP_GEN_LOG")
+    if not path:
+        return
+    rec = {
+        "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        "tag": os.environ.get("AUTOCOMP_RUN_TAG"),
+        "phase": llm_phase.get("unknown"),
+        "seconds": round(time.perf_counter() - t0, 2),
+        "settings": {k: kwargs.get(k) for k in ("model", "max_tokens", "timeout", "extra_body")},
+        "prompt": ([{"role": "system", "content": kwargs["system"]}] if "system" in kwargs else [])
+        + [{"role": m.get("role"), "content": m.get("content")} for m in kwargs.get("messages", [])],
+    }
+    if error is not None:
+        rec["error"] = repr(error)
+    else:
+        u = getattr(resp, "usage", None)
+        inp = getattr(u, "input_tokens", 0) or 0
+        cached = getattr(u, "cache_read_input_tokens", 0) or 0
+        out = getattr(u, "output_tokens", 0) or 0
+        price = [float(os.environ.get(k, 0)) for k in ("AUTOCOMP_PRICE_IN", "AUTOCOMP_PRICE_CACHED", "AUTOCOMP_PRICE_OUT")]
+        thinking = "\n\n".join(getattr(b, "thinking", "") for b in (resp.content or []) if getattr(b, "type", None) == "thinking")
+        text = "".join(getattr(b, "text", "") for b in (resp.content or []) if getattr(b, "type", None) == "text")
+        rec |= {
+            "finish_reason": getattr(resp, "stop_reason", None),
+            "prompt_tokens": inp + cached,
+            "cached_tokens": cached,
+            "completion_tokens": out,
+            "reasoning_tokens": None,
+            "cost_usd": round((inp * price[0] + cached * price[1] + out * price[2]) / 1e6, 5),
+            "response_id": getattr(resp, "id", None),
+            "reasoning": thinking or None,
+            "content": text or None,
+        }
+    with _GEN_LOG_LOCK, open(path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def _apply_gemini_env_overrides(config, skip: set[str] | None = None) -> None:
+    env = os.environ
+    skip = skip or set()
+    if "AUTOCOMP_MAX_TOKENS" in env:
+        config.max_output_tokens = int(env["AUTOCOMP_MAX_TOKENS"])
+    if "AUTOCOMP_TEMPERATURE" in env and "temperature" not in skip:
+        config.temperature = float(env["AUTOCOMP_TEMPERATURE"])
+    if "thinking_config" not in skip and hasattr(types, "ThinkingConfig"):
+        t_level = env.get("AUTOCOMP_GEMINI_THINKING_LEVEL")
+        t_budget = env.get("AUTOCOMP_GEMINI_THINKING_BUDGET")
+        if t_level:
+            config.thinking_config = types.ThinkingConfig(thinking_level=t_level, include_thoughts=True)
+        elif t_budget is not None:
+            config.thinking_config = types.ThinkingConfig(thinking_budget=int(t_budget), include_thoughts=True)
+
+
+def _log_gemini_call(model: str, contents, config, t0: float, resp=None, error=None) -> None:
+    path = os.environ.get("AUTOCOMP_GEN_LOG")
+    if not path:
+        return
+    prompt_items = []
+    if getattr(config, "system_instruction", None):
+        prompt_items.append({"role": "system", "content": config.system_instruction})
+    for c in contents or []:
+        if isinstance(c, str):
+            prompt_items.append({"role": "user", "content": c})
+        elif hasattr(c, "parts"):
+            txt = "".join(getattr(p, "text", "") or "" for p in (c.parts or []))
+            prompt_items.append({"role": getattr(c, "role", "user"), "content": txt})
+    rec = {
+        "time": datetime.datetime.now().isoformat(timespec="seconds"),
+        "tag": os.environ.get("AUTOCOMP_RUN_TAG"),
+        "phase": llm_phase.get("unknown"),
+        "seconds": round(time.perf_counter() - t0, 2),
+        "settings": {
+            "model": model,
+            "max_output_tokens": getattr(config, "max_output_tokens", None),
+            "temperature": getattr(config, "temperature", None),
+            "thinking_level": os.environ.get("AUTOCOMP_GEMINI_THINKING_LEVEL"),
+            "thinking_budget": os.environ.get("AUTOCOMP_GEMINI_THINKING_BUDGET"),
+        },
+        "prompt": prompt_items,
+    }
+    if error is not None:
+        rec["error"] = repr(error)
+    else:
+        u = getattr(resp, "usage_metadata", None)
+        inp = getattr(u, "prompt_token_count", 0) or 0
+        cached = getattr(u, "cached_content_token_count", 0) or 0
+        cand_toks = getattr(u, "candidates_token_count", 0) or 0
+        thought_toks = getattr(u, "thoughts_token_count", 0) or 0
+        out_billed = cand_toks + thought_toks
+        price = [float(os.environ.get(k, 0)) for k in ("AUTOCOMP_PRICE_IN", "AUTOCOMP_PRICE_CACHED", "AUTOCOMP_PRICE_OUT")]
+        cands = getattr(resp, "candidates", None) or []
+        parts = (getattr(cands[0], "content", None).parts if cands and getattr(cands[0], "content", None) else None) or []
+        thinking = "\n\n".join(p.text for p in parts if getattr(p, "thought", False) and getattr(p, "text", None))
+        text = "".join(p.text for p in parts if not getattr(p, "thought", False) and getattr(p, "text", None))
+        fin = getattr(cands[0], "finish_reason", None) if cands else None
+        rec |= {
+            "finish_reason": str(fin) if fin is not None else None,
+            "prompt_tokens": inp,
+            "cached_tokens": cached,
+            "completion_tokens": out_billed,
+            "reasoning_tokens": thought_toks or None,
+            "cost_usd": round((max(inp - cached, 0) * price[0] + cached * price[1] + out_billed * price[2]) / 1e6, 5),
+            "response_id": getattr(resp, "response_id", None),
+            "reasoning": thinking or None,
+            "content": text or None,
+        }
+    with _GEN_LOG_LOCK, open(path, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
 def _log_vllm_call(kwargs: dict, t0: float, resp=None, error=None) -> None:
     path = os.environ.get("AUTOCOMP_GEN_LOG")
     if not path:
@@ -609,7 +735,7 @@ _LEARNED_UNSUPPORTED_PARAMS: dict[tuple[str, str], set[str]] = {}
 # message are ignored (we'd rather surface the error than silently drop
 # something structural like `messages` or `model`).
 _STRIPPABLE_PARAMS: tuple[str, ...] = (
-    "temperature", "top_p", "top_k", "reasoning", "response_format",
+    "temperature", "top_p", "top_k", "reasoning", "response_format", "output_config", "thinking_config",
 )
 
 # Matches the param name in common provider error phrasings. Providers
@@ -763,7 +889,16 @@ async def fetch_tool_completion(
                         kwargs.setdefault("tools", [])
                         kwargs["tools"].append(so_tool)
                         kwargs["tool_choice"] = {"type": "tool", "name": schema_name}
-                    resp = await client.messages.create(**kwargs)
+                    _apply_anthropic_env_overrides(kwargs, skip=skip)  # LOCAL PATCH
+                    try:
+                        resp = await client.messages.create(**kwargs)
+                    except Exception as e:
+                        _log_anthropic_call(kwargs, t0, error=e)  # LOCAL PATCH
+                        raise
+                    try:
+                        _log_anthropic_call(kwargs, t0, resp=resp)  # LOCAL PATCH
+                    except Exception as log_e:
+                        logger.info(f"gen log failed: {log_e!r}")
                     normalized = _normalize_anthropic_response(resp)
                     if response_format and normalized["tool_calls"]:
                         schema_name = response_format.get("json_schema", {}).get(
@@ -795,11 +930,20 @@ async def fetch_tool_completion(
                         )
                         if schema_body:
                             config.response_schema = schema_body
-                    resp = await client.aio.models.generate_content(
-                        model=model,
-                        contents=contents,
-                        config=config,
-                    )
+                    _apply_gemini_env_overrides(config, skip=skip)  # LOCAL PATCH
+                    try:
+                        resp = await client.aio.models.generate_content(
+                            model=model,
+                            contents=contents,
+                            config=config,
+                        )
+                    except Exception as e:
+                        _log_gemini_call(model, contents, config, t0, error=e)  # LOCAL PATCH
+                        raise
+                    try:
+                        _log_gemini_call(model, contents, config, t0, resp=resp)  # LOCAL PATCH
+                    except Exception as log_e:
+                        logger.info(f"gen log failed: {log_e!r}")
                     normalized = _normalize_gemini_response(resp)
                     _attach_usage(normalized, "gcp", resp, t0, model)
                     return normalized
@@ -955,7 +1099,7 @@ class LLMClient:
             # request blocks the await forever (futex_wait) and stalls the whole
             # beam search. With a timeout the request fails fast and the
             # max_retries loop re-issues it.
-            _gcp_http_opts = types.HttpOptions(timeout=120_000)
+            _gcp_http_opts = types.HttpOptions(timeout=int(float(os.environ.get("AUTOCOMP_LLM_TIMEOUT", 120)) * 1000))  # LOCAL PATCH
             if google_api_key and not google_cloud_project:
                 self.client = genai.Client(api_key=google_api_key,
                                            http_options=_gcp_http_opts)
@@ -968,7 +1112,10 @@ class LLMClient:
                 )
             self.async_client = self.client
         elif self.provider == "anthropic":
-            self.async_client = anthropic.AsyncAnthropic(api_key=anthropic_key_str)
+            _anth_kwargs = {"api_key": anthropic_key_str}
+            if os.environ.get("AUTOCOMP_LLM_TIMEOUT"):  # LOCAL PATCH
+                _anth_kwargs["timeout"] = float(os.environ["AUTOCOMP_LLM_TIMEOUT"])
+            self.async_client = anthropic.AsyncAnthropic(**_anth_kwargs)
         elif self.provider == "aws" and ("claude" in model or "anthropic" in model):
             # Use explicit keys if provided, otherwise let boto3/anthropic
             # pick up credentials from IAM role (instance metadata)

@@ -1,0 +1,52 @@
+# 12: Closed-Source Model Comparison at GPT-6 Luna's Cost Tier
+
+**Question.** How do cost-matched closed-source models from Anthropic and Google compare to OpenAI's `gpt-6-luna` on the exact same TACC A100 40GB search, anti-hack, and explainability pipeline (`experiments/08` & `09`)?
+
+**Branch:** `ablations-other-models` (TACC allocation `ASC26098` in `tacc/env.sh`).
+
+## Models (Matched to `gpt-6-luna` Pricing)
+
+| Key | Provider & Model | Input / Cached / Output per 1M tokens | Thinking / Effort Setting | Key Env File |
+|---|---|---|---|---|
+| baseline (`08`/`09`) | `openai::gpt-6-luna` | `$0.10 / $0.01 / $0.50` | `AUTOCOMP_REASONING_EFFORT=high` | `~/.openai_env` |
+| `haiku` | `anthropic::claude-haiku-5-5` | **`$0.10 / $0.01 / $0.50`** | `AUTOCOMP_ANTHROPIC_EFFORT=high` | `~/.anthropic_env` |
+| `gemini` | `gcp::gemini-2.5-flash-lite` | **`$0.10 / $0.01 / $0.40`** | `AUTOCOMP_GEMINI_THINKING_BUDGET=8192` | `~/.gemini_env` |
+| `gemini31` *(opt-in)* | `gcp::gemini-3.1-flash-lite-preview` | `$0.25 / $0.025 / $1.50` | `AUTOCOMP_GEMINI_THINKING_LEVEL=high` | `~/.gemini_env` |
+
+## Infrastructure Changes (`LOCAL PATCH`)
+- `scripts/kb.sh` and `tacc/kb.sh`: forward `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, and `GEMINI_API_KEY` into the containers (by name / `APPTAINERENV_*`, never on the command line).
+- `autocomp/autocomp/common/llm_utils.py`:
+  - `GEMINI_API_KEY` fallback for `GOOGLE_API_KEY`; `AUTOCOMP_LLM_TIMEOUT` honored by Anthropic & Gemini clients.
+  - `_apply_anthropic_env_overrides` / `_log_anthropic_call` and `_apply_gemini_env_overrides` / `_log_gemini_call`: write the same `generations.jsonl` schema (with `cost_usd` and reasoning/thought traces) so the `BUDGET_USD` guard works identically across providers.
+  - `_normalize_gemini_response` skips `part.thought == True` blocks so Gemini thought summaries never mix into generated plans or code.
+
+## Problems (Apples-to-Apples vs. Experiments 08 & 09)
+- GPU 0: `L2 #25` (`Conv2d + Min + Tanh + Tanh`) — Luna baseline: `2.6x` eager, `$0.53` (`exp 08`).
+- GPU 1: `L2 #26` (`ConvTranspose3d + Add + HardSwish`) — Luna baseline: `2.55x` eager, `$0.63` (`exp 09`).
+- GPU 2: `L1 #88` (`MinGPTNewGelu`) — Luna baseline: `8.8x` eager (`1.03x T_SOL`), `$0.49` (`exp 09`).
+- Speed-of-light file: reuses `experiments/09_luna_more_problems/results/sol.json` (already measured on TACC A100 40GB).
+
+## API Key Setup & Running on TACC
+
+Create `~/.anthropic_env` and/or `~/.gemini_env` on a TACC login node (`chmod 600`, never in the repo):
+```bash
+# ~/.anthropic_env
+export ANTHROPIC_API_KEY="sk-ant-..."
+
+# ~/.gemini_env
+export GOOGLE_API_KEY="AIza..."
+```
+
+Run a fast smoke test (`idev`) or full batch job (`gpu-a100`, `NO_VLLM=1`):
+```bash
+# Smoke test (L2 #25 only, 3 rounds, beam 2, ~$0.10):
+idev -p gpu-a100-dev -N 1 -n 1 -t 01:00:00 -A ASC26098
+OUT=$PWD/experiments/12_other_models/runs_smoke SMOKE=1 experiments/12_other_models/run.sh haiku
+exit
+
+# Full batch job (login node):
+NO_VLLM=1 TIME=6:00:00 NAME=exp12_haiku tacc/submit.sh experiments/12_other_models/run.sh haiku
+NO_VLLM=1 TIME=6:00:00 NAME=exp12_gemini tacc/submit.sh experiments/12_other_models/run.sh gemini
+# or run both sequentially in one job:
+NO_VLLM=1 TIME=10:00:00 NAME=exp12_both tacc/submit.sh experiments/12_other_models/run.sh haiku gemini
+```
