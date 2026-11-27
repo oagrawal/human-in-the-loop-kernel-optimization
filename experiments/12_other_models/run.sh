@@ -5,8 +5,8 @@
 #
 # Models (pass one or more as arguments; default: whichever of ~/.anthropic_env / ~/.gemini_env exist):
 #   haiku     anthropic::claude-haiku-5-5       ($0.10 in / $0.01 cached / $0.50 out)   needs ~/.anthropic_env
-#   gemini    gcp::gemini-2.5-flash-lite        ($0.10 in / $0.01 cached / $0.40 out)   needs ~/.gemini_env
-#   gemini31  gcp::gemini-3.1-flash-lite        ($0.25 in / $0.025 cached / $1.50 out)  needs ~/.gemini_env
+#   gemini    gcp::gemini-3.1-flash-lite        ($0.25 in / $0.025 cached / $1.50 out)  needs ~/.gemini_env
+#   gemini35  gcp::gemini-3.5-flash-lite        ($0.30 in / $0.03 cached / $2.50 out)   needs ~/.gemini_env
 #
 # Usage (TACC, repo root):
 #   NO_VLLM=1 TIME=6:00:00 NAME=exp12 tacc/submit.sh experiments/12_other_models/run.sh haiku
@@ -78,27 +78,31 @@ run_one_model() {
       export GOOGLE_API_KEY="${GOOGLE_API_KEY:-${GEMINI_API_KEY:-}}"
       [ -n "${GOOGLE_API_KEY:-}" ] || { echo "no GOOGLE_API_KEY or GEMINI_API_KEY (put it in ~/.gemini_env)"; exit 1; }
       code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 -K - \
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite" \
+        -H "Content-Type: application/json" \
+        -d '{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":8}}' \
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent" \
         <<< "header = \"x-goog-api-key: $GOOGLE_API_KEY\"") || code=unreachable
-      [ "$code" = 200 ] || { echo "preflight: Gemini gemini-2.5-flash-lite returned $code; stopping"; exit 1; }
-      export AUTOCOMP_MODELS="gcp::gemini-2.5-flash-lite"
-      export AUTOCOMP_GEMINI_THINKING_BUDGET=${AUTOCOMP_GEMINI_THINKING_BUDGET:-8192}
-      export AUTOCOMP_PRICE_IN=0.10 AUTOCOMP_PRICE_CACHED=0.01 AUTOCOMP_PRICE_OUT=0.40
+      [ "$code" = 200 ] || { echo "preflight: Gemini gemini-3.1-flash-lite returned $code; stopping"; exit 1; }
+      export AUTOCOMP_MODELS="gcp::gemini-3.1-flash-lite"
+      export AUTOCOMP_GEMINI_THINKING_LEVEL=${AUTOCOMP_GEMINI_THINKING_LEVEL:-high}
+      export AUTOCOMP_PRICE_IN=0.25 AUTOCOMP_PRICE_CACHED=0.025 AUTOCOMP_PRICE_OUT=1.50
       ;;
-    gemini31)
+    gemini35)
       set +x; [ -f ~/.gemini_env ] && source ~/.gemini_env
       export GOOGLE_API_KEY="${GOOGLE_API_KEY:-${GEMINI_API_KEY:-}}"
       [ -n "${GOOGLE_API_KEY:-}" ] || { echo "no GOOGLE_API_KEY or GEMINI_API_KEY (put it in ~/.gemini_env)"; exit 1; }
       code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 20 -K - \
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-preview" \
+        -H "Content-Type: application/json" \
+        -d '{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":8}}' \
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent" \
         <<< "header = \"x-goog-api-key: $GOOGLE_API_KEY\"") || code=unreachable
-      [ "$code" = 200 ] || { echo "preflight: Gemini gemini-3.1-flash-lite-preview returned $code; stopping"; exit 1; }
-      export AUTOCOMP_MODELS="gcp::gemini-3.1-flash-lite-preview"
+      [ "$code" = 200 ] || { echo "preflight: Gemini gemini-3.5-flash-lite returned $code; stopping"; exit 1; }
+      export AUTOCOMP_MODELS="gcp::gemini-3.5-flash-lite"
       export AUTOCOMP_GEMINI_THINKING_LEVEL=${AUTOCOMP_GEMINI_THINKING_LEVEL:-high}
-      export AUTOCOMP_PRICE_IN=0.25 AUTOCOMP_PRICE_CACHED=0.025 AUTOCOMP_PRICE_OUT=1.50
+      export AUTOCOMP_PRICE_IN=0.30 AUTOCOMP_PRICE_CACHED=0.03 AUTOCOMP_PRICE_OUT=2.50
       ;;
     *)
-      echo "unknown model key '$MKEY' (expected haiku | gemini | gemini31)"; exit 1 ;;
+      echo "unknown model key '$MKEY' (expected haiku | gemini | gemini35)"; exit 1 ;;
   esac
 
   local RUNS=() PIDS=()

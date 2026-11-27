@@ -10,8 +10,8 @@
 |---|---|---|---|---|
 | baseline (`08`/`09`) | `openai::gpt-6-luna` | `$0.10 / $0.01 / $0.50` | `AUTOCOMP_REASONING_EFFORT=high` | `~/.openai_env` |
 | `haiku` | `anthropic::claude-haiku-5-5` | **`$0.10 / $0.01 / $0.50`** | `AUTOCOMP_ANTHROPIC_EFFORT=high` | `~/.anthropic_env` |
-| `gemini` | `gcp::gemini-2.5-flash-lite` | **`$0.10 / $0.01 / $0.40`** | `AUTOCOMP_GEMINI_THINKING_BUDGET=8192` | `~/.gemini_env` |
-| `gemini31` *(opt-in)* | `gcp::gemini-3.1-flash-lite-preview` | `$0.25 / $0.025 / $1.50` | `AUTOCOMP_GEMINI_THINKING_LEVEL=high` | `~/.gemini_env` |
+| `gemini` | `gcp::gemini-3.1-flash-lite` | **`$0.25 / $0.025 / $1.50`** | `AUTOCOMP_GEMINI_THINKING_LEVEL=high` | `~/.gemini_env` |
+| `gemini35` *(opt-in)* | `gcp::gemini-3.5-flash-lite` | `$0.30 / $0.03 / $2.50` | `AUTOCOMP_GEMINI_THINKING_LEVEL=high` | `~/.gemini_env` |
 
 ## Infrastructure Changes (`LOCAL PATCH`)
 - `scripts/kb.sh` and `tacc/kb.sh`: forward `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, and `GEMINI_API_KEY` into the containers (by name / `APPTAINERENV_*`, never on the command line).
@@ -47,6 +47,7 @@ exit
 # Full batch job (login node):
 NO_VLLM=1 TIME=6:00:00 NAME=exp12_haiku tacc/submit.sh experiments/12_other_models/run.sh haiku
 NO_VLLM=1 TIME=6:00:00 NAME=exp12_gemini tacc/submit.sh experiments/12_other_models/run.sh gemini
+NO_VLLM=1 TIME=6:00:00 NAME=exp12_gem35 tacc/submit.sh experiments/12_other_models/run.sh gemini35
 # or run both sequentially in one job:
 NO_VLLM=1 TIME=10:00:00 NAME=exp12_both tacc/submit.sh experiments/12_other_models/run.sh haiku gemini
 ```
