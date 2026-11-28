@@ -1,0 +1,138 @@
+The main opportunity is to avoid making the activation channels-last just to run the convolution and then consume it in a separate reduction. The profile shows a 0.99 ms copy and a 0.88 ms cuDNN conversion alongside the convolution. This version keeps the convolution output NCHW and maps warp lanes to adjacent spatial positions in the post-kernel. Each lane accumulates its minimum across channels, so the NCHW reads remain coalesced without a cross-lane reduction.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_post_nchw(torch::Tensor conv_out, torch::Tensor bias);
+"""
+
+_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdint>
+
+__global__ void fused_post_nchw_kernel(
+    const float* __restrict__ conv_out,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int64_t total_pixels,
+    int channels,
+    int64_t spatial_size)
+{
+    const int64_t pixel = static_cast<int64_t>(blockIdx.x) * blockDim.x
+                        + threadIdx.x;
+
+    if (pixel >= total_pixels) {
+        return;
+    }
+
+    const int64_t batch = pixel / spatial_size;
+    const int64_t spatial = pixel - batch * spatial_size;
+    const int64_t batch_base =
+        batch * static_cast<int64_t>(channels) * spatial_size;
+
+    float min_val = INFINITY;
+    bool has_nan = false;
+
+    // Adjacent lanes visit adjacent spatial positions for each channel,
+    // giving coalesced loads from the NCHW tensor.
+    for (int c = 0; c < channels; ++c) {
+        const float v = conv_out[batch_base
+                               + static_cast<int64_t>(c) * spatial_size
+                               + spatial] + bias[c];
+        if (isnan(v)) {
+            has_nan = true;
+        } else {
+            min_val = fminf(min_val, v);
+        }
+    }
+
+    if (has_nan) {
+        min_val = NAN;
+    }
+    output[pixel] = tanhf(tanhf(min_val));
+}
+
+torch::Tensor fused_post_nchw(torch::Tensor conv_out, torch::Tensor bias) {
+    TORCH_CHECK(conv_out.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(conv_out.scalar_type() == at::kFloat, "conv_out must be float32");
+    TORCH_CHECK(bias.scalar_type() == at::kFloat, "bias must be float32");
+    TORCH_CHECK(conv_out.dim() == 4, "conv_out must be 4D");
+    TORCH_CHECK(conv_out.is_contiguous(), "conv_out must be contiguous NCHW");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(conv_out.device());
+
+    const int64_t n = conv_out.size(0);
+    const int channels = static_cast<int>(conv_out.size(1));
+    const int64_t height = conv_out.size(2);
+    const int64_t width = conv_out.size(3);
+    const int64_t spatial_size = height * width;
+    const int64_t total_pixels = n * spatial_size;
+
+    auto output = torch::empty({n, 1, height, width}, conv_out.options());
+
+    constexpr int threads = 128;
+    const int blocks = static_cast<int>((total_pixels + threads - 1) / threads);
+    fused_post_nchw_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        conv_out.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        output.data_ptr<float>(),
+        total_pixels,
+        channels,
+        spatial_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return output;
+}
+"""
+
+_fused_post_module = load_inline(
+    name="fused_conv_min_tanh_nchw_cuda",
+    cpp_sources=_cpp_source,
+    cuda_sources=_cuda_source,
+    functions=["fused_post_nchw"],
+    with_cuda=True,
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        # Keep weights in the default contiguous NCHW format.
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        # The profiled input is NCHW; avoid copying it to channels-last.
+        x = x.contiguous()
+        conv_out = F.conv2d(
+            x,
+            self.conv.weight,
+            bias=None,
+            stride=self.conv.stride,
+            padding=self.conv.padding,
+            dilation=self.conv.dilation,
+            groups=self.conv.groups,
+        )
+        return _fused_post_module.fused_post_nchw(conv_out, self.conv.bias)
+```
+
+The convolution and reduction still perform the same mathematical operations, with only the convolution layout and the reduction’s lane mapping changed. The expected gain comes from eliminating the profiled layout-conversion work and making the post-kernel’s NCHW reads coalesced; the actual convolution speed may vary with the cuDNN algorithm selected for NCHW.
+
+Prediction: fused_post_nchw_kernel (NCHW spatial-lane reduction): 2.55 ms -> 1.7 ms; total 8.58 ms -> 6.1 ms; because keeping the pipeline NCHW avoids the input copy and cuDNN layout conversion while retaining coalesced reduction reads

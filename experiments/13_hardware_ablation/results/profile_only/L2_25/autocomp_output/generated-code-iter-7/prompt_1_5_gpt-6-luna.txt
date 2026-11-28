@@ -1,0 +1,455 @@
+You write custom CUDA operators to replace the pytorch operators in the given architecture to get speedups.
+
+You have complete freedom to choose the set of operators you want to replace. You may make the decision to replace some operators with custom CUDA operators and leave others unchanged. You may replace multiple operators with custom implementations, consider operator fusion opportunities (combining multiple operators into a single kernel, for example, combining matmul+relu), or algorithmic changes (such as online softmax). You are only limited by your imagination.
+
+Here's an example to show you the syntax of inline embedding custom CUDA operators in PyTorch:
+
+Example:
+
+Input architecture:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, a, b):
+        return a + b
+
+
+def get_inputs():
+    # randomly generate input tensors based on the model architecture
+    a = torch.randn(1, 128).cuda()
+    b = torch.randn(1, 128).cuda()
+    return [a, b]
+
+
+def get_init_inputs():
+    # randomly generate tensors required for initialization based on the model architecture
+    return []
+
+
+Optimized with CUDA operators:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Define the custom CUDA kernel for element-wise addition
+elementwise_add_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void elementwise_add_kernel(const float* a, const float* b, float* out, int size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b) {
+    auto size = a.numel();
+    auto out = torch::zeros_like(a);
+
+    const int block_size = 256;
+    const int num_blocks = (size + block_size - 1) / block_size;
+
+    elementwise_add_kernel<<<num_blocks, block_size>>>(a.data_ptr<float>(), b.data_ptr<float>(), out.data_ptr<float>(), size);
+
+    return out;
+}
+"""
+
+elementwise_add_cpp_source = (
+    "torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b);"
+)
+
+# Compile the inline CUDA code for element-wise addition
+elementwise_add = load_inline(
+    name="elementwise_add",
+    cpp_sources=elementwise_add_cpp_source,
+    cuda_sources=elementwise_add_source,
+    functions=["elementwise_add_cuda"],
+    verbose=True,
+    extra_cflags=[""],
+    extra_ldflags=[""],
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.elementwise_add = elementwise_add
+
+    def forward(self, a, b):
+        return self.elementwise_add.elementwise_add_cuda(a, b)
+
+
+Note: The kernels should be optimized for FP32 (32-bit floating point) precision.
+
+
+The original code is as follows:
+```python
+import math
+
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_EXT = None
+
+
+def _get_extension():
+    global _EXT
+    if _EXT is None:
+        cpp_sources = r"""
+        #include <torch/extension.h>
+
+        torch::Tensor min_bias_tanh_cuda(
+            torch::Tensor x,
+            torch::Tensor bias
+        );
+        """
+
+        cuda_sources = r"""
+        #include <torch/extension.h>
+        #include <ATen/cuda/CUDAContext.h>
+        #include <c10/cuda/CUDAException.h>
+        #include <cmath>
+
+        // x has logical shape [N, C, H, W] and channels-last storage.
+        __global__ void min_bias_tanh_nhwc_kernel(
+            const float* __restrict__ x,
+            const float* __restrict__ bias,
+            float* __restrict__ out,
+            int64_t channels,
+            int64_t total
+        ) {
+            constexpr int warps_per_block = 8;
+            const int lane = threadIdx.x & 31;
+            const int warp = threadIdx.x >> 5;
+            const int64_t pixel =
+                static_cast<int64_t>(blockIdx.x) * warps_per_block + warp;
+
+            if (pixel >= total) {
+                return;
+            }
+
+            const int64_t pixel_base = pixel * channels;
+            float v = INFINITY;
+
+            // Vector loads are aligned when channels is even: the pixel base,
+            // each 64-channel chunk, and each bias chunk are then float2-aligned.
+            if ((channels & 1) == 0) {
+                const int64_t vector_end = (channels / 64) * 64;
+
+                for (int64_t c = 0; c < vector_end; c += 64) {
+                    const float2 xv =
+                        reinterpret_cast<const float2*>(x + pixel_base + c)[lane];
+                    const float2 bv =
+                        reinterpret_cast<const float2*>(bias + c)[lane];
+
+                    const float candidate0 = xv.x + bv.x;
+                    const float candidate1 = xv.y + bv.y;
+                    if (candidate0 < v) {
+                        v = candidate0;
+                    }
+                    if (candidate1 < v) {
+                        v = candidate1;
+                    }
+                }
+
+                // Handle the remaining channels with scalar loads.
+                for (int64_t c = vector_end + lane; c < channels; c += 32) {
+                    const float candidate = x[pixel_base + c] + bias[c];
+                    if (candidate < v) {
+                        v = candidate;
+                    }
+                }
+            } else {
+                // An odd channel count can make pixel bases unaligned for
+                // float2, so use scalar loads for this case.
+                for (int64_t c = lane; c < channels; c += 32) {
+                    const float candidate = x[pixel_base + c] + bias[c];
+                    if (candidate < v) {
+                        v = candidate;
+                    }
+                }
+            }
+
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                const float other = __shfl_down_sync(0xffffffff, v, offset);
+                if (other < v) {
+                    v = other;
+                }
+            }
+
+            if (lane == 0) {
+                out[pixel] = __tanhf(__tanhf(v));
+            }
+        }
+
+        torch::Tensor min_bias_tanh_cuda(
+            torch::Tensor x,
+            torch::Tensor bias
+        ) {
+            const int64_t n = x.size(0);
+            const int64_t channels = x.size(1);
+            const int64_t h = x.size(2);
+            const int64_t w = x.size(3);
+            const int64_t total = n * h * w;
+
+            auto out = torch::empty({n, 1, h, w}, x.options());
+
+            constexpr int threads = 256;
+            constexpr int warps_per_block = threads / 32;
+            const int blocks = static_cast<int>(
+                (total + warps_per_block - 1) / warps_per_block
+            );
+
+            min_bias_tanh_nhwc_kernel<<<
+                blocks,
+                threads,
+                0,
+                at::cuda::getCurrentCUDAStream().stream()
+            >>>(
+                x.data_ptr<float>(),
+                bias.data_ptr<float>(),
+                out.data_ptr<float>(),
+                channels,
+                total
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return out;
+        }
+        """
+
+        _EXT = load_inline(
+            name="fused_min_bias_tanh_channels_last_vectorized_ext",
+            cpp_sources=cpp_sources,
+            cuda_sources=cuda_sources,
+            functions=["min_bias_tanh_cuda"],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3", "--use_fast_math"],
+            with_cuda=True,
+            verbose=False,
+        )
+    return _EXT
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+
+        torch.backends.cudnn.benchmark = True
+
+        self.conv = nn.Conv2d(
+            in_channels, out_channels, kernel_size, bias=False
+        )
+        self.conv.to(memory_format=torch.channels_last)
+
+        self.bias = nn.Parameter(torch.empty(out_channels))
+        fan_in = self.conv.weight[0].numel()
+        bound = 1.0 / math.sqrt(fan_in)
+        nn.init.uniform_(self.bias, -bound, bound)
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+        x = self.conv(x)
+        return _get_extension().min_bias_tanh_cuda(x, self.bias)
+
+```
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Let's optimize the original code based on the following plan:
+The post-processing kernel performs a five-step shuffle reduction in every warp. On the A100, an unsigned integer warp minimum can instead use the Ampere `redux.sync.min.u32` instruction. The kernel below maps each lane’s local float minimum to an order-preserving unsigned key, performs that warp reduction, then maps the result back to a float. This targets the reduction overhead without changing the convolution or memory layout.
+
+```python
+import math
+
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_EXT = None
+
+
+def _get_extension():
+    global _EXT
+    if _EXT is None:
+        cpp_sources = r"""
+        #include <torch/extension.h>
+
+        torch::Tensor min_bias_tanh_cuda(
+            torch::Tensor x,
+            torch::Tensor bias
+        );
+        """
+
+        cuda_sources = r"""
+        #include <torch/extension.h>
+        #include <ATen/cuda/CUDAContext.h>
+        #include <c10/cuda/CUDAException.h>
+        #include <cmath>
+        #include <cstdint>
+
+        __global__ void min_bias_tanh_nhwc_kernel(
+            const float* __restrict__ x,
+            const float* __restrict__ bias,
+            float* __restrict__ out,
+            int64_t channels,
+            int64_t total
+        ) {
+            constexpr int warps_per_block = 8;
+            const int lane = threadIdx.x & 31;
+            const int warp = threadIdx.x >> 5;
+            const int64_t pixel =
+                static_cast<int64_t>(blockIdx.x) * warps_per_block + warp;
+
+            if (pixel >= total) {
+                return;
+            }
+
+            const int64_t pixel_base = pixel * channels;
+            float v = INFINITY;
+
+            // Keep the original vectorized channel loads. For even channel
+            // counts, each pixel base and each 64-channel chunk is float2-aligned.
+            if ((channels & 1) == 0) {
+                const int64_t vector_end = (channels / 64) * 64;
+
+                for (int64_t c = 0; c < vector_end; c += 64) {
+                    const float2 xv =
+                        reinterpret_cast<const float2*>(x + pixel_base + c)[lane];
+                    const float2 bv =
+                        reinterpret_cast<const float2*>(bias + c)[lane];
+
+                    const float candidate0 = xv.x + bv.x;
+                    const float candidate1 = xv.y + bv.y;
+                    if (candidate0 < v) v = candidate0;
+                    if (candidate1 < v) v = candidate1;
+                }
+
+                for (int64_t c = vector_end + lane; c < channels; c += 32) {
+                    const float candidate = x[pixel_base + c] + bias[c];
+                    if (candidate < v) v = candidate;
+                }
+            } else {
+                for (int64_t c = lane; c < channels; c += 32) {
+                    const float candidate = x[pixel_base + c] + bias[c];
+                    if (candidate < v) v = candidate;
+                }
+            }
+
+            // IEEE-754 floats mapped this way have the same ordering as
+            // unsigned integers. Comparisons above ignore NaNs, as before.
+            const uint32_t bits = __float_as_uint(v);
+            const uint32_t key =
+                (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+
+            // Ampere warp-wide unsigned minimum: replaces the five shuffle
+            // stages and their per-stage comparisons.
+            uint32_t min_key;
+            asm volatile(
+                "redux.sync.min.u32 %0, %1, 0xffffffff;"
+                : "=r"(min_key)
+                : "r"(key)
+            );
+
+            const uint32_t min_bits =
+                (min_key & 0x80000000u)
+                    ? (min_key ^ 0x80000000u)
+                    : ~min_key;
+            const float min_value = __uint_as_float(min_bits);
+
+            if (lane == 0) {
+                out[pixel] = __tanhf(__tanhf(min_value));
+            }
+        }
+
+        torch::Tensor min_bias_tanh_cuda(
+            torch::Tensor x,
+            torch::Tensor bias
+        ) {
+            const int64_t n = x.size(0);
+            const int64_t channels = x.size(1);
+            const int64_t h = x.size(2);
+            const int64_t w = x.size(3);
+            const int64_t total = n * h * w;
+
+            auto out = torch::empty({n, 1, h, w}, x.options());
+
+            constexpr int threads = 256;
+            constexpr int warps_per_block = threads / 32;
+            const int blocks = static_cast<int>(
+                (total + warps_per_block - 1) / warps_per_block
+            );
+
+            min_bias_tanh_nhwc_kernel<<<
+                blocks,
+                threads,
+                0,
+                at::cuda::getCurrentCUDAStream().stream()
+            >>>(
+                x.data_ptr<float>(),
+                bias.data_ptr<float>(),
+                out.data_ptr<float>(),
+                channels,
+                total
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return out;
+        }
+        """
+
+        _EXT = load_inline(
+            name="fused_min_bias_tanh_redux_warp_ext",
+            cpp_sources=cpp_sources,
+            cuda_sources=cuda_sources,
+            functions=["min_bias_tanh_cuda"],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3", "--use_fast_math"],
+            with_cuda=True,
+            verbose=False,
+        )
+    return _EXT
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+
+        torch.backends.cudnn.benchmark = True
+        self.conv = nn.Conv2d(
+            in_channels, out_channels, kernel_size, bias=False
+        )
+        self.conv.to(memory_format=torch.channels_last)
+
+        self.bias = nn.Parameter(torch.empty(out_channels))
+        fan_in = self.conv.weight[0].numel()
+        bound = 1.0 / math.sqrt(fan_in)
+        nn.init.uniform_(self.bias, -bound, bound)
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+        x = self.conv(x)
+        return _get_extension().min_bias_tanh_cuda(x, self.bias)
+```
+
+The warp reduction is the targeted change; the channel loads and convolution remain as before. Since the kernel still reads the activation tensor, the expected gain is limited to the reduction work rather than the full kernel time.
+
+Prediction: `min_bias_tanh_nhwc_kernel`: 3.69 ms -> 3.40 ms; total 12.03 ms -> 11.74 ms; because the A100 warp-wide integer minimum replaces five shuffle-and-compare reduction stages.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Wrap the generated code with ```python at the beginning and ``` at the end.
+Optimized code:

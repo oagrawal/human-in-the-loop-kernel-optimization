@@ -1,0 +1,120 @@
+**Selected optimization: #11 — use a channels-last memory layout.**
+
+`nn.Conv2d` already dispatches to cuDNN, so replacing it with a custom convolution is unlikely to help. Instead, store the convolution weights and input in channels-last format. On the A100, this can improve cuDNN convolution performance, while also making the convolution output channels contiguous for the min reduction. Adapt the post-processing kernel to read that layout and reduce channels within a warp. The output remains shaped `[N, 1, H, W]` and retains the original NaN-propagation behavior.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_post = load_inline(
+    name="fused_conv_min_tanh_channels_last",
+    cpp_sources=r"""
+#include <torch/extension.h>
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output);
+
+torch::Tensor fused_post(torch::Tensor input) {
+    const auto n = input.size(0);
+    const auto h = input.size(2);
+    const auto w = input.size(3);
+
+    auto output = torch::empty({n, 1, h, w}, input.options());
+    launch_fused_min_tanh(input, output);
+    return output;
+}
+""",
+    cuda_sources=r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void fused_min_tanh_channels_last_kernel(
+    const float* __restrict__ input,
+    float* __restrict__ output,
+    int64_t channels,
+    int64_t plane_size) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int64_t batch = static_cast<int64_t>(blockIdx.y);
+    const int64_t pixel =
+        static_cast<int64_t>(blockIdx.x) * 8 + warp;
+
+    if (pixel >= plane_size) {
+        return;
+    }
+
+    // The convolution result is NHWC in memory: channels are contiguous.
+    const int64_t base = (batch * plane_size + pixel) * channels;
+
+    float minimum = CUDART_INF_F;
+    bool nan_seen = false;
+
+    for (int64_t c = lane; c < channels; c += 32) {
+        const float value = input[base + c];
+        if (isnan(value)) {
+            nan_seen = true;
+        } else {
+            minimum = fminf(minimum, value);
+        }
+    }
+
+    constexpr unsigned mask = 0xffffffffu;
+    nan_seen = __any_sync(mask, nan_seen);
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down_sync(mask, minimum, offset);
+        minimum = fminf(minimum, other);
+    }
+
+    if (lane == 0) {
+        const int64_t output_idx = batch * plane_size + pixel;
+        output[output_idx] = nan_seen
+            ? NAN
+            : tanhf(tanhf(minimum));
+    }
+}
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output) {
+    const int64_t n = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t plane_size = input.size(2) * input.size(3);
+
+    constexpr int threads = 256;  // Eight warps, each handling one pixel.
+    const dim3 blocks(
+        static_cast<unsigned int>((plane_size + 7) / 8),
+        static_cast<unsigned int>(n));
+
+    fused_min_tanh_channels_last_kernel<<<
+        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            input.data_ptr<float>(),
+            output.data_ptr<float>(),
+            channels,
+            plane_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+""",
+    functions=["fused_post"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels, out_channels, kernel_size
+        ).to(memory_format=torch.channels_last)
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+        y = self.conv(x).contiguous(memory_format=torch.channels_last)
+        return _fused_post.fused_post(y)
+```
+
+This changes the memory format to support the selected optimization; the custom kernel is adapted to consume that format. The performance gain depends on the convolution dimensions, which were not provided, so the figures below are estimates assuming convolution dominates.
+
+Prediction: Conv2d: 19,200 ms -> 16,800 ms; total 20,400 ms -> 18,000 ms; because channels-last improves convolution data access and cuDNN execution on the A100.

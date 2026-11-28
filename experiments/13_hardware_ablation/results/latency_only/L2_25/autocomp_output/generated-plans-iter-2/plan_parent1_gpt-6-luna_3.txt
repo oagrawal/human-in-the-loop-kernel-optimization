@@ -1,0 +1,174 @@
+**Selected optimization: convert the PyTorch convolution to inline CUDA C++ and fuse the post-processing.** The original convolution materializes an `N × C_out × H_out × W_out` tensor, which the next kernel immediately reduces over channels. Replace both operations with one CUDA kernel: each thread computes the convolution values for one output pixel, takes their channel-wise minimum, and applies the two `tanh` operations. This avoids writing and rereading the intermediate convolution tensor and removes a kernel launch.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_conv_post = load_inline(
+    name="fused_conv_min_tanh_v1",
+    cpp_sources=r"""
+#include <torch/extension.h>
+
+void launch_fused_conv_min_tanh(
+    torch::Tensor input,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    torch::Tensor output,
+    int64_t out_h,
+    int64_t out_w);
+
+torch::Tensor fused_conv_min_tanh(
+    torch::Tensor input,
+    torch::Tensor weight,
+    torch::Tensor bias) {
+    const int64_t n = input.size(0);
+    const int64_t h = input.size(2);
+    const int64_t w = input.size(3);
+    const int64_t kh = weight.size(2);
+    const int64_t kw = weight.size(3);
+    const int64_t out_h = h - kh + 1;
+    const int64_t out_w = w - kw + 1;
+
+    auto output = torch::empty({n, 1, out_h, out_w}, input.options());
+    launch_fused_conv_min_tanh(
+        input, weight, bias, output, out_h, out_w);
+    return output;
+}
+""",
+    cuda_sources=r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_conv_min_tanh_kernel(
+    const float* __restrict__ input,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int64_t total_pixels,
+    int64_t in_channels,
+    int64_t out_channels,
+    int64_t in_h,
+    int64_t in_w,
+    int64_t kh,
+    int64_t kw,
+    int64_t out_h,
+    int64_t out_w,
+    int64_t in_stride_n,
+    int64_t in_stride_c,
+    int64_t in_stride_h,
+    int64_t in_stride_w,
+    int64_t weight_stride_o,
+    int64_t weight_stride_i,
+    int64_t weight_stride_h,
+    int64_t weight_stride_w) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_pixels) {
+        return;
+    }
+
+    const int64_t out_plane = out_h * out_w;
+    const int64_t batch = idx / out_plane;
+    const int64_t pixel = idx - batch * out_plane;
+    const int64_t oy = pixel / out_w;
+    const int64_t ox = pixel - oy * out_w;
+
+    float minimum = 0.0f;
+    bool nan_seen = false;
+
+    for (int64_t oc = 0; oc < out_channels; ++oc) {
+        float value = 0.0f;
+
+        for (int64_t ic = 0; ic < in_channels; ++ic) {
+            for (int64_t ky = 0; ky < kh; ++ky) {
+                const int64_t input_row =
+                    batch * in_stride_n + ic * in_stride_c
+                    + (oy + ky) * in_stride_h + ox * in_stride_w;
+                const int64_t weight_row =
+                    oc * weight_stride_o + ic * weight_stride_i
+                    + ky * weight_stride_h;
+
+                for (int64_t kx = 0; kx < kw; ++kx) {
+                    const float x = input[input_row + kx * in_stride_w];
+                    const float w = weight[weight_row + kx * weight_stride_w];
+                    value = fmaf(x, w, value);
+                }
+            }
+        }
+
+        value += bias[oc];
+
+        if (oc == 0) {
+            minimum = value;
+            nan_seen = isnan(value);
+        } else if (isnan(value)) {
+            minimum = value;
+            nan_seen = true;
+        } else if (!nan_seen && value < minimum) {
+            minimum = value;
+        }
+    }
+
+    output[idx] = tanhf(tanhf(minimum));
+}
+
+void launch_fused_conv_min_tanh(
+    torch::Tensor input,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    torch::Tensor output,
+    int64_t out_h,
+    int64_t out_w) {
+    const int64_t total_pixels = input.size(0) * out_h * out_w;
+
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((total_pixels + threads - 1) / threads);
+
+    fused_conv_min_tanh_kernel<<<
+        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        input.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        output.data_ptr<float>(),
+        total_pixels,
+        input.size(1),
+        weight.size(0),
+        input.size(2),
+        input.size(3),
+        weight.size(2),
+        weight.size(3),
+        out_h,
+        out_w,
+        input.stride(0),
+        input.stride(1),
+        input.stride(2),
+        input.stride(3),
+        weight.stride(0),
+        weight.stride(1),
+        weight.stride(2),
+        weight.stride(3));
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+""",
+    functions=["fused_conv_min_tanh"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        return _fused_conv_post.fused_conv_min_tanh(
+            x, self.conv.weight, self.conv.bias
+        )
+```
+
+This implements the original `Conv2d` defaults: stride 1, no padding, dilation 1, and one group. It assumes float32 tensors, as does the original post-processing kernel.

@@ -1,0 +1,699 @@
+{'correct': False}
+Prev latency: 20.4
+New latency: N/A
+Plan: **Selected optimization: #11 — use a channels-last memory layout.**
+
+`nn.Conv2d` already dispatches to cuDNN, so replacing it with a custom convolution is unlikely to help. Instead, store the convolution weights and input in channels-last format. On the A100, this can improve cuDNN convolution performance, while also making the convolution output channels contiguous for the min reduction. Adapt the post-processing kernel to read that layout and reduce channels within a warp. The output remains shaped `[N, 1, H, W]` and retains the original NaN-propagation behavior.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_post = load_inline(
+    name="fused_conv_min_tanh_channels_last",
+    cpp_sources=r"""
+#include <torch/extension.h>
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output);
+
+torch::Tensor fused_post(torch::Tensor input) {
+    const auto n = input.size(0);
+    const auto h = input.size(2);
+    const auto w = input.size(3);
+
+    auto output = torch::empty({n, 1, h, w}, input.options());
+    launch_fused_min_tanh(input, output);
+    return output;
+}
+""",
+    cuda_sources=r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void fused_min_tanh_channels_last_kernel(
+    const float* __restrict__ input,
+    float* __restrict__ output,
+    int64_t channels,
+    int64_t plane_size) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int64_t batch = static_cast<int64_t>(blockIdx.y);
+    const int64_t pixel =
+        static_cast<int64_t>(blockIdx.x) * 8 + warp;
+
+    if (pixel >= plane_size) {
+        return;
+    }
+
+    // The convolution result is NHWC in memory: channels are contiguous.
+    const int64_t base = (batch * plane_size + pixel) * channels;
+
+    float minimum = CUDART_INF_F;
+    bool nan_seen = false;
+
+    for (int64_t c = lane; c < channels; c += 32) {
+        const float value = input[base + c];
+        if (isnan(value)) {
+            nan_seen = true;
+        } else {
+            minimum = fminf(minimum, value);
+        }
+    }
+
+    constexpr unsigned mask = 0xffffffffu;
+    nan_seen = __any_sync(mask, nan_seen);
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down_sync(mask, minimum, offset);
+        minimum = fminf(minimum, other);
+    }
+
+    if (lane == 0) {
+        const int64_t output_idx = batch * plane_size + pixel;
+        output[output_idx] = nan_seen
+            ? NAN
+            : tanhf(tanhf(minimum));
+    }
+}
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output) {
+    const int64_t n = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t plane_size = input.size(2) * input.size(3);
+
+    constexpr int threads = 256;  // Eight warps, each handling one pixel.
+    const dim3 blocks(
+        static_cast<unsigned int>((plane_size + 7) / 8),
+        static_cast<unsigned int>(n));
+
+    fused_min_tanh_channels_last_kernel<<<
+        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            input.data_ptr<float>(),
+            output.data_ptr<float>(),
+            channels,
+            plane_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+""",
+    functions=["fused_post"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels, out_channels, kernel_size
+        ).to(memory_format=torch.channels_last)
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+        y = self.conv(x).contiguous(memory_format=torch.channels_last)
+        return _fused_post.fused_post(y)
+```
+
+This changes the memory format to support the selected optimization; the custom kernel is adapted to consume that format. The performance gain depends on the convolution dimensions, which were not provided, so the figures below are estimates assuming convolution dominates.
+
+Prediction: Conv2d: 19,200 ms -> 16,800 ms; total 20,400 ms -> 18,000 ms; because channels-last improves convolution data access and cuDNN execution on the A100.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, applies minimum operation, Tanh, and another Tanh.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = torch.min(x, dim=1, keepdim=True)[0] # Apply minimum operation along the channel dimension
+        x = torch.tanh(x)
+        x = torch.tanh(x)
+        return x
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]''',
+score=74.7,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''### Plan: fuse the post-convolution operations in one inline CUDA kernel
+
+Keep `nn.Conv2d` unchanged, then replace the three PyTorch operations—channel-wise `min`, first `tanh`, and second `tanh`—with a single custom CUDA kernel compiled through `load_inline`.
+
+- The convolution output has shape `[128, 64, 254, 254]` and is contiguous in NCHW layout.
+- Have each CUDA thread handle one `(batch, height, width)` position. It reads the 64 channel values for that position, computes their minimum, applies `tanh` twice in sequence, and writes one value to an output tensor of shape `[128, 1, 254, 254]`.
+- Use the channel-plane stride to address each input value. Across neighboring threads, accesses for a given channel remain coalesced.
+- Preserve the operation order exactly: compute the minimum first, then `tanh(tanh(minimum))`. The kernel should also preserve NaN propagation to match PyTorch’s reduction behavior.
+- Put the wrapper in `cpp_sources` and the `__global__` kernel in `cuda_sources` passed to `load_inline`; call the extension from `ModelNew.forward`.
+
+This single fusion removes the intermediate tensors and separate launches for the reduction and two activations, while leaving the convolution’s behavior unchanged.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_post = load_inline(
+    name="fused_conv_min_tanh",
+    cpp_sources=r"""
+#include <torch/extension.h>
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output);
+
+torch::Tensor fused_post(torch::Tensor input) {
+    const auto n = input.size(0);
+    const auto h = input.size(2);
+    const auto w = input.size(3);
+    auto output = torch::empty({n, 1, h, w}, input.options());
+    launch_fused_min_tanh(input, output);
+    return output;
+}
+""",
+    cuda_sources=r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(
+    const float* __restrict__ input,
+    float* __restrict__ output,
+    int64_t total,
+    int64_t channels,
+    int64_t plane_size) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int64_t batch = idx / plane_size;
+    const int64_t pixel = idx - batch * plane_size;
+    const int64_t base = batch * channels * plane_size + pixel;
+
+    float minimum = input[base];
+    bool nan_seen = isnan(minimum);
+
+    for (int64_t c = 1; c < channels; ++c) {
+        const float value = input[base + c * plane_size];
+        if (isnan(value)) {
+            minimum = value;
+            nan_seen = true;
+        } else if (!nan_seen && value < minimum) {
+            minimum = value;
+        }
+    }
+
+    output[idx] = tanhf(tanhf(minimum));
+}
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output) {
+    const int64_t n = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t plane_size = input.size(2) * input.size(3);
+    const int64_t total = n * plane_size;
+
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    fused_min_tanh_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        input.data_ptr<float>(),
+        output.data_ptr<float>(),
+        total,
+        channels,
+        plane_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+""",
+    functions=["fused_post"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        return _fused_post.fused_post(self.conv(x))
+''',
+score=20.5,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''## Optimization plan
+
+Apply **one classical compiler/launch-geometry optimization**: remove the per-output 64-bit division used to compute `batch = idx / plane_size` in `fused_min_tanh_kernel`.
+
+Launch a 2D grid: `blockIdx.y` identifies the batch, and `blockIdx.x` plus `threadIdx.x` identifies the pixel within that batch. This keeps neighboring threads reading neighboring pixels for each channel, while eliminating the division and remainder-related index calculation. The channel reduction, NaN handling, and two `tanh` operations remain unchanged. The convolution is untouched.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_post = load_inline(
+    name="fused_conv_min_tanh_2d_grid",
+    cpp_sources=r"""
+#include <torch/extension.h>
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output);
+
+torch::Tensor fused_post(torch::Tensor input) {
+    const auto n = input.size(0);
+    const auto h = input.size(2);
+    const auto w = input.size(3);
+
+    auto output = torch::empty({n, 1, h, w}, input.options());
+    launch_fused_min_tanh(input, output);
+    return output;
+}
+""",
+    cuda_sources=r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(
+    const float* __restrict__ input,
+    float* __restrict__ output,
+    int64_t channels,
+    int64_t plane_size) {
+    const int64_t batch = static_cast<int64_t>(blockIdx.y);
+    const int64_t pixel =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (pixel >= plane_size) return;
+
+    const int64_t base = batch * channels * plane_size + pixel;
+
+    float minimum = input[base];
+    bool nan_seen = isnan(minimum);
+
+    for (int64_t c = 1; c < channels; ++c) {
+        const float value = input[base + c * plane_size];
+        if (isnan(value)) {
+            minimum = value;
+            nan_seen = true;
+        } else if (!nan_seen && value < minimum) {
+            minimum = value;
+        }
+    }
+
+    const int64_t output_idx = batch * plane_size + pixel;
+    output[output_idx] = tanhf(tanhf(minimum));
+}
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output) {
+    const int64_t n = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t plane_size = input.size(2) * input.size(3);
+
+    constexpr int threads = 256;
+    const dim3 blocks(
+        static_cast<unsigned int>((plane_size + threads - 1) / threads),
+        static_cast<unsigned int>(n));
+
+    fused_min_tanh_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        input.data_ptr<float>(),
+        output.data_ptr<float>(),
+        channels,
+        plane_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+""",
+    functions=["fused_post"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        return _fused_post.fused_post(self.conv(x))
+```
+
+I interpret the reported 20.5 seconds literally as 20,500 ms. Since this change affects only indexing in the post-processing kernel, the total improvement should be modest if convolution dominates.
+
+Prediction: `fused_min_tanh_kernel`: 0.80 ms -> 0.60 ms; total 20500 ms -> 20499.8 ms; because the 2D launch mapping removes per-output integer division while preserving coalesced pixel accesses''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_post = load_inline(
+    name="fused_conv_min_tanh_2d_grid",
+    cpp_sources=r"""
+#include <torch/extension.h>
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output);
+
+torch::Tensor fused_post(torch::Tensor input) {
+    const auto n = input.size(0);
+    const auto h = input.size(2);
+    const auto w = input.size(3);
+
+    auto output = torch::empty({n, 1, h, w}, input.options());
+    launch_fused_min_tanh(input, output);
+    return output;
+}
+""",
+    cuda_sources=r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_min_tanh_kernel(
+    const float* __restrict__ input,
+    float* __restrict__ output,
+    int64_t channels,
+    int64_t plane_size) {
+    const int64_t batch = static_cast<int64_t>(blockIdx.y);
+    const int64_t pixel =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (pixel >= plane_size) {
+        return;
+    }
+
+    const int64_t base = batch * channels * plane_size + pixel;
+
+    float minimum = input[base];
+    bool nan_seen = isnan(minimum);
+
+    for (int64_t c = 1; c < channels; ++c) {
+        const float value = input[base + c * plane_size];
+        if (isnan(value)) {
+            minimum = value;
+            nan_seen = true;
+        } else if (!nan_seen && value < minimum) {
+            minimum = value;
+        }
+    }
+
+    const int64_t output_idx = batch * plane_size + pixel;
+    output[output_idx] = tanhf(tanhf(minimum));
+}
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output) {
+    const int64_t n = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t plane_size = input.size(2) * input.size(3);
+
+    constexpr int threads = 256;
+    const dim3 blocks(
+        static_cast<unsigned int>((plane_size + threads - 1) / threads),
+        static_cast<unsigned int>(n));
+
+    fused_min_tanh_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        input.data_ptr<float>(),
+        output.data_ptr<float>(),
+        channels,
+        plane_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+""",
+    functions=["fused_post"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        return _fused_post.fused_post(self.conv(x))
+''',
+score=20.4,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''**Selected optimization: #11 — use a channels-last memory layout.**
+
+`nn.Conv2d` already dispatches to cuDNN, so replacing it with a custom convolution is unlikely to help. Instead, store the convolution weights and input in channels-last format. On the A100, this can improve cuDNN convolution performance, while also making the convolution output channels contiguous for the min reduction. Adapt the post-processing kernel to read that layout and reduce channels within a warp. The output remains shaped `[N, 1, H, W]` and retains the original NaN-propagation behavior.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_post = load_inline(
+    name="fused_conv_min_tanh_channels_last",
+    cpp_sources=r"""
+#include <torch/extension.h>
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output);
+
+torch::Tensor fused_post(torch::Tensor input) {
+    const auto n = input.size(0);
+    const auto h = input.size(2);
+    const auto w = input.size(3);
+
+    auto output = torch::empty({n, 1, h, w}, input.options());
+    launch_fused_min_tanh(input, output);
+    return output;
+}
+""",
+    cuda_sources=r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void fused_min_tanh_channels_last_kernel(
+    const float* __restrict__ input,
+    float* __restrict__ output,
+    int64_t channels,
+    int64_t plane_size) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int64_t batch = static_cast<int64_t>(blockIdx.y);
+    const int64_t pixel =
+        static_cast<int64_t>(blockIdx.x) * 8 + warp;
+
+    if (pixel >= plane_size) {
+        return;
+    }
+
+    // The convolution result is NHWC in memory: channels are contiguous.
+    const int64_t base = (batch * plane_size + pixel) * channels;
+
+    float minimum = CUDART_INF_F;
+    bool nan_seen = false;
+
+    for (int64_t c = lane; c < channels; c += 32) {
+        const float value = input[base + c];
+        if (isnan(value)) {
+            nan_seen = true;
+        } else {
+            minimum = fminf(minimum, value);
+        }
+    }
+
+    constexpr unsigned mask = 0xffffffffu;
+    nan_seen = __any_sync(mask, nan_seen);
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down_sync(mask, minimum, offset);
+        minimum = fminf(minimum, other);
+    }
+
+    if (lane == 0) {
+        const int64_t output_idx = batch * plane_size + pixel;
+        output[output_idx] = nan_seen
+            ? NAN
+            : tanhf(tanhf(minimum));
+    }
+}
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output) {
+    const int64_t n = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t plane_size = input.size(2) * input.size(3);
+
+    constexpr int threads = 256;  // Eight warps, each handling one pixel.
+    const dim3 blocks(
+        static_cast<unsigned int>((plane_size + 7) / 8),
+        static_cast<unsigned int>(n));
+
+    fused_min_tanh_channels_last_kernel<<<
+        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            input.data_ptr<float>(),
+            output.data_ptr<float>(),
+            channels,
+            plane_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+""",
+    functions=["fused_post"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels, out_channels, kernel_size
+        ).to(memory_format=torch.channels_last)
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+        y = self.conv(x).contiguous(memory_format=torch.channels_last)
+        return _fused_post.fused_post(y)
+```
+
+This changes the memory format to support the selected optimization; the custom kernel is adapted to consume that format. The performance gain depends on the convolution dimensions, which were not provided, so the figures below are estimates assuming convolution dominates.
+
+Prediction: Conv2d: 19,200 ms -> 16,800 ms; total 20,400 ms -> 18,000 ms; because channels-last improves convolution data access and cuDNN execution on the A100.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_fused_post = load_inline(
+    name="fused_conv_min_tanh_channels_last",
+    cpp_sources=r"""
+#include <torch/extension.h>
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output);
+
+torch::Tensor fused_post(torch::Tensor input) {
+    const auto n = input.size(0);
+    const auto h = input.size(2);
+    const auto w = input.size(3);
+
+    auto output = torch::empty({n, 1, h, w}, input.options());
+    launch_fused_min_tanh(input, output);
+    return output;
+}
+""",
+    cuda_sources=r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void fused_min_tanh_channels_last_kernel(
+    const float* __restrict__ input,
+    float* __restrict__ output,
+    int64_t channels,
+    int64_t plane_size) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int64_t batch = static_cast<int64_t>(blockIdx.y);
+    const int64_t pixel = static_cast<int64_t>(blockIdx.x) * 8 + warp;
+
+    if (pixel >= plane_size) {
+        return;
+    }
+
+    // Input is contiguous in NHWC memory format, so channels are adjacent.
+    const int64_t base = (batch * plane_size + pixel) * channels;
+
+    float minimum = CUDART_INF_F;
+    bool nan_seen = false;
+
+    for (int64_t c = lane; c < channels; c += 32) {
+        const float value = input[base + c];
+        if (isnan(value)) {
+            nan_seen = true;
+        } else {
+            minimum = fminf(minimum, value);
+        }
+    }
+
+    constexpr unsigned mask = 0xffffffffu;
+    nan_seen = __any_sync(mask, nan_seen);
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down_sync(mask, minimum, offset);
+        minimum = fminf(minimum, other);
+    }
+
+    if (lane == 0) {
+        const int64_t output_idx = batch * plane_size + pixel;
+        output[output_idx] = nan_seen ? NAN : tanhf(tanhf(minimum));
+    }
+}
+
+void launch_fused_min_tanh(torch::Tensor input, torch::Tensor output) {
+    const int64_t n = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t plane_size = input.size(2) * input.size(3);
+
+    constexpr int threads = 256;
+    const dim3 blocks(
+        static_cast<unsigned int>((plane_size + 7) / 8),
+        static_cast<unsigned int>(n));
+
+    fused_min_tanh_channels_last_kernel<<<
+        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            input.data_ptr<float>(),
+            output.data_ptr<float>(),
+            channels,
+            plane_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+""",
+    functions=["fused_post"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels, out_channels, kernel_size
+        ).to(memory_format=torch.channels_last)
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+        y = self.conv(x).contiguous(memory_format=torch.channels_last)
+        return _fused_post.fused_post(y)
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)

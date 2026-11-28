@@ -1,0 +1,141 @@
+**Selected optimization: #10 — use a channels-last layout to avoid the convolution’s NHWC-to-NCHW output conversion.**
+
+The profile shows a 3.12 ms `nhwcToNchwKernel`: cuDNN computes in NHWC layout, then converts the result before the post-processing kernel. Keep the input, convolution weights, and convolution output in channels-last format, and adapt the custom post-processing kernel to read NHWC data. The input conversion may still be needed for an NCHW input, but the costly output conversion is no longer needed. The post kernel assigns one warp to each pixel so its channel reads are coalesced.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_source = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_post(torch::Tensor conv_out, torch::Tensor bias);
+"""
+
+_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cmath>
+
+__global__ void fused_post_nhwc_kernel(
+    const float* __restrict__ conv_out,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int total,
+    int channels)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int pixel = blockIdx.x * 4 + warp;
+
+    if (pixel >= total) {
+        return;
+    }
+
+    float min_val = INFINITY;
+    int has_nan = 0;
+
+    // NHWC channel values for a pixel are contiguous. Each warp handles
+    // one pixel and cooperatively reduces its channel values.
+    for (int c = lane; c < channels; c += 32) {
+        const float v = conv_out[pixel * channels + c] + bias[c];
+        if (isnan(v)) {
+            has_nan = 1;
+        } else if (v < min_val) {
+            min_val = v;
+        }
+    }
+
+    constexpr unsigned mask = 0xffffffffu;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other_min = __shfl_down_sync(mask, min_val, offset);
+        const int other_nan = __shfl_down_sync(mask, has_nan, offset);
+        if (other_min < min_val) {
+            min_val = other_min;
+        }
+        has_nan |= other_nan;
+    }
+
+    if (lane == 0) {
+        const float reduced = has_nan ? nanf("") : min_val;
+        output[pixel] = tanhf(tanhf(reduced));
+    }
+}
+
+torch::Tensor fused_post(torch::Tensor conv_out, torch::Tensor bias) {
+    TORCH_CHECK(conv_out.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(conv_out.scalar_type() == at::kFloat, "conv_out must be float32");
+    TORCH_CHECK(bias.scalar_type() == at::kFloat, "bias must be float32");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+    TORCH_CHECK(
+        conv_out.is_contiguous(at::MemoryFormat::ChannelsLast),
+        "conv_out must be channels-last");
+
+    const int n = static_cast<int>(conv_out.size(0));
+    const int channels = static_cast<int>(conv_out.size(1));
+    const int height = static_cast<int>(conv_out.size(2));
+    const int width = static_cast<int>(conv_out.size(3));
+    const int total = n * height * width;
+
+    auto output = torch::empty({n, 1, height, width}, conv_out.options());
+
+    c10::cuda::CUDAGuard device_guard(conv_out.device());
+    if (total > 0) {
+        constexpr int threads = 128;  // Four warps, one pixel per warp.
+        const int blocks = (total + 3) / 4;
+        fused_post_nhwc_kernel<<<
+            blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+                conv_out.data_ptr<float>(),
+                bias.data_ptr<float>(),
+                output.data_ptr<float>(),
+                total,
+                channels);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    return output;
+}
+"""
+
+_fused_post_module = load_inline(
+    name="fused_conv_min_tanh_channels_last_cuda",
+    cpp_sources=_cpp_source,
+    cuda_sources=_cuda_source,
+    functions=["fused_post"],
+    with_cuda=True,
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.conv.to(memory_format=torch.channels_last)
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+        conv_out = F.conv2d(
+            x,
+            self.conv.weight,
+            bias=None,
+            stride=self.conv.stride,
+            padding=self.conv.padding,
+            dilation=self.conv.dilation,
+            groups=self.conv.groups,
+        )
+        return _fused_post_module.fused_post(conv_out, self.conv.bias)
+```
+
+Prediction: `nhwcToNchwKernel` output conversion: 3.12 ms -> 0.00 ms; total 8.95 ms -> 5.83 ms; because the channels-last convolution output can feed the custom post-processing kernel directly without the costly layout conversion.

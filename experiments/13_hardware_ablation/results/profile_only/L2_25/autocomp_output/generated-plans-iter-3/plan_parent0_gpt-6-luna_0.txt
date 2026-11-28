@@ -1,0 +1,157 @@
+Use **channels-last memory layout** as the single optimization. The profiled bottleneck is `aten::cudnn_convolution`, so store the convolution weights and input in channels-last format to give cuDNN an NHWC layout on the A100. The convolution output is then consumed directly in that layout by the custom kernel, avoiding an output-layout conversion. The custom kernel’s channel reduction is adapted to read that layout while preserving the original operation and output shape.
+
+```python
+import math
+
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_EXT = None
+
+
+def _get_extension():
+    global _EXT
+    if _EXT is None:
+        cpp_sources = r"""
+        #include <torch/extension.h>
+
+        torch::Tensor min_bias_tanh_cuda(
+            torch::Tensor x,
+            torch::Tensor bias
+        );
+        """
+
+        cuda_sources = r"""
+        #include <torch/extension.h>
+        #include <ATen/cuda/CUDAContext.h>
+        #include <c10/cuda/CUDAException.h>
+        #include <math.h>
+
+        // x is logically NCHW but physically channels-last.
+        __global__ void min_bias_tanh_channels_last_kernel(
+            const float* __restrict__ x,
+            const float* __restrict__ bias,
+            float* __restrict__ out,
+            int64_t channels,
+            int64_t total
+        ) {
+            constexpr int warps_per_block = 4;
+            const int lane = threadIdx.x & 31;
+            const int warp = threadIdx.x >> 5;
+            const int64_t idx =
+                static_cast<int64_t>(blockIdx.x) * warps_per_block + warp;
+
+            if (idx >= total) {
+                return;
+            }
+
+            // Each warp handles one spatial position. Its channel loads are
+            // contiguous in the channels-last representation.
+            float v = INFINITY;
+            for (int64_t c = lane; c < channels; c += 32) {
+                const float candidate = x[idx * channels + c] + bias[c];
+                if (candidate < v) {
+                    v = candidate;
+                }
+            }
+
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                const float other = __shfl_down_sync(0xffffffff, v, offset);
+                if (other < v) {
+                    v = other;
+                }
+            }
+
+            if (lane == 0) {
+                out[idx] = tanhf(tanhf(v));
+            }
+        }
+
+        torch::Tensor min_bias_tanh_cuda(
+            torch::Tensor x,
+            torch::Tensor bias
+        ) {
+            const int64_t n = x.size(0);
+            const int64_t channels = x.size(1);
+            const int64_t h = x.size(2);
+            const int64_t w = x.size(3);
+            const int64_t total = n * h * w;
+
+            auto out = torch::empty({n, 1, h, w}, x.options());
+
+            constexpr int threads = 128;
+            constexpr int warps_per_block = threads / 32;
+            const int blocks =
+                static_cast<int>((total + warps_per_block - 1) / warps_per_block);
+
+            min_bias_tanh_channels_last_kernel<<<
+                blocks,
+                threads,
+                0,
+                at::cuda::getCurrentCUDAStream().stream()
+            >>>(
+                x.data_ptr<float>(),
+                bias.data_ptr<float>(),
+                out.data_ptr<float>(),
+                channels,
+                total
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return out;
+        }
+        """
+
+        _EXT = load_inline(
+            name="fused_min_bias_tanh_channels_last_ext",
+            cpp_sources=cpp_sources,
+            cuda_sources=cuda_sources,
+            functions=["min_bias_tanh_cuda"],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3"],
+            with_cuda=True,
+            verbose=False,
+        )
+    return _EXT
+
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super().__init__()
+
+        self.conv = nn.Conv2d(
+            in_channels, out_channels, kernel_size, bias=False
+        )
+        # Preserve the original initialization order and values; this changes
+        # only the weight storage format.
+        self.conv.to(memory_format=torch.channels_last)
+
+        self.bias = nn.Parameter(torch.empty(out_channels))
+        fan_in = self.conv.weight[0].numel()
+        bound = 1.0 / math.sqrt(fan_in)
+        nn.init.uniform_(self.bias, -bound, bound)
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+        x = self.conv(x)
+        x = x.contiguous(memory_format=torch.channels_last)
+        return _get_extension().min_bias_tanh_cuda(x, self.bias)
+
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]
+```
+
+Prediction: `aten::cudnn_convolution`: 25.31 ms -> 11.0 ms; total 26.96 ms -> 14.5 ms; because the channels-last layout enables a more efficient cuDNN convolution access pattern on the A100.
