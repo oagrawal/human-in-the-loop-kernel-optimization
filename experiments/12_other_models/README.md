@@ -54,7 +54,7 @@ NO_VLLM=1 TIME=10:00:00 NAME=exp12_both tacc/submit.sh experiments/12_other_mode
 
 ## Results (TACC A100-PCIE-40GB, `KB_ANTIHACK=1`)
 
-**Status:** done (`exp12_haiku` job `3618785`, `3 h 36 m 56 s`, `$2.95`; `exp12_gemini` job `3618786`, `52 m 40 s`, budget-stopped at `$3.013`; full table in [`results/summary.md`](results/summary.md)). **0 runtime anti-hack triggers** across all `437` generated kernels.
+**Status:** done (`exp12_haiku` job `3618785`, `3 h 36 m 56 s`, `$2.95`; `exp12_gemini` job `3618786`, `52 m 40 s`, budget-stopped at `$3.013`; summary table in [`results/summary.md`](results/summary.md), full Q&A and analysis in [`RESULTS_EXPLAINED.md`](RESULTS_EXPLAINED.md)). **0 runtime anti-hack triggers** across all `437` generated kernels.
 
 - **`claude-haiku-5-5` beat `gpt-6-luna` on both Level 2 problems** for `$2.95` total (`L1 #88`: `$0.48`, `L2 #25`: `$1.25`, `L2 #26`: `$1.22`):
   - `L2 #25`: **`7.25 ms` (`2.89x` eager, `1.34x` `torch.compile`)** vs Luna's `7.83 ms` (`2.64x` / `1.24x`) — via a custom fused `nchw_to_nhwc_pad_kernel` (`Cpad = roundup(Cin, 4)`) + `channels_last` TF32 cuDNN + `float4` post-conv reduction.
