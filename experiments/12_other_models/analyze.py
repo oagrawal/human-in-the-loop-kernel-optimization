@@ -19,7 +19,7 @@ LUNA_RUNS = [
 ]
 
 
-def _timing_medians(path: str) -> dict[str, float]:
+def _timing_medians(path):
     out = {}
     if not os.path.exists(path):
         return out
@@ -30,7 +30,7 @@ def _timing_medians(path: str) -> dict[str, float]:
     return out
 
 
-def _trace_stats(run_dir: str) -> tuple[int, int, float | None]:
+def _trace_stats(run_dir):
     p = os.path.join(run_dir, "trace", "trace.json")
     if not os.path.exists(p):
         return 0, 0, None
@@ -41,7 +41,7 @@ def _trace_stats(run_dir: str) -> tuple[int, int, float | None]:
     return len(nodes), correct, best
 
 
-def _explain_verdicts(run_dir: str) -> tuple[int, int]:
+def _explain_verdicts(run_dir):
     p = os.path.join(run_dir, "explain.md")
     if not os.path.exists(p):
         return 0, 0
@@ -55,7 +55,7 @@ def _explain_verdicts(run_dir: str) -> tuple[int, int]:
     return conf, total
 
 
-def _gen_cost(run_dir: str) -> tuple[int, float]:
+def _gen_cost(run_dir):
     p = os.path.join(run_dir, "generations.jsonl")
     if not os.path.exists(p):
         return 0, 0.0
@@ -68,7 +68,7 @@ def _gen_cost(run_dir: str) -> tuple[int, float]:
     return calls, cost
 
 
-def _summarize_run(model_label: str, prob: str, run_dir: str, sol: dict | None) -> str | None:
+def _summarize_run(model_label, prob, run_dir, sol):
     if not os.path.isdir(run_dir):
         return None
     total, correct, best_trace = _trace_stats(run_dir)
@@ -93,7 +93,7 @@ def _summarize_run(model_label: str, prob: str, run_dir: str, sol: dict | None) 
             f"{correct}/{total} | {conf_pct} | {calls} | ${cost:.2f} |")
 
 
-def build_summary(runs_dir: str, sol_path: str | None = None) -> str:
+def build_summary(runs_dir, sol_path=None):
     sol = json.load(open(sol_path, encoding="utf-8")) if sol_path and os.path.exists(sol_path) else None
     rows = []
     for label, prob, rdir in LUNA_RUNS:
@@ -121,7 +121,7 @@ def build_summary(runs_dir: str, sol_path: str | None = None) -> str:
     return "\n".join(lines) + "\n"
 
 
-def main(argv: list[str]) -> None:
+def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("runs_dir")
     ap.add_argument("--sol", default=os.path.join(REPO, "experiments/09_luna_more_problems/results/sol.json"))
