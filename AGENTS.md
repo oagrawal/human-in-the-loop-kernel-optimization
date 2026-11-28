@@ -20,6 +20,10 @@ This is a team project and the direction is open-ended. Teammates may be explori
 - First-principles walkthrough of the search, cheat checks, speed of light, Nsight Compute and the explainability pieces: `docs/explainers/autocomp_search_and_explainability.md`.
 - `tacc/`: the same infrastructure for TACC Lonestar6 (Apptainer + Slurm, 3x A100 40GB per node): `setup.sh`, `check.sh`, `serve_vllm.sh`, `submit.sh`. `scripts/kb.sh` hands off to `tacc/kb.sh` when `$TACC_SYSTEM` is set. See `tacc/README.md`.
 - `experiments/NN_name/`: one folder per experiment: `README.md` (question, exact settings, results), `run.sh` (reproduces it end to end), `results/` (committed outputs). Raw outputs of a rerun go to `runs/` (gitignored).
+- **Separate TACC ablation branches (not merged to `main`; read without switching branches via `git fetch origin && git show origin/<branch>:<path>`):** note that `origin/ablations-other-harnesses` uses `experiments/11_harness_comparison/` independently of `main`'s `experiments/11_explainable_record/`:
+  - `origin/ablations-other-harnesses` (cross-harness & published paper comparisons): `experiments/11_harness_comparison/{README.md,results/summary.md}` and `docs/ablations_11_12_13_analysis.md` (full P1–P3 write-up + Q&A)
+  - `origin/ablations-other-models` (`claude-haiku-5-5` vs `gemini-3.1-flash-lite` vs `gpt-6-luna`): `experiments/12_other_models/{README.md,RESULTS_EXPLAINED.md,results/summary.md}`
+  - `origin/ablations-hardware` (hardware-feedback ladder + `$0` causal step-undo on `L2 #25`): `experiments/13_hardware_ablation/{README.md,RESULTS_EXPLAINED.md,results/summary.md}`
 
 ## Our KernelBench changes (all `LOCAL PATCH`)
 

@@ -71,6 +71,11 @@ Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which t
 - **The search didn't benefit:** same recipe and speed in all modes (2.8-3.0x eager); prediction accuracy rises over rounds in all modes, including without explanations.
 - Limits: one problem, one run per mode; the amount check is too loose; "verified" is not causal.
 
+**Separate TACC ablation branches (Ayuj; kept off `main`, readable after `git fetch origin` via `git show origin/<branch>:<path>`):**
+- **`origin/ablations-other-harnesses`** *(cross-harness + published paper comparison on `L1 #40`, `L2 #21`, `L3 #8`, plus `exp05`–`09` re-evals)*: `experiments/11_harness_comparison/{README.md,results/summary.md}` and `docs/ablations_11_12_13_analysis.md`.
+- **`origin/ablations-other-models`** *(`claude-haiku-5-5` & `gemini-3.1-flash-lite` vs `gpt-6-luna`)*: `experiments/12_other_models/{README.md,RESULTS_EXPLAINED.md,results/summary.md}`.
+- **`origin/ablations-hardware`** *(hardware-feedback ladder + `$0` causal step-undo ablation on `L2 #25`)*: `experiments/13_hardware_ablation/{README.md,RESULTS_EXPLAINED.md,results/summary.md}`.
+
 **Decisions so far** (from pilots, not kept in the repo; the model choice was later replaced by GPT-6 Luna / GPT-6.2 Sol via the OpenAI API, experiments 05 and 08-10):
 - **Model: Qwen3.6-35B-A3B with thinking on**, served locally with vLLM. Qwen3-Coder-30B wrote correct but naive kernels (all ~0.02x on softmax); Qwen3.6 with thinking reached 0.85x. Thinking off was much worse.
 - **Harness: KernelBench**, not SOL-ExecBench. Both judged the same cuDNN softmax kernel the same way, but KernelBench is what nearly every kernel paper reports, has eager and `torch.compile` baselines, and has anti-cheating checks. SOL-ExecBench adds per-shape results, but its headline score needs a hardware profile we never set up, and its environment was hard to build on our server.
