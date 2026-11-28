@@ -55,6 +55,10 @@ class CodeCandidate:
         # of the steps tried from it (search.py _check_steps; shown in later plan prompts by cuda_agent.py)
         self.step_note = None
         self.child_notes = []
+        # LOCAL PATCH (experiment 11, AUTOCOMP_RECORD): this kernel's step id ("0" = the starting code) and the search's
+        # shared record of every step tried (one list for all candidates; search.py _check_steps)
+        self.step_id = "0"
+        self.record = None
 
     def __repr__(self):
         repr_str = f"CodeCandidate(parent={repr(self.parent)},\nplan="

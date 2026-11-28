@@ -93,3 +93,47 @@ def test_fused_matches_parent_kernels_by_identity():
     child = {"kernels": {CONV: 13.9, "fused_bias_min_tanh_kernel(float const*)": 1.4}}
     claim = {"level": "source", "key": "fused", "kernels": ["aten::min", "elementwise_kernel", "fused_bias_min_tanh_kernel"]}
     assert kc.check(claim, parent, child)[0] == "verified"
+
+
+# ---------------------------------------------------------------- experiment 11: the search record
+PRED = {"source": [{"change": "fused", "kernels": ["elementwise_kernel", "fused_min_tanh"]}],
+        "hardware": [{"mechanism": "dram_bytes_down", "kernel": ""}], "amount": {"total_ms": [19.1, 3.0]}}
+
+
+def entries():
+    checked = kc.check_all(PRED, PARENT, CHILD)
+    return {arm: kc.record_entry(arm, "5.3", "4.1", 19.1, 2.76, PRED, checked, PARENT, CHILD) for arm in kc.RECORD_ARMS}
+
+
+def test_record_arms_differ_only_in_what_they_add():
+    e = entries()
+    common = "5.3 (from 4.1) | tried: fused ['elementwise_kernel', 'fused_min_tanh'] | predicted: dram_bytes_down; total_ms [19.1, 3.0] | 19.1 -> 2.76 ms"
+    assert e["control"] == common
+    assert e["raw"].startswith(common + " | counters: ") and e["explainable"].startswith(common + " | checked: ")
+
+
+def test_control_sees_no_counters_and_raw_sees_no_verdicts():
+    e = entries()
+    # the only measured values in control are the latencies (its prediction names a mechanism, not a counter value)
+    assert e["control"].count(" -> ") == 1 and "counters:" not in e["control"] and "✓" not in e["control"]
+    assert all(f in e["raw"] for f in kc.COUNTERS) and not any(m in e["raw"] for m in "✓✗?")
+    assert "moved: " in e["explainable"] and "tensor_pct up 0.764 -> 18.9" in e["explainable"]
+
+
+def test_failed_step_is_the_same_in_every_arm():
+    fails = {kc.record_entry(arm, "5.4", "4.1", 19.1, None, PRED) for arm in kc.RECORD_ARMS}
+    assert len(fails) == 1 and fails.pop().endswith(kc.FAILED)
+
+
+def test_moved_is_empty_for_the_same_measurements():
+    assert kc.moved(PARENT, PARENT) == []
+
+
+def test_record_text_puts_lineage_first_and_caps():
+    rec = [{"step": f"{i}.0", "parent": "0", "text": f"e{i}"} for i in range(1, 30)]
+    rec.append({"step": "30.1", "parent": "3.0", "text": "child-of-here"})
+    text = kc.record_text("control", rec, ["0", "2.0", "3.0"])
+    lines = [l for l in text.splitlines() if l.startswith("- ")]
+    assert len(lines) == kc.RECORD_MAX and "- e2" in lines and "- e3" in lines and "- child-of-here" in lines
+    assert text.startswith("You are improving kernel 3.0, reached by steps 0 -> 2.0 -> 3.0.")
+    assert lines.index("- e2") < lines.index("- e3")   # search order kept

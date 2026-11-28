@@ -39,11 +39,15 @@ KB_MEASURE_REFERENCE = os.environ.get("KB_MEASURE_REFERENCE", "1") == "1"
 #     agent shows it in the plan prompt.
 #   AUTOCOMP_KB_NCU=1 (with AUTOCOMP_KB_PROFILE=1; explainability): also Nsight Compute counters for one forward call
 #     (kb_ncu.py; ncu binary from AUTOCOMP_KB_NCU_BIN, default `ncu`), saved as ncu_<i>.csv next to the profile.
+#   AUTOCOMP_PROMPT_NCU=0 (experiment 11): still measure the counters (measure() returns them for the checker), but
+#     keep them out of the plan-prompt feedback lines, so the planner sees hardware counters only where an experiment
+#     puts them (the search record).
 KB_EVAL_GPUS = [g for g in os.environ.get("KB_EVAL_GPUS", "").split(",") if g.strip()]
 EVAL_LOG = os.environ.get("AUTOCOMP_EVAL_LOG")
 KB_PROFILE = os.environ.get("AUTOCOMP_KB_PROFILE") == "1"
 KB_NCU = os.environ.get("AUTOCOMP_KB_NCU") == "1"  # LOCAL PATCH (explainability)
 KB_NCU_BIN = os.environ.get("AUTOCOMP_KB_NCU_BIN", "ncu")
+PROMPT_NCU = os.environ.get("AUTOCOMP_PROMPT_NCU", "1") == "1"  # LOCAL PATCH (experiment 11)
 _LOG_LOCK = threading.Lock()
 
 
@@ -222,7 +226,8 @@ class KBEvalBackend(EvalBackend):
                     (out_dir / f"ncu_{i}.csv").write_text(n.stdout)
                     (out_dir / f"ncu_{i}.log").write_text(n.stderr)
                     m["ncu"] = kb_ncu.parse_csv(n.stdout)
-                    m["feedback"] = m["feedback"] + kb_ncu.feedback_lines(m["ncu"])
+                    if PROMPT_NCU:
+                        m["feedback"] = m["feedback"] + kb_ncu.feedback_lines(m["ncu"])
                 except Exception as e:
                     (out_dir / f"ncu_{i}.log").write_text(repr(e))
             _log_eval({"type": "profile", "time": datetime.now().isoformat(timespec="seconds"), "dir": out_dir.name,

@@ -220,7 +220,7 @@ def check(claim, parent, child):
             return ("verified" if a < b else "refuted"), f"kernels per call {b} -> {a}"
         name = claim.get("kernel") or ""
         pr, cr = _ncu_rows(parent, name), _ncu_rows(child, name)
-        scope = name
+        scope = name or "whole program"
         if not pr or not cr:  # the named kernel is new or gone: compare the whole program
             pr, cr, scope = _ncu_rows(parent), _ncu_rows(child), "whole program"
         b, a = _counter(pr, field), _counter(cr, field)
@@ -339,3 +339,80 @@ def note_text(step, parent_ms, child_ms, outcome, prediction, explanation=None, 
 
 NOTES_HEADER = ("Notes from earlier steps on this kernel and its ancestors. Each claim was checked against "
                 "measurements: ✓ verified, ✗ refuted, ? unverifiable.")
+
+# ---------------------------------------------------------------- the search record (experiment 11)
+# One entry per step tried anywhere in the search (all branches, failures included), shown in later plan prompts.
+# The arms differ only in what a correct step's entry adds; every arm shows what was tried, what the plan predicted,
+# and the latency:
+#   control      nothing more
+#   raw          the whole program's Nsight Compute counters, parent -> child, uninterpreted
+#   explainable  the same counters as a checked explanation: each predicted claim with its verdict and evidence,
+#                and the counters that moved past the checker's thresholds
+RECORD_ARMS = ("control", "raw", "explainable")
+RECORD_MAX = 20  # entries per prompt: the steps that led to this kernel, steps tried from it, then the most recent
+COUNTERS = [v[0] for v in HARDWARE.values() if v[0]]
+FAILED = "failed (build error, wrong output or rejected)"
+RECORD_HEADER = {
+    "control": "Record of steps tried so far in this search (all branches, failures included). Each entry: step (parent "
+               "step) | what the plan said it would change | what it predicted | latency before -> after.",
+    "raw": "Record of steps tried so far in this search (all branches, failures included). Each entry: step (parent "
+           "step) | what the plan said it would change | what it predicted | latency before -> after | Nsight Compute "
+           "counters of the whole program before -> after.",
+    "explainable": "Record of steps tried so far in this search (all branches, failures included). Each entry: step "
+                   "(parent step) | what the plan said it would change | what it predicted | latency before -> after | "
+                   "each predicted claim checked against measurements (✓ verified, ✗ refuted, ? unverifiable) | the "
+                   "hardware counters that changed past fixed thresholds (what actually moved).",
+}
+
+
+def moved(parent, child) -> list:
+    """Whole-program counters that changed past the checker's thresholds, e.g. 'tensor_pct up 0.48 -> 25.1'."""
+    out = []
+    pr, cr = _ncu_rows(parent), _ncu_rows(child)
+    for f in COUNTERS:
+        b, a = _counter(pr, f), _counter(cr, f)
+        for direction, word in ((+1, "up"), (-1, "down")):
+            if _moved(b, a, f, direction):
+                out.append(f"{f} {word} {_fmt(b)} -> {_fmt(a)}")
+    nb, na = len(parent.get("kernels") or {}), len(child.get("kernels") or {})
+    if nb and na and nb != na:
+        out.append(f"kernels per call {nb} -> {na}")
+    return out
+
+
+def record_entry(arm, step, parent_step, parent_ms, child_ms, pred_obj, prediction=None, parent=None, child=None):
+    """One record line. child_ms None = the step failed; prediction = check_all() of pred_obj (correct steps)."""
+    cl = claims_of(pred_obj)
+    tried = [_claim_text(c) for c in cl if c["level"] == "source"]
+    predicted = [_claim_text(c) for c in cl if c["level"] != "source"]
+    parts = [f"{step} (from {parent_step})", "tried: " + ("; ".join(tried) or "(no source claim)")]
+    if predicted:
+        parts.append("predicted: " + "; ".join(predicted))
+    if child_ms is None:
+        return " | ".join(parts + [FAILED])
+    parts.append(f"{_fmt(parent_ms)} -> {_fmt(child_ms)} ms")
+    if arm == "raw":
+        pr, cr = _ncu_rows(parent or {}), _ncu_rows(child or {})
+        vals = [f"{f} {_fmt(_counter(pr, f))} -> {_fmt(_counter(cr, f))}" for f in COUNTERS]
+        vals.append(f"kernels per call {len((parent or {}).get('kernels') or {})} -> {len((child or {}).get('kernels') or {})}")
+        parts.append("counters: " + ", ".join(vals))
+    elif arm == "explainable":
+        if prediction:
+            parts.append("checked: " + "; ".join(f"{_MARK[c['verdict']]} {_claim_text(c)} ({c['evidence']})"
+                                                 for c in prediction))
+        parts.append("moved: " + (", ".join(moved(parent or {}, child or {})) or "nothing past the thresholds"))
+    return " | ".join(parts)
+
+
+def record_text(arm, record, path) -> str:
+    """The record block for a plan prompt. record: [{"step", "parent", "text"}] in search order; path: step ids from
+    the start to the kernel being improved (its last element). Same selection in every arm."""
+    if not record:
+        return ""
+    here = path[-1]
+    rank = {}
+    for i, r in enumerate(record):
+        rank[i] = 0 if r["step"] in path else 1 if r["parent"] == here else 2
+    chosen = sorted(sorted(range(len(record)), key=lambda i: (rank[i], -i))[:RECORD_MAX])
+    return (f"You are improving kernel {here}, reached by steps {' -> '.join(path)}.\n" + RECORD_HEADER[arm] + "\n"
+            + "".join(f"- {record[i]['text']}\n" for i in chosen))

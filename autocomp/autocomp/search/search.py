@@ -300,6 +300,12 @@ def _find_latest_candidates_dir(output_dir: pathlib.Path) -> pathlib.Path | None
 CLAIMS = os.environ.get("AUTOCOMP_CLAIMS") == "1"
 EXPLAINER = os.environ.get("AUTOCOMP_EXPLAINER", "none")
 CLAIMS_LOG = os.environ.get("AUTOCOMP_CLAIMS_LOG")
+# LOCAL PATCH (experiment 11): AUTOCOMP_RECORD=control|raw|explainable (needs AUTOCOMP_CLAIMS=1): every step tried, in
+# any branch and failures included, goes into one shared record that later plan prompts show (kb_claims.record_entry:
+# what was tried, the prediction and the latency; "raw" adds the counters before -> after, "explainable" the same
+# counters as checked claims + what moved). Replaces experiment 10's lineage notes in the prompt.
+RECORD = os.environ.get("AUTOCOMP_RECORD")
+assert RECORD in (None, "control", "raw", "explainable"), f"AUTOCOMP_RECORD={RECORD!r}"
 
 
 class SearchStrategy:
@@ -359,6 +365,7 @@ class SearchStrategy:
         self.give_score_feedback = give_score_feedback
         self.give_util_feedback = give_util_feedback
         self.give_hw_feedback = give_hw_feedback
+        self.record = []  # LOCAL PATCH (experiment 11): see RECORD
         self.include_ancestors = include_ancestors
         self.plan_icl_examples = plan_icl_examples
         self.code_icl_examples = code_icl_examples
@@ -627,6 +634,9 @@ class SearchStrategy:
             explanation = {id(c): a[0] if a else "" for c, a in zip(ok, answers)}
         for j, c in enumerate(cands):
             step = f"{cur_iter}.{j}"
+            c.step_id, c.record = step, self.record
+            if c.parent is not None:
+                c.parent.record = self.record
             pred_obj = kb_claims.parse(c.plan)
             rec = {"iter": cur_iter, "step": step, "explainer": EXPLAINER, "correct": id(c) in meas,
                    "parent_ms": c.parent.score if c.parent else None, "child_ms": c.score if id(c) in meas else None,
@@ -649,6 +659,12 @@ class SearchStrategy:
             if c.parent is not None:
                 c.parent.child_notes.append(note)
             rec["note"] = note
+            if RECORD:  # LOCAL PATCH (experiment 11)
+                parent_step = c.parent.step_id if c.parent is not None else "0"
+                entry = kb_claims.record_entry(RECORD, step, parent_step, rec["parent_ms"], rec["child_ms"], pred_obj,
+                                               rec.get("prediction"), rec.get("parent_meas"), rec.get("child_meas"))
+                self.record.append({"step": step, "parent": parent_step, "text": entry})
+                rec |= {"record_arm": RECORD, "parent_step": parent_step, "record_entry": entry}
             if CLAIMS_LOG:
                 with open(CLAIMS_LOG, "a") as f:
                     f.write(json.dumps(rec) + "\n")

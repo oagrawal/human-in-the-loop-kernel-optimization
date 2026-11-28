@@ -35,6 +35,19 @@ HW_SOL = hw_facts.load_sol()
 from autocomp.backend.kernelbench import kb_claims
 CLAIMS = os.environ.get("AUTOCOMP_CLAIMS") == "1"
 NOTES_LINEAGE, NOTES_TRIED = 4, 6  # notes per plan prompt: steps that led to this kernel, steps tried from it
+# LOCAL PATCH (experiment 11): AUTOCOMP_RECORD=control|raw|explainable shows the search's shared record of every step
+# tried (search.py RECORD, kb_claims.record_text) instead of the lineage notes.
+RECORD = os.environ.get("AUTOCOMP_RECORD")
+
+
+def _path(cand) -> list:
+    """Step ids from the starting code to cand."""
+    ids = []
+    while cand is not None:
+        ids.append(cand.step_id)
+        cand = cand.parent
+    return ids[::-1]
+
 
 
 def _notes(cand) -> list:
@@ -223,7 +236,9 @@ class CudaLLMAgent(LLMAgent):
         # Initialize the prompt with the parents info
         # prompt_text = tensor_examples.PROMPT()
         prompt_text = parents_prompt
-        if CLAIMS and _notes(candidate):  # LOCAL PATCH: see CLAIMS
+        if RECORD and candidate.record:  # LOCAL PATCH (experiment 11): the shared record replaces the lineage notes
+            prompt_text += "\n" + kb_claims.record_text(RECORD, candidate.record, _path(candidate))
+        elif CLAIMS and _notes(candidate):  # LOCAL PATCH: see CLAIMS
             prompt_text += "\n" + kb_claims.NOTES_HEADER + "\n" + "".join(f"- {n}\n" for n in _notes(candidate))
         if HW_SOL:  # LOCAL PATCH: see HW_SOL
             prompt_text += "\n" + hw_facts.facts_text(HW_SOL, hw_facts.problem_key(prob), multiples=include_score_feedback)
