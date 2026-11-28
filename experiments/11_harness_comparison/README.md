@@ -52,3 +52,12 @@ Needs `~/.openai_env` (`export OPENAI_API_KEY=...`, `chmod 600`). No vLLM (`NO_V
    ```bash
    NO_VLLM=1 TIME=6:00:00 NAME=exp11 tacc/submit.sh experiments/11_harness_comparison/run.sh
    ```
+
+## Results (`gpt-6-luna`, TACC A100-PCIE-40GB, `$1.72` spent)
+
+**Status:** done (TACC job `3618744`, `2026-11-27`, `3 h 34 m 48 s`; summary table in [`results/summary.md`](results/summary.md), full cross-experiment Q&A and analysis in [`docs/ablations_11_12_13_analysis.md`](../../docs/ablations_11_12_13_analysis.md)). **0 runtime anti-hack triggers** across all `348` generated kernels.
+
+- **L1 #40 (`LayerNorm`, `$0.64`):** `0.7076 ms` isolated (**`14.33x` eager**, **`1.65x` `torch.compile`**, `14.14x` cold-L2, `59% T_SOL`, `94/116` correct, `12` predictions confirmed). Beats 4/7 KB-Verified H200 models (`2.52x–5.93x`); trails GPT-5.5/Kimi (`25.14x`) and Gemini 3.1 Pro (`29.96x`).
+- **L2 #21 (`Conv2d+Add+Scale+Sigmoid+GroupNorm`, `$0.56`):** `6.4041 ms` isolated (**`2.29x` eager**, `0.93x` `torch.compile`, `2.29x` cold-L2, `15% T_SOL`, `99/116` correct, `22` predictions confirmed). Nearly double every KB-Verified H200 model (`1.17x–1.36x`).
+- **L3 #8 (`ResNetBasicBlock`, `$0.52`):** `3.25 ms` antihack / `4.4150 ms` isolated (**`0.74x` eager**, `0.53x` `torch.compile`, `3% T_SOL`, `9/116` correct / `107` failed `1e-4` FP32 tolerance across Conv+training-mode `BatchNorm2d`). Matches KB-Verified (`0.99x–1.03x` across all 7 models).
+- **Re-evaluated prior kernels (`exp05`–`09`):** `exp05_sol L2 #25` (`2.8938 ms`, `7.16x` eager, `3.32x` `torch.compile`, `6.93x` cold-L2), `exp08_luna L2 #25` (`8.2406 ms`, `2.51x`), `exp09_luna L2 #26` (`4.9004 ms`, `2.30x`), and `exp09_luna L1 #88` (`0.3983 ms`, `8.90x`, `98% T_SOL`) all pass `KB_ANTIHACK=1` and cold-L2 checks within `<= ~3–13%`.
