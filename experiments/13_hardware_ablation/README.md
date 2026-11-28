@@ -44,7 +44,7 @@ NO_VLLM=1 TIME=4:00:00 NAME=exp13 tacc/submit.sh experiments/13_hardware_ablatio
 
 ## Results (`gpt-6-luna`, TACC A100-PCIE-40GB, `$1.42` spent)
 
-**Status:** done (TACC job `3618814`, `2026-11-27`, `3 h 27 m 50 s`, exit `0`; full table in [`results/summary.md`](results/summary.md)). **0 runtime anti-hack triggers** across all `340` generated kernels.
+**Status:** done (TACC job `3618814`, `2026-11-27`, `3 h 27 m 50 s`, exit `0`; summary table in [`results/summary.md`](results/summary.md), full Q&A and analysis in [`RESULTS_EXPLAINED.md`](RESULTS_EXPLAINED.md)). **0 runtime anti-hack triggers** across all `340` generated kernels.
 
 1. **`torch.profiler` (`KB_PROFILE`) drives the entire speedup jump on `L2 #25`:**
    - `latency_only` stalled at **`12.67 ms` (`1.64x` eager, `0.77x` `torch.compile`, `$0.44`)** — without op-level profiles, it enabled `cudnn.benchmark` + `allow_tf32` in NCHW and never discovered `channels_last` (NHWC).
