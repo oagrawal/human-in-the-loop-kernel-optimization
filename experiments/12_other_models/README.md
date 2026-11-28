@@ -51,3 +51,16 @@ NO_VLLM=1 TIME=6:00:00 NAME=exp12_gem35 tacc/submit.sh experiments/12_other_mode
 # or run both sequentially in one job:
 NO_VLLM=1 TIME=10:00:00 NAME=exp12_both tacc/submit.sh experiments/12_other_models/run.sh haiku gemini
 ```
+
+## Results (TACC A100-PCIE-40GB, `KB_ANTIHACK=1`)
+
+**Status:** done (`exp12_haiku` job `3618785`, `3 h 36 m 56 s`, `$2.95`; `exp12_gemini` job `3618786`, `52 m 40 s`, budget-stopped at `$3.013`; full table in [`results/summary.md`](results/summary.md)). **0 runtime anti-hack triggers** across all `437` generated kernels.
+
+- **`claude-haiku-5-5` beat `gpt-6-luna` on both Level 2 problems** for `$2.95` total (`L1 #88`: `$0.48`, `L2 #25`: `$1.25`, `L2 #26`: `$1.22`):
+  - `L2 #25`: **`7.25 ms` (`2.89x` eager, `1.34x` `torch.compile`)** vs Luna's `7.83 ms` (`2.64x` / `1.24x`) — via a custom fused `nchw_to_nhwc_pad_kernel` (`Cpad = roundup(Cin, 4)`) + `channels_last` TF32 cuDNN + `float4` post-conv reduction.
+  - `L2 #26`: **`4.37 ms` (`2.57x` eager, `1.34x` `torch.compile`)** vs Luna's `4.42 ms` (`2.55x` / `1.33x`).
+  - `L1 #88`: **`0.41 ms` (`8.59x` eager, `95% T_SOL`)** vs Luna's `0.40 ms` (`8.82x`, `97% T_SOL`).
+  - Extra total calls (`285–318` vs Luna's `224–232`) came from `53–86` retried HTTP 429 rate-limit responses (`80,000` output tokens/min org cap); `229–232` calls succeeded per problem.
+- **`gemini-3.1-flash-lite` matched `gpt-6-luna` speedups by Round 2 despite early `$3` budget stop (`$3.013`, `52 m`):**
+  - `85–87%` of completion tokens were internal thinking tokens (`573,944` on `L1 #88`, `438,692` on `L2 #25`, `628,107` on `L2 #26`) billed at `$1.50/1M` output (3x Luna/Haiku), hitting the `$3` cap after Round 2 (`2 translate + 0 optimize`).
+  - Even with only 12–20 kernels per problem, it reached **`8.85x` eager** on `L1 #88`, **`2.65x` eager** (`7.92 ms`) on `L2 #25`, and **`40%–100%` prediction confirmation**.
