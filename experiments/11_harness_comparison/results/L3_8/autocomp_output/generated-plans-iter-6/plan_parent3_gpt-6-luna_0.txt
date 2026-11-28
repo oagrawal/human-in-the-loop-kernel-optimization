@@ -1,0 +1,128 @@
+## Selected optimization: use multiple CUDA streams to overlap the downsample branch
+
+The downsample branch depends only on `x`, so it can run on a side stream while the main `conv1 → bn1 → relu → conv2 → bn2` path runs on the current stream. Join the streams before the residual-add/ReLU kernel, and record cross-stream tensor use so the CUDA allocator does not reuse storage prematurely. This changes only scheduling; the operations and training-mode BatchNorm behavior remain unchanged.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_residual_relu_cpp = r"""
+torch::Tensor residual_relu_cuda(torch::Tensor a, torch::Tensor b);
+"""
+
+_residual_relu_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+__global__ void residual_relu_kernel(
+    const float* a,
+    const float* b,
+    float* out,
+    int64_t size) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        float sum = a[idx] + b[idx];
+        out[idx] = (sum < 0.0f) ? 0.0f : sum;
+    }
+}
+
+torch::Tensor residual_relu_cuda(torch::Tensor a, torch::Tensor b) {
+    TORCH_CHECK(a.is_cuda() && b.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(a.scalar_type() == torch::kFloat32 &&
+                b.scalar_type() == torch::kFloat32,
+                "inputs must be float32");
+    TORCH_CHECK(a.sizes() == b.sizes(), "input shapes must match");
+    TORCH_CHECK(a.is_contiguous() && b.is_contiguous(),
+                "inputs must be contiguous");
+
+    auto out = torch::empty(a.sizes(), a.options());
+    const int64_t size = a.numel();
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((size + threads - 1) / threads);
+
+    residual_relu_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        a.data_ptr<float>(),
+        b.data_ptr<float>(),
+        out.data_ptr<float>(),
+        size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_residual_relu_ext = load_inline(
+    name="residual_relu_fused_ext",
+    cpp_sources=_residual_relu_cpp,
+    cuda_sources=_residual_relu_cuda,
+    functions=["residual_relu_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels, out_channels, kernel_size=3, stride=stride,
+            padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(
+            out_channels, out_channels, kernel_size=3, stride=1,
+            padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.downsample = nn.Sequential(
+            nn.Conv2d(
+                in_channels, out_channels * self.expansion,
+                kernel_size=1, stride=stride, bias=False
+            ),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+        # Create lazily on the input's device.
+        self._downsample_stream = None
+        self._downsample_stream_device = None
+
+    def forward(self, x):
+        if (self._downsample_stream is None or
+                self._downsample_stream_device != x.device):
+            self._downsample_stream = torch.cuda.Stream(device=x.device)
+            self._downsample_stream_device = x.device
+
+        main_stream = torch.cuda.current_stream(device=x.device)
+        downsample_stream = self._downsample_stream
+
+        # Ensure x is ready before the side stream reads it, then start the
+        # independent shortcut branch while the main branch runs.
+        downsample_stream.wait_stream(main_stream)
+        with torch.cuda.stream(downsample_stream):
+            identity = self.downsample(x)
+            x.record_stream(downsample_stream)
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        # Join before the residual kernel consumes the shortcut result.
+        main_stream.wait_stream(downsample_stream)
+        identity.record_stream(main_stream)
+        return _residual_relu_ext.residual_relu_cuda(out, identity)
+```
+
+The shortcut’s convolution and BatchNorm no longer have to execute serially after the main branch. The stream join preserves the required dependency before the residual kernel.
+
+Prediction: downsample branch on the critical path (effective): 0.9 ms -> 0.3 ms; total 3.4 ms -> 2.8 ms; because the shortcut convolution and BatchNorm can overlap the main branch instead of extending its serial critical path

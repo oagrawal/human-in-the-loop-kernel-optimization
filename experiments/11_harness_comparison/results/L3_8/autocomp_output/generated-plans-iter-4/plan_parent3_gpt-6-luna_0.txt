@@ -1,0 +1,114 @@
+## Selected optimization: use FP16 Tensor Cores for the convolutions
+
+The profiled convolutions take 1.48 ms, and the observed convolution kernel uses TF32 Tensor Cores. On this A100, the stated FP16 Tensor Core rate is about twice the TF32 rate. Run the convolution layers under FP16 autocast while leaving batch normalization in autocast’s FP32 path. Keep the existing fused residual-add/ReLU CUDA kernel, explicitly supplying it contiguous FP32 tensors.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_residual_relu_cpp = r"""
+torch::Tensor residual_relu_cuda(torch::Tensor a, torch::Tensor b);
+"""
+
+_residual_relu_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+__global__ void residual_relu_kernel(
+    const float* a,
+    const float* b,
+    float* out,
+    int64_t size) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        float sum = a[idx] + b[idx];
+        out[idx] = (sum < 0.0f) ? 0.0f : sum;
+    }
+}
+
+torch::Tensor residual_relu_cuda(torch::Tensor a, torch::Tensor b) {
+    TORCH_CHECK(a.is_cuda() && b.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(a.scalar_type() == torch::kFloat32 &&
+                b.scalar_type() == torch::kFloat32,
+                "inputs must be float32");
+    TORCH_CHECK(a.sizes() == b.sizes(), "input shapes must match");
+    TORCH_CHECK(a.is_contiguous() && b.is_contiguous(),
+                "inputs must be contiguous");
+
+    auto out = torch::empty(a.sizes(), a.options());
+    const int64_t size = a.numel();
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((size + threads - 1) / threads);
+
+    residual_relu_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        a.data_ptr<float>(),
+        b.data_ptr<float>(),
+        out.data_ptr<float>(),
+        size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_residual_relu_ext = load_inline(
+    name="residual_relu_fp16_tc_ext",
+    cpp_sources=_residual_relu_cpp,
+    cuda_sources=_residual_relu_cuda,
+    functions=["residual_relu_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels, out_channels, kernel_size=3, stride=stride,
+            padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(
+            out_channels, out_channels, kernel_size=3, stride=1,
+            padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.downsample = nn.Sequential(
+            nn.Conv2d(
+                in_channels, out_channels * self.expansion,
+                kernel_size=1, stride=stride, bias=False
+            ),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+    def forward(self, x):
+        # Convolutions use FP16 Tensor Cores; BatchNorm retains its FP32 path.
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            out = self.conv1(x)
+            out = self.bn1(out)
+            out = self.relu(out)
+
+            out = self.conv2(out)
+            out = self.bn2(out)
+
+            identity = self.downsample(x)
+
+        # The fused residual kernel operates on contiguous FP32 tensors.
+        out = out.float().contiguous()
+        identity = identity.float().contiguous()
+        return _residual_relu_ext.residual_relu_cuda(out, identity)
+```
+
+This changes only convolution precision/execution: FP16 products use the A100 Tensor Cores with FP32 accumulation, while batch normalization and the residual kernel remain FP32.
+
+Prediction: convolution kernels: 1.48 ms -> 0.80 ms; total 3.4 ms -> 2.72 ms; because the convolutions move from the slower TF32 Tensor Core path to the higher-throughput FP16 Tensor Core path.

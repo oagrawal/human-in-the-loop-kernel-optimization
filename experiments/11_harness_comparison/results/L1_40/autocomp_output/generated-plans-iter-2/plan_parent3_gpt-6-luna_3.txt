@@ -1,0 +1,164 @@
+## Plan: fuse LayerNorm into one row-oriented CUDA kernel
+
+Replace the partial-statistics and normalization launches with one inline CUDA kernel and no temporary partial buffer. Assign one CTA to each row: it computes that row’s mean and variance, then normalizes and writes the row. For rows of up to 8192 elements, the CTA keeps the input values in shared memory, avoiding a second global read of `x`. Larger rows use the same kernel but reload `x` for the output pass.
+
+This removes a kernel launch and the split-reduction scratch traffic. It also reduces input traffic for rows that fit in the shared-memory cache. The implementation still uses the original sum/sum-of-squares variance formula.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor gamma,
+    torch::Tensor beta,
+    double eps);
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("layer_norm", &layer_norm_cuda, "Fused row-wise LayerNorm (CUDA)");
+}
+"""
+
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+constexpr int THREADS = 256;
+constexpr int CACHE_LIMIT = 8192;
+
+__global__ void fused_row_layer_norm_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ gamma,
+    const float* __restrict__ beta,
+    float* __restrict__ y,
+    int64_t n,
+    float eps) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int tid = threadIdx.x;
+    const int64_t row_base = row * n;
+    const bool cache_row = n <= CACHE_LIMIT;
+
+    // Dynamic shared memory is allocated only when the full row fits.
+    extern __shared__ float cached_x[];
+
+    __shared__ float sums[THREADS];
+    __shared__ float sums_sq[THREADS];
+    __shared__ float mean_shared;
+    __shared__ float inv_std_shared;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+
+    for (int64_t i = tid; i < n; i += THREADS) {
+        const float v = x[row_base + i];
+        if (cache_row) {
+            cached_x[i] = v;
+        }
+        sum += v;
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+
+    sums[tid] = sum;
+    sums_sq[tid] = sum_sq;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const float mean = sums[0] / static_cast<float>(n);
+        float variance = sums_sq[0] / static_cast<float>(n) - mean * mean;
+        variance = fmaxf(variance, 0.0f);
+        mean_shared = mean;
+        inv_std_shared = rsqrtf(variance + eps);
+    }
+    __syncthreads();
+
+    for (int64_t i = tid; i < n; i += THREADS) {
+        const float v = cache_row ? cached_x[i] : x[row_base + i];
+        const float normalized = (v - mean_shared) * inv_std_shared;
+        y[row_base + i] = normalized * gamma[i] + beta[i];
+    }
+}
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor gamma,
+    torch::Tensor beta,
+    double eps) {
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == at::kFloat, "only float32 input is supported");
+    TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+    TORCH_CHECK(gamma.is_contiguous() && beta.is_contiguous(),
+                "LayerNorm parameters must be contiguous");
+    TORCH_CHECK(gamma.scalar_type() == at::kFloat &&
+                beta.scalar_type() == at::kFloat,
+                "LayerNorm parameters must be float32");
+    TORCH_CHECK(gamma.device() == x.device() && beta.device() == x.device(),
+                "LayerNorm parameters must be on the same device as x");
+
+    const int64_t n = gamma.numel();
+    TORCH_CHECK(n > 0 && x.numel() % n == 0,
+                "input size must be divisible by normalized size");
+
+    const int64_t rows = x.numel() / n;
+    auto y = torch::empty_like(x);
+    if (rows == 0) {
+        return y;
+    }
+
+    const size_t shared_bytes =
+        (n <= CACHE_LIMIT) ? static_cast<size_t>(n) * sizeof(float) : 0;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    fused_row_layer_norm_kernel<<<
+        static_cast<unsigned int>(rows), THREADS, shared_bytes, stream>>>(
+            x.data_ptr<float>(),
+            gamma.data_ptr<float>(),
+            beta.data_ptr<float>(),
+            y.data_ptr<float>(),
+            n,
+            static_cast<float>(eps));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return y;
+}
+"""
+
+
+_LAYER_NORM_EXT = load_inline(
+    name="fused_row_layer_norm_ext",
+    cpp_sources=_CPP_SOURCE,
+    cuda_sources=_CUDA_SOURCE,
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    with_cuda=True,
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, normalized_shape: tuple):
+        super().__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _LAYER_NORM_EXT.layer_norm(
+            x, self.ln.weight, self.ln.bias, self.ln.eps
+        )
+```

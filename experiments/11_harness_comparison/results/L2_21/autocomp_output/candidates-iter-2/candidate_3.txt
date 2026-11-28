@@ -1,0 +1,1105 @@
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, adds a bias term, scales, applies sigmoid, and performs group normalization.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, num_groups, bias_shape, scale_shape):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape)) 
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = x + self.bias
+        x = x * self.scale
+        x = torch.sigmoid(x)
+        x = self.group_norm(x)
+        return x
+
+batch_size = 128
+in_channels = 8
+out_channels = 32
+height = width = 256
+kernel_size = 3
+num_groups = 8
+bias_shape = (out_channels, 1, 1)
+scale_shape = (out_channels, 1, 1)
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, num_groups, bias_shape, scale_shape]''',
+score=14.9,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 19.13 ms):', 'GPU kernels: _5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1 7.32 ms (38%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 4.40 ms (23%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<fl... 2.20 ms (12%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::(anonymous names... 2.14 ms (11%); void at::native::(anonymous namespace)::RowwiseMomentsCUDAKernel<float, float>(long, float, float const*, f... 1.54 ms (8%); void at::native::vectorized_elementwise_kernel<4, at::native::sigmoid_kernel_cuda(at::TensorIteratorBase&):... 1.52 ms (8%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 7.32 ms (38%); aten::native_group_norm 3.69 ms (19%); aten::add_ 2.20 ms (12%); aten::add 2.20 ms (12%); aten::mul 2.20 ms (12%); aten::sigmoid 1.52 ms (8%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", '_5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1: 5.58 ms, DRAM 35% of peak, SM 22%, occupancy 24%, tensor pipe 0%, L1 hit 30%, L2 hit 70%, 126 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 11%, L2 hit 62%, 16 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::BinaryFunctor<f...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 11%, L2 hit 62%, 16 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''## Plan: fuse the post-convolution pipeline in inline CUDA
+
+Keep `nn.Conv2d` unchanged, then replace the separate bias add, scale, sigmoid, and `GroupNorm` calls with a custom CUDA implementation compiled via `load_inline`. Put the binding code in `cpp_sources` and the CUDA kernels in `cuda_sources`, all in the single Python file.
+
+Group normalization needs statistics over an entire sample/group, so use two kernels:
+
+1. **Transform and compute partial statistics.** For each sample, group, and tile of the convolution output, compute
+   `z = sigmoid((conv_output + bias[channel]) * scale[channel])`.
+   Reduce the tile to partial Welford statistics (count, mean, and M2), and store only those small partial results—not a full transformed tensor. A tile of 8192 elements is a reasonable starting point for this shape.
+
+2. **Normalize and write the output.** Each tile combines its group’s partial Welford statistics to obtain the group mean and population variance. It then recomputes `z` from the convolution output and writes
+   `(z - mean) / sqrt(variance + 1e-5) * group_norm.weight[channel] + group_norm.bias[channel]`.
+   This preserves GroupNorm’s per-sample, per-group statistics, default epsilon, and affine parameters.
+
+Use masked loads for the final partial tile and keep accumulation in FP32. For the given convolution output, each group contains 258,064 values, so this design needs only a few dozen partial-statistic records per group. It reads the convolution result for statistics and again for output, but avoids materializing the bias-add, scaled, and sigmoid tensors and avoids their separate full-tensor read/write passes and kernel launches. The convolution remains the main unchanged cost.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_source = r"""
+torch::Tensor fused_post(
+    torch::Tensor conv,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor gamma,
+    torch::Tensor beta,
+    int64_t groups);
+"""
+
+_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+
+namespace {
+
+constexpr int THREADS = 256;
+constexpr int TILE_SIZE = 8192;
+
+__device__ __forceinline__ void welford_add(
+    int& count, float& mean, float& m2, float value) {
+    ++count;
+    const float delta = value - mean;
+    mean += delta / static_cast<float>(count);
+    const float delta2 = value - mean;
+    m2 += delta * delta2;
+}
+
+__device__ __forceinline__ void welford_merge(
+    int& count_a, float& mean_a, float& m2_a,
+    int count_b, float mean_b, float m2_b) {
+    if (count_b == 0) return;
+    if (count_a == 0) {
+        count_a = count_b;
+        mean_a = mean_b;
+        m2_a = m2_b;
+        return;
+    }
+
+    const int total = count_a + count_b;
+    const float delta = mean_b - mean_a;
+    m2_a += m2_b + delta * delta *
+            (static_cast<float>(count_a) * static_cast<float>(count_b) /
+             static_cast<float>(total));
+    mean_a += delta * (static_cast<float>(count_b) /
+                       static_cast<float>(total));
+    count_a = total;
+}
+
+__device__ __forceinline__ float transformed_value(
+    const float* conv,
+    const float* bias,
+    const float* scale,
+    int n, int g, int group_offset,
+    int channels, int channels_per_group, int spatial) {
+    const int local_channel = group_offset / spatial;
+    const int pixel = group_offset - local_channel * spatial;
+    const int channel = g * channels_per_group + local_channel;
+    const int offset = (n * channels + channel) * spatial + pixel;
+
+    const float v = (conv[offset] + bias[channel]) * scale[channel];
+    return 1.0f / (1.0f + expf(-v));
+}
+
+__global__ void transform_and_partial_stats_kernel(
+    const float* conv,
+    const float* bias,
+    const float* scale,
+    float* partials,
+    int batch,
+    int channels,
+    int spatial,
+    int channels_per_group,
+    int groups,
+    int group_elements,
+    int tiles_per_group) {
+    const int block = blockIdx.x;
+    const int tile = block % tiles_per_group;
+    const int sample_group = block / tiles_per_group;
+    const int n = sample_group / groups;
+    const int g = sample_group - n * groups;
+
+    const int tile_start = tile * TILE_SIZE;
+    const int valid = min(TILE_SIZE, group_elements - tile_start);
+
+    int count = 0;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    for (int q = threadIdx.x; q < valid; q += blockDim.x) {
+        const int group_offset = tile_start + q;
+        const float z = transformed_value(
+            conv, bias, scale, n, g, group_offset,
+            channels, channels_per_group, spatial);
+        welford_add(count, mean, m2, z);
+    }
+
+    __shared__ int counts[THREADS];
+    __shared__ float means[THREADS];
+    __shared__ float m2s[THREADS];
+
+    counts[threadIdx.x] = count;
+    means[threadIdx.x] = mean;
+    m2s[threadIdx.x] = m2;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            int ca = counts[threadIdx.x];
+            float ma = means[threadIdx.x];
+            float va = m2s[threadIdx.x];
+            welford_merge(ca, ma, va,
+                          counts[threadIdx.x + stride],
+                          means[threadIdx.x + stride],
+                          m2s[threadIdx.x + stride]);
+            counts[threadIdx.x] = ca;
+            means[threadIdx.x] = ma;
+            m2s[threadIdx.x] = va;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const int record = block;
+        partials[record * 3 + 0] = means[0];
+        partials[record * 3 + 1] = m2s[0];
+        partials[record * 3 + 2] = static_cast<float>(counts[0]);
+    }
+}
+
+__global__ void normalize_and_write_kernel(
+    const float* conv,
+    const float* bias,
+    const float* scale,
+    const float* gamma,
+    const float* beta,
+    const float* partials,
+    float* output,
+    int batch,
+    int channels,
+    int spatial,
+    int channels_per_group,
+    int groups,
+    int group_elements,
+    int tiles_per_group) {
+    const int block = blockIdx.x;
+    const int tile = block % tiles_per_group;
+    const int sample_group = block / tiles_per_group;
+    const int n = sample_group / groups;
+    const int g = sample_group - n * groups;
+
+    __shared__ int counts[THREADS];
+    __shared__ float means[THREADS];
+    __shared__ float m2s[THREADS];
+
+    int count = 0;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    for (int p = threadIdx.x; p < tiles_per_group; p += blockDim.x) {
+        const int record = sample_group * tiles_per_group + p;
+        const int partial_count = static_cast<int>(partials[record * 3 + 2]);
+        welford_merge(count, mean, m2,
+                      partial_count,
+                      partials[record * 3 + 0],
+                      partials[record * 3 + 1]);
+    }
+
+    counts[threadIdx.x] = count;
+    means[threadIdx.x] = mean;
+    m2s[threadIdx.x] = m2;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            int ca = counts[threadIdx.x];
+            float ma = means[threadIdx.x];
+            float va = m2s[threadIdx.x];
+            welford_merge(ca, ma, va,
+                          counts[threadIdx.x + stride],
+                          means[threadIdx.x + stride],
+                          m2s[threadIdx.x + stride]);
+            counts[threadIdx.x] = ca;
+            means[threadIdx.x] = ma;
+            m2s[threadIdx.x] = va;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const float variance = m2s[0] / static_cast<float>(counts[0]);
+        means[0] = means[0];
+        m2s[0] = rsqrtf(fmaxf(variance, 0.0f) + 1.0e-5f);
+    }
+    __syncthreads();
+
+    const int tile_start = tile * TILE_SIZE;
+    const int valid = min(TILE_SIZE, group_elements - tile_start);
+    for (int q = threadIdx.x; q < valid; q += blockDim.x) {
+        const int group_offset = tile_start + q;
+        const int local_channel = group_offset / spatial;
+        const int channel = g * channels_per_group + local_channel;
+        const int output_offset =
+            (n * channels + channel) * spatial + group_offset % spatial;
+
+        const float z = transformed_value(
+            conv, bias, scale, n, g, group_offset,
+            channels, channels_per_group, spatial);
+        output[output_offset] =
+            (z - means[0]) * m2s[0] * gamma[channel] + beta[channel];
+    }
+}
+
+}  // namespace
+
+torch::Tensor fused_post(
+    torch::Tensor conv,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor gamma,
+    torch::Tensor beta,
+    int64_t groups) {
+    TORCH_CHECK(conv.is_cuda(), "conv must be a CUDA tensor");
+    TORCH_CHECK(conv.scalar_type() == torch::kFloat32, "conv must be FP32");
+    TORCH_CHECK(conv.dim() == 4, "conv must have shape [N, C, H, W]");
+    TORCH_CHECK(conv.is_contiguous(), "conv must be contiguous");
+
+    const int batch = static_cast<int>(conv.size(0));
+    const int channels = static_cast<int>(conv.size(1));
+    const int height = static_cast<int>(conv.size(2));
+    const int width = static_cast<int>(conv.size(3));
+    const int spatial = height * width;
+    const int group_count = static_cast<int>(groups);
+    TORCH_CHECK(group_count > 0 && channels % group_count == 0,
+                "channels must be divisible by groups");
+
+    const int channels_per_group = channels / group_count;
+    const int group_elements = channels_per_group * spatial;
+    const int tiles_per_group = (group_elements + 8192 - 1) / 8192;
+    const int total_blocks = batch * group_count * tiles_per_group;
+
+    auto output = torch::empty_like(conv);
+    auto partials = torch::empty(
+        {total_blocks * 3}, conv.options());
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    transform_and_partial_stats_kernel<<<total_blocks, 256, 0, stream>>>(
+        conv.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        batch,
+        channels,
+        spatial,
+        channels_per_group,
+        group_count,
+        group_elements,
+        tiles_per_group);
+
+    normalize_and_write_kernel<<<total_blocks, 256, 0, stream>>>(
+        conv.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        gamma.data_ptr<float>(),
+        beta.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        output.data_ptr<float>(),
+        batch,
+        channels,
+        spatial,
+        channels_per_group,
+        group_count,
+        group_elements,
+        tiles_per_group);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
+"""
+
+_fused_post_extension = load_inline(
+    name="fused_conv_post_groupnorm",
+    cpp_sources=_cpp_source,
+    cuda_sources=_cuda_source,
+    functions=["fused_post"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by fused bias, scale, sigmoid, and group normalization.
+    """
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+        self.num_groups = num_groups
+
+    def forward(self, x):
+        conv_output = self.conv(x)
+        return _fused_post_extension.fused_post(
+            conv_output,
+            self.bias,
+            self.scale,
+            self.group_norm.weight,
+            self.group_norm.bias,
+            self.num_groups,
+        )
+''',
+score=10.7,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 10.57 ms):', 'GPU kernels: _5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1 5.59 ms (53%); (anonymous namespace)::normalize_and_write_kernel(float const*, float const*, float const*, float const*, f... 1.85 ms (18%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 1.58 ms (15%); (anonymous namespace)::transform_and_partial_stats_kernel(float const*, float const*, float const*, float*,... 1.54 ms (15%); void cudnn::winograd::generateWinogradTilesKernel<0, float, float>(cudnn::winograd::GenerateWinogradTilesPa... 0.00 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 5.59 ms (53%); aten::add_ 1.58 ms (15%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", '_5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1: 5.58 ms, DRAM 35% of peak, SM 22%, occupancy 24%, tensor pipe 0%, L1 hit 30%, L2 hit 70%, 126 registers/thread', '<unnamed>::normalize_and_write_kernel(const float *, const float *, const float *, cons...: 1.86 ms, DRAM 73% of peak, SM 56%, occupancy 97%, tensor pipe 3%, L1 hit 43%, L2 hit 63%, 28 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread', '<unnamed>::transform_and_partial_stats_kernel(const float *, const float *, const float...: 1.53 ms, DRAM 45% of peak, SM 72%, occupancy 99%, tensor pipe 2%, L1 hit 36%, L2 hit 25%, 25 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''The `aten::add_` kernel is likely applying `nn.Conv2d`’s bias as a separate operation after cuDNN convolution. The selected optimization is to compute the convolution without that bias, then add it inside the existing CUDA post-processing kernel. This removes the separate PyTorch bias-add pass while preserving the original order of operations. The other kernels and their tiling remain unchanged.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_source = r"""
+torch::Tensor fused_post(
+    torch::Tensor conv,
+    torch::Tensor conv_bias,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor gamma,
+    torch::Tensor beta,
+    int64_t groups);
+"""
+
+_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+
+namespace {
+
+constexpr int THREADS = 256;
+constexpr int TILE_SIZE = 8192;
+
+__device__ __forceinline__ void welford_add(
+    int& count, float& mean, float& m2, float value) {
+    ++count;
+    const float delta = value - mean;
+    mean += delta / static_cast<float>(count);
+    const float delta2 = value - mean;
+    m2 += delta * delta2;
+}
+
+__device__ __forceinline__ void welford_merge(
+    int& count_a, float& mean_a, float& m2_a,
+    int count_b, float mean_b, float m2_b) {
+    if (count_b == 0) return;
+    if (count_a == 0) {
+        count_a = count_b;
+        mean_a = mean_b;
+        m2_a = m2_b;
+        return;
+    }
+
+    const int total = count_a + count_b;
+    const float delta = mean_b - mean_a;
+    m2_a += m2_b + delta * delta *
+            (static_cast<float>(count_a) * static_cast<float>(count_b) /
+             static_cast<float>(total));
+    mean_a += delta * (static_cast<float>(count_b) /
+                       static_cast<float>(total));
+    count_a = total;
+}
+
+__device__ __forceinline__ float transformed_value(
+    const float* conv,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    int n, int g, int group_offset,
+    int channels, int channels_per_group, int spatial) {
+    const int local_channel = group_offset / spatial;
+    const int pixel = group_offset - local_channel * spatial;
+    const int channel = g * channels_per_group + local_channel;
+    const int offset = (n * channels + channel) * spatial + pixel;
+
+    // Fuse the Conv2d bias addition and the post-convolution bias addition.
+    const float v =
+        (conv[offset] + conv_bias[channel] + bias[channel]) * scale[channel];
+    return 1.0f / (1.0f + expf(-v));
+}
+
+__global__ void transform_and_partial_stats_kernel(
+    const float* conv,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    float* partials,
+    int batch,
+    int channels,
+    int spatial,
+    int channels_per_group,
+    int groups,
+    int group_elements,
+    int tiles_per_group) {
+    const int block = blockIdx.x;
+    const int tile = block % tiles_per_group;
+    const int sample_group = block / tiles_per_group;
+    const int n = sample_group / groups;
+    const int g = sample_group - n * groups;
+
+    const int tile_start = tile * TILE_SIZE;
+    const int valid = min(TILE_SIZE, group_elements - tile_start);
+
+    int count = 0;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    for (int q = threadIdx.x; q < valid; q += blockDim.x) {
+        const int group_offset = tile_start + q;
+        const float z = transformed_value(
+            conv, conv_bias, bias, scale, n, g, group_offset,
+            channels, channels_per_group, spatial);
+        welford_add(count, mean, m2, z);
+    }
+
+    __shared__ int counts[THREADS];
+    __shared__ float means[THREADS];
+    __shared__ float m2s[THREADS];
+
+    counts[threadIdx.x] = count;
+    means[threadIdx.x] = mean;
+    m2s[threadIdx.x] = m2;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            int ca = counts[threadIdx.x];
+            float ma = means[threadIdx.x];
+            float va = m2s[threadIdx.x];
+            welford_merge(ca, ma, va,
+                          counts[threadIdx.x + stride],
+                          means[threadIdx.x + stride],
+                          m2s[threadIdx.x + stride]);
+            counts[threadIdx.x] = ca;
+            means[threadIdx.x] = ma;
+            m2s[threadIdx.x] = va;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const int record = block;
+        partials[record * 3 + 0] = means[0];
+        partials[record * 3 + 1] = m2s[0];
+        partials[record * 3 + 2] = static_cast<float>(counts[0]);
+    }
+}
+
+__global__ void normalize_and_write_kernel(
+    const float* conv,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    const float* gamma,
+    const float* beta,
+    const float* partials,
+    float* output,
+    int batch,
+    int channels,
+    int spatial,
+    int channels_per_group,
+    int groups,
+    int group_elements,
+    int tiles_per_group) {
+    const int block = blockIdx.x;
+    const int tile = block % tiles_per_group;
+    const int sample_group = block / tiles_per_group;
+    const int n = sample_group / groups;
+    const int g = sample_group - n * groups;
+
+    __shared__ int counts[THREADS];
+    __shared__ float means[THREADS];
+    __shared__ float m2s[THREADS];
+
+    int count = 0;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    for (int p = threadIdx.x; p < tiles_per_group; p += blockDim.x) {
+        const int record = sample_group * tiles_per_group + p;
+        const int partial_count = static_cast<int>(partials[record * 3 + 2]);
+        welford_merge(count, mean, m2,
+                      partial_count,
+                      partials[record * 3 + 0],
+                      partials[record * 3 + 1]);
+    }
+
+    counts[threadIdx.x] = count;
+    means[threadIdx.x] = mean;
+    m2s[threadIdx.x] = m2;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            int ca = counts[threadIdx.x];
+            float ma = means[threadIdx.x];
+            float va = m2s[threadIdx.x];
+            welford_merge(ca, ma, va,
+                          counts[threadIdx.x + stride],
+                          means[threadIdx.x + stride],
+                          m2s[threadIdx.x + stride]);
+            counts[threadIdx.x] = ca;
+            means[threadIdx.x] = ma;
+            m2s[threadIdx.x] = va;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const float variance = m2s[0] / static_cast<float>(counts[0]);
+        m2s[0] = rsqrtf(fmaxf(variance, 0.0f) + 1.0e-5f);
+    }
+    __syncthreads();
+
+    const int tile_start = tile * TILE_SIZE;
+    const int valid = min(TILE_SIZE, group_elements - tile_start);
+    for (int q = threadIdx.x; q < valid; q += blockDim.x) {
+        const int group_offset = tile_start + q;
+        const int local_channel = group_offset / spatial;
+        const int channel = g * channels_per_group + local_channel;
+        const int output_offset =
+            (n * channels + channel) * spatial + group_offset % spatial;
+
+        const float z = transformed_value(
+            conv, conv_bias, bias, scale, n, g, group_offset,
+            channels, channels_per_group, spatial);
+        output[output_offset] =
+            (z - means[0]) * m2s[0] * gamma[channel] + beta[channel];
+    }
+}
+
+}  // namespace
+
+torch::Tensor fused_post(
+    torch::Tensor conv,
+    torch::Tensor conv_bias,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor gamma,
+    torch::Tensor beta,
+    int64_t groups) {
+    TORCH_CHECK(conv.is_cuda(), "conv must be a CUDA tensor");
+    TORCH_CHECK(conv.scalar_type() == torch::kFloat32, "conv must be FP32");
+    TORCH_CHECK(conv.dim() == 4, "conv must have shape [N, C, H, W]");
+    TORCH_CHECK(conv.is_contiguous(), "conv must be contiguous");
+
+    const int batch = static_cast<int>(conv.size(0));
+    const int channels = static_cast<int>(conv.size(1));
+    const int height = static_cast<int>(conv.size(2));
+    const int width = static_cast<int>(conv.size(3));
+    const int spatial = height * width;
+    const int group_count = static_cast<int>(groups);
+    TORCH_CHECK(group_count > 0 && channels % group_count == 0,
+                "channels must be divisible by groups");
+
+    const int channels_per_group = channels / group_count;
+    const int group_elements = channels_per_group * spatial;
+    const int tiles_per_group = (group_elements + TILE_SIZE - 1) / TILE_SIZE;
+    const int total_blocks = batch * group_count * tiles_per_group;
+
+    auto output = torch::empty_like(conv);
+    auto partials = torch::empty({total_blocks * 3}, conv.options());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    transform_and_partial_stats_kernel<<<total_blocks, THREADS, 0, stream>>>(
+        conv.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        batch,
+        channels,
+        spatial,
+        channels_per_group,
+        group_count,
+        group_elements,
+        tiles_per_group);
+
+    normalize_and_write_kernel<<<total_blocks, THREADS, 0, stream>>>(
+        conv.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        gamma.data_ptr<float>(),
+        beta.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        output.data_ptr<float>(),
+        batch,
+        channels,
+        spatial,
+        channels_per_group,
+        group_count,
+        group_elements,
+        tiles_per_group);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
+"""
+
+_fused_post_extension = load_inline(
+    name="fused_conv_post_groupnorm_with_conv_bias",
+    cpp_sources=_cpp_source,
+    cuda_sources=_cuda_source,
+    functions=["fused_post"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by fused bias, scale, sigmoid, and group normalization.
+    """
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+        self.num_groups = num_groups
+
+    def forward(self, x):
+        # Leave the Conv2d bias for the fused CUDA post-processing kernels.
+        conv_output = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _fused_post_extension.fused_post(
+            conv_output,
+            self.conv.bias,
+            self.bias,
+            self.scale,
+            self.group_norm.weight,
+            self.group_norm.bias,
+            self.num_groups,
+        )
+```''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_source = r"""
+torch::Tensor fused_post(
+    torch::Tensor conv,
+    torch::Tensor conv_bias,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor gamma,
+    torch::Tensor beta,
+    int64_t groups);
+"""
+
+_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+
+namespace {
+
+constexpr int THREADS = 256;
+constexpr int TILE_SIZE = 8192;
+
+__device__ __forceinline__ void welford_add(
+    int& count, float& mean, float& m2, float value) {
+    ++count;
+    const float delta = value - mean;
+    mean += delta / static_cast<float>(count);
+    const float delta2 = value - mean;
+    m2 += delta * delta2;
+}
+
+__device__ __forceinline__ void welford_merge(
+    int& count_a, float& mean_a, float& m2_a,
+    int count_b, float mean_b, float m2_b) {
+    if (count_b == 0) return;
+    if (count_a == 0) {
+        count_a = count_b;
+        mean_a = mean_b;
+        m2_a = m2_b;
+        return;
+    }
+
+    const int total = count_a + count_b;
+    const float delta = mean_b - mean_a;
+    m2_a += m2_b + delta * delta *
+            (static_cast<float>(count_a) * static_cast<float>(count_b) /
+             static_cast<float>(total));
+    mean_a += delta * (static_cast<float>(count_b) /
+                       static_cast<float>(total));
+    count_a = total;
+}
+
+__device__ __forceinline__ float transformed_value(
+    const float* conv,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    int n, int g, int group_offset,
+    int channels, int channels_per_group, int spatial) {
+    const int local_channel = group_offset / spatial;
+    const int pixel = group_offset - local_channel * spatial;
+    const int channel = g * channels_per_group + local_channel;
+    const int offset = (n * channels + channel) * spatial + pixel;
+
+    // Apply Conv2d bias and the following per-channel bias in the
+    // same order as the original operations.
+    const float v = (conv[offset] + conv_bias[channel] + bias[channel])
+                    * scale[channel];
+    return 1.0f / (1.0f + expf(-v));
+}
+
+__global__ void transform_and_partial_stats_kernel(
+    const float* conv,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    float* partials,
+    int batch,
+    int channels,
+    int spatial,
+    int channels_per_group,
+    int groups,
+    int group_elements,
+    int tiles_per_group) {
+    const int block = blockIdx.x;
+    const int tile = block % tiles_per_group;
+    const int sample_group = block / tiles_per_group;
+    const int n = sample_group / groups;
+    const int g = sample_group - n * groups;
+
+    const int tile_start = tile * TILE_SIZE;
+    const int valid = min(TILE_SIZE, group_elements - tile_start);
+
+    int count = 0;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    for (int q = threadIdx.x; q < valid; q += blockDim.x) {
+        const int group_offset = tile_start + q;
+        const float z = transformed_value(
+            conv, conv_bias, bias, scale, n, g, group_offset,
+            channels, channels_per_group, spatial);
+        welford_add(count, mean, m2, z);
+    }
+
+    __shared__ int counts[THREADS];
+    __shared__ float means[THREADS];
+    __shared__ float m2s[THREADS];
+
+    counts[threadIdx.x] = count;
+    means[threadIdx.x] = mean;
+    m2s[threadIdx.x] = m2;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            int ca = counts[threadIdx.x];
+            float ma = means[threadIdx.x];
+            float va = m2s[threadIdx.x];
+            welford_merge(ca, ma, va,
+                          counts[threadIdx.x + stride],
+                          means[threadIdx.x + stride],
+                          m2s[threadIdx.x + stride]);
+            counts[threadIdx.x] = ca;
+            means[threadIdx.x] = ma;
+            m2s[threadIdx.x] = va;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const int record = block;
+        partials[record * 3 + 0] = means[0];
+        partials[record * 3 + 1] = m2s[0];
+        partials[record * 3 + 2] = static_cast<float>(counts[0]);
+    }
+}
+
+__global__ void normalize_and_write_kernel(
+    const float* conv,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    const float* gamma,
+    const float* beta,
+    const float* partials,
+    float* output,
+    int batch,
+    int channels,
+    int spatial,
+    int channels_per_group,
+    int groups,
+    int group_elements,
+    int tiles_per_group) {
+    const int block = blockIdx.x;
+    const int tile = block % tiles_per_group;
+    const int sample_group = block / tiles_per_group;
+    const int n = sample_group / groups;
+    const int g = sample_group - n * groups;
+
+    __shared__ int counts[THREADS];
+    __shared__ float means[THREADS];
+    __shared__ float m2s[THREADS];
+
+    int count = 0;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    for (int p = threadIdx.x; p < tiles_per_group; p += blockDim.x) {
+        const int record = sample_group * tiles_per_group + p;
+        const int partial_count =
+            static_cast<int>(partials[record * 3 + 2]);
+        welford_merge(count, mean, m2,
+                      partial_count,
+                      partials[record * 3 + 0],
+                      partials[record * 3 + 1]);
+    }
+
+    counts[threadIdx.x] = count;
+    means[threadIdx.x] = mean;
+    m2s[threadIdx.x] = m2;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            int ca = counts[threadIdx.x];
+            float ma = means[threadIdx.x];
+            float va = m2s[threadIdx.x];
+            welford_merge(ca, ma, va,
+                          counts[threadIdx.x + stride],
+                          means[threadIdx.x + stride],
+                          m2s[threadIdx.x + stride]);
+            counts[threadIdx.x] = ca;
+            means[threadIdx.x] = ma;
+            m2s[threadIdx.x] = va;
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const float variance = m2s[0] / static_cast<float>(counts[0]);
+        m2s[0] = rsqrtf(fmaxf(variance, 0.0f) + 1.0e-5f);
+    }
+    __syncthreads();
+
+    const int tile_start = tile * TILE_SIZE;
+    const int valid = min(TILE_SIZE, group_elements - tile_start);
+    for (int q = threadIdx.x; q < valid; q += blockDim.x) {
+        const int group_offset = tile_start + q;
+        const int local_channel = group_offset / spatial;
+        const int channel = g * channels_per_group + local_channel;
+        const int output_offset =
+            (n * channels + channel) * spatial + group_offset % spatial;
+
+        const float z = transformed_value(
+            conv, conv_bias, bias, scale, n, g, group_offset,
+            channels, channels_per_group, spatial);
+        output[output_offset] =
+            (z - means[0]) * m2s[0] * gamma[channel] + beta[channel];
+    }
+}
+
+}  // namespace
+
+torch::Tensor fused_post(
+    torch::Tensor conv,
+    torch::Tensor conv_bias,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor gamma,
+    torch::Tensor beta,
+    int64_t groups) {
+    TORCH_CHECK(conv.is_cuda(), "conv must be a CUDA tensor");
+    TORCH_CHECK(conv.scalar_type() == torch::kFloat32, "conv must be FP32");
+    TORCH_CHECK(conv.dim() == 4, "conv must have shape [N, C, H, W]");
+    TORCH_CHECK(conv.is_contiguous(), "conv must be contiguous");
+
+    const int batch = static_cast<int>(conv.size(0));
+    const int channels = static_cast<int>(conv.size(1));
+    const int height = static_cast<int>(conv.size(2));
+    const int width = static_cast<int>(conv.size(3));
+    const int spatial = height * width;
+    const int group_count = static_cast<int>(groups);
+    TORCH_CHECK(group_count > 0 && channels % group_count == 0,
+                "channels must be divisible by groups");
+
+    const int channels_per_group = channels / group_count;
+    const int group_elements = channels_per_group * spatial;
+    const int tiles_per_group =
+        (group_elements + TILE_SIZE - 1) / TILE_SIZE;
+    const int total_blocks = batch * group_count * tiles_per_group;
+
+    auto output = torch::empty_like(conv);
+    auto partials = torch::empty({total_blocks * 3}, conv.options());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    transform_and_partial_stats_kernel<<<total_blocks, THREADS, 0, stream>>>(
+        conv.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        batch,
+        channels,
+        spatial,
+        channels_per_group,
+        group_count,
+        group_elements,
+        tiles_per_group);
+
+    normalize_and_write_kernel<<<total_blocks, THREADS, 0, stream>>>(
+        conv.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        gamma.data_ptr<float>(),
+        beta.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        output.data_ptr<float>(),
+        batch,
+        channels,
+        spatial,
+        channels_per_group,
+        group_count,
+        group_elements,
+        tiles_per_group);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
+"""
+
+_fused_post_extension = load_inline(
+    name="fused_conv_post_groupnorm_with_conv_bias",
+    cpp_sources=_cpp_source,
+    cuda_sources=_cuda_source,
+    functions=["fused_post"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by fused bias, scale, sigmoid, and group normalization.
+    """
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+        self.num_groups = num_groups
+
+    def forward(self, x):
+        # Compute the convolution without its bias so that the bias can be
+        # applied in the fused post-processing kernels.
+        conv_output = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _fused_post_extension.fused_post(
+            conv_output,
+            self.conv.bias,
+            self.bias,
+            self.scale,
+            self.group_norm.weight,
+            self.group_norm.bias,
+            self.num_groups,
+        )
+''',
+score=9.26,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 13.25 ms):', 'GPU kernels: _5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1 7.31 ms (55%); (anonymous namespace)::normalize_and_write_kernel(float const*, float const*, float const*, float const*, f... 3.02 ms (23%); (anonymous namespace)::transform_and_partial_stats_kernel(float const*, float const*, float const*, float c... 2.91 ms (22%); void cudnn::winograd::generateWinogradTilesKernel<0, float, float>(cudnn::winograd::GenerateWinogradTilesPa... 0.01 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 7.32 ms (55%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", '_5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1: 5.60 ms, DRAM 35% of peak, SM 22%, occupancy 24%, tensor pipe 0%, L1 hit 30%, L2 hit 71%, 126 registers/thread', '<unnamed>::normalize_and_write_kernel(const float *, const float *, const float *, cons...: 1.88 ms, DRAM 72% of peak, SM 58%, occupancy 97%, tensor pipe 3%, L1 hit 47%, L2 hit 62%, 28 registers/thread', '<unnamed>::transform_and_partial_stats_kernel(const float *, const float *, const float...: 1.59 ms, DRAM 43% of peak, SM 72%, occupancy 99%, tensor pipe 2%, L1 hit 45%, L2 hit 25%, 25 registers/thread', 'void cudnn::generateWinogradTilesKernel<0, float, float>(cudnn::GenerateWinogradTilesPa...: 0.00 ms, DRAM 0% of peak, SM 0%, occupancy 6%, tensor pipe 0%, L1 hit 23%, L2 hit 130%, 32 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)

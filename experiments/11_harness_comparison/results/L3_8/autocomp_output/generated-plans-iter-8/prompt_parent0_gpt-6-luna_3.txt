@@ -1,0 +1,191 @@
+
+The original unoptimized code was:
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor add_relu_cuda(torch::Tensor a, torch::Tensor b);
+
+torch::Tensor add_relu(torch::Tensor a, torch::Tensor b) {
+    return add_relu_cuda(a, b);
+}
+"""
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+
+__global__ void add_relu_kernel(
+    const float* a,
+    const float* b,
+    float* out,
+    int64_t n
+) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float value = a[i] + b[i];
+        out[i] = (value < 0.0f) ? 0.0f : value;
+    }
+}
+
+torch::Tensor add_relu_cuda(torch::Tensor a, torch::Tensor b) {
+    TORCH_CHECK(a.is_cuda() && b.is_cuda(), "add_relu expects CUDA tensors");
+    TORCH_CHECK(a.sizes() == b.sizes(), "input shapes must match");
+    TORCH_CHECK(a.device() == b.device(), "inputs must be on the same device");
+    TORCH_CHECK(
+        a.scalar_type() == at::kFloat && b.scalar_type() == at::kFloat,
+        "add_relu expects float32 tensors"
+    );
+
+    if (!a.is_contiguous()) {
+        a = a.contiguous();
+    }
+    if (!b.is_contiguous()) {
+        b = b.contiguous();
+    }
+
+    auto out = torch::empty(a.sizes(), a.options());
+    const int64_t n = a.numel();
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((n + threads - 1) / threads);
+
+    if (blocks > 0) {
+        auto stream = at::cuda::getCurrentCUDAStream(a.get_device());
+        add_relu_kernel<<<blocks, threads, 0, stream>>>(
+            a.data_ptr<float>(),
+            b.data_ptr<float>(),
+            out.data_ptr<float>(),
+            n
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    return out;
+}
+"""
+
+_ADD_RELU_EXT = None
+
+
+def _get_add_relu_extension():
+    global _ADD_RELU_EXT
+    if _ADD_RELU_EXT is None:
+        _ADD_RELU_EXT = load_inline(
+            name="model_new_add_relu_cuda",
+            cpp_sources=_CPP_SOURCE,
+            cuda_sources=_CUDA_SOURCE,
+            functions=["add_relu"],
+            extra_cflags=["-O3"],
+            extra_cuda_cflags=["-O3"],
+            verbose=False,
+        )
+    return _ADD_RELU_EXT
+
+
+class _AddRelu(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b, add_relu_op):
+        out = add_relu_op(a, b)
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (out,) = ctx.saved_tensors
+        grad = grad_out * (out > 0).to(dtype=grad_out.dtype)
+        return grad, grad, None
+
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=3,
+            stride=stride,
+            padding=1,
+            bias=False,
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(
+            out_channels,
+            out_channels,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            bias=False,
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.downsample = nn.Sequential(
+            nn.Conv2d(
+                in_channels,
+                out_channels * self.expansion,
+                kernel_size=1,
+                stride=stride,
+                bias=False,
+            ),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+        self._add_relu_op = _get_add_relu_extension().add_relu
+
+    def forward(self, x):
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        identity = self.downsample(x)
+        return _AddRelu.apply(out, identity, self._add_relu_op)
+
+The latency of this code was 3.23 ms (21.3x T_SOL).
+Profile of this code (torch.profiler, GPU time per forward call, total 4.42 ms):
+GPU kernels: void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, true, 1, true>(cudnnTensorStruct, float const... 2.44 ms (55%); sm80_xmma_fprop_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nchw_tilesize256x64x32_stage3_warpsize4x... 0.77 ms (17%); _5x_cudnn_ampere_scudnn_128x32_relu_small_nn_v1 0.47 ms (10%); add_relu_kernel(float const*, float const*, float*, long) 0.31 ms (7%); void cudnn::engines_precompiled::nchwToNhwcKernel<float, float, float, false, true, (cudnnKernelDataType_t)... 0.23 ms (5%); void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::launch_clamp_scalar(at... 0.19 ms (4%)
+PyTorch operators (self GPU time): aten::cudnn_batch_norm 2.44 ms (55%); aten::cudnn_convolution 1.47 ms (33%); _AddRelu 0.31 ms (7%); aten::clamp_min_ 0.19 ms (4%); aten::add_ 0.01 ms (0%)
+Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):
+void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.53 ms, DRAM 45% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread
+void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.53 ms, DRAM 45% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread
+void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.53 ms, DRAM 45% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread
+sm80_xmma_fprop_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nchw_tilesize256x64x...: 0.44 ms, DRAM 36% of peak, SM 56%, occupancy 12%, tensor pipe 59%, L1 hit 0%, L2 hit 89%, 193 registers/thread
+
+Hardware facts (measured on this run's GPU): NVIDIA A100-PCIE-40GB, DRAM bandwidth 1378 GB/s, dense matmul rates FP32 18 / TF32 129 / FP16 256 TFLOP/s.
+This problem: 38.9 GFLOP of matmul/convolution work and 135 MB that must cross DRAM at least once, so no kernel can be faster than T_SOL = 0.15 ms (speed of light; the problem is compute-bound at that limit). Latencies above are also given as multiples of T_SOL: aim at the largest gap.
+Please carefully review the program to identify any inefficiencies. 
+Speedup can be increased by using the following optimizations:
+<optimizations>: 
+1. Use compilation flags like -O3 and --use_fast_math when compiling CUDA code
+2. Use registers efficiently; avoid register spilling
+3. Use multiple CUDA streams to overlap computation and data movement
+4. Maximize occupancy without excessive register usage
+5. Use Tensor Cores (e.g. wmma APIs) for mixed precision acceleration (FP16, TF32, INT8)
+6. Overlap computation and data transfer using CUDA streams and asynchronous copies
+7. Use pinned (page-locked) host memory for faster host-device transfers
+8. Use Tensor core GEMMs for GEMM-like operations
+9. Ensure data is stored in contiguous memory blocks
+10. Arrange data access patterns to maximize memory bandwidth and minimize latency through techniques like shared memory usage, coalesced global memory access, and memory padding
+11. Pipeline operations to better overlap computation and data movement
+12. Call torch:: functions from C++ rather than from Python
+
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Come up with a plan to apply exactly one of the <optimizations> to address the inefficiencies of the above code and reduce its execution time. The plan should be specific to this code and explain how to change it.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Limit the scope of the plan to the selected optimization.
+
+End the plan with exactly one line of the form `Prediction: <the kernel or op that gets faster>: <X> ms -> <Y> ms; total <A> ms -> <B> ms; because <the bottleneck this removes>`, using the profile and hardware facts above for the numbers.
+Remember that this is phase 8 out of 8 optimization phases.

@@ -1,0 +1,324 @@
+
+The original unoptimized code was:
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_layer_norm_cpp = r"""
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    double eps);
+"""
+
+_layer_norm_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+
+constexpr int kTileSize = 32768;
+constexpr int kBlockSize = 256;
+
+__device__ __forceinline__ void merge_welford(
+    float& mean_a, float& m2_a, int& count_a,
+    float mean_b, float m2_b, int count_b) {
+    if (count_b == 0) return;
+    if (count_a == 0) {
+        mean_a = mean_b;
+        m2_a = m2_b;
+        count_a = count_b;
+        return;
+    }
+
+    const int total = count_a + count_b;
+    const float delta = mean_b - mean_a;
+    m2_a += m2_b + delta * delta *
+        ((float)count_a * (float)count_b / (float)total);
+    mean_a += delta * ((float)count_b / (float)total);
+    count_a = total;
+}
+
+__global__ void partial_stats_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ partial_mean,
+    float* __restrict__ partial_m2,
+    int n,
+    int n_tiles) {
+    const int row_tile = blockIdx.x;
+    const int row = row_tile / n_tiles;
+    const int tile = row_tile - row * n_tiles;
+    const int tile_start = tile * kTileSize;
+    const int remaining = n - tile_start;
+    const int tile_len = remaining < kTileSize ? remaining : kTileSize;
+    const int base = row * n + tile_start;
+    const int tid = threadIdx.x;
+
+    // Center around an input value so the sum-of-squares calculation is
+    // performed on small differences rather than large global moments.
+    const float anchor = x[base];
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+
+    if ((base & 3) == 0) {
+        const int vec_count = tile_len / 4;
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+
+        for (int v = tid; v < vec_count; v += blockDim.x) {
+            const float4 a = x4[v];
+            const float d0 = a.x - anchor;
+            const float d1 = a.y - anchor;
+            const float d2 = a.z - anchor;
+            const float d3 = a.w - anchor;
+            s0 += d0;
+            s1 += d1;
+            s2 += d2;
+            s3 += d3;
+            q0 += d0 * d0;
+            q1 += d1 * d1;
+            q2 += d2 * d2;
+            q3 += d3 * d3;
+        }
+
+        for (int i = vec_count * 4 + tid; i < tile_len; i += blockDim.x) {
+            const float d = x[base + i] - anchor;
+            s0 += d;
+            q0 += d * d;
+        }
+    } else {
+        for (int i = tid; i < tile_len; i += blockDim.x) {
+            const float d = x[base + i] - anchor;
+            s0 += d;
+            q0 += d * d;
+        }
+    }
+
+    __shared__ float shared_sum[kBlockSize];
+    __shared__ float shared_sq[kBlockSize];
+
+    shared_sum[tid] = (s0 + s1) + (s2 + s3);
+    shared_sq[tid] = (q0 + q1) + (q2 + q3);
+    __syncthreads();
+
+    for (int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            shared_sum[tid] += shared_sum[tid + stride];
+            shared_sq[tid] += shared_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const float sum = shared_sum[0];
+        const float mean_delta = sum / (float)tile_len;
+        const float m2 = fmaxf(shared_sq[0] - sum * mean_delta, 0.0f);
+        const int stats_index = row * n_tiles + tile;
+        partial_mean[stats_index] = anchor + mean_delta;
+        partial_m2[stats_index] = m2;
+    }
+}
+
+__global__ void normalize_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const float* __restrict__ partial_mean,
+    const float* __restrict__ partial_m2,
+    float* __restrict__ output,
+    int n,
+    int n_tiles,
+    float eps) {
+    const int row_tile = blockIdx.x;
+    const int row = row_tile / n_tiles;
+    const int tile = row_tile - row * n_tiles;
+    const int tid = threadIdx.x;
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    int count = 0;
+
+    for (int p = tid; p < n_tiles; p += blockDim.x) {
+        const int start = p * kTileSize;
+        const int remaining = n - start;
+        const int tile_count = remaining < kTileSize ? remaining : kTileSize;
+        const int stats_index = row * n_tiles + p;
+        merge_welford(
+            mean, m2, count,
+            partial_mean[stats_index], partial_m2[stats_index], tile_count);
+    }
+
+    __shared__ float shared_mean[kBlockSize];
+    __shared__ float shared_m2[kBlockSize];
+    __shared__ int shared_count[kBlockSize];
+
+    shared_mean[tid] = mean;
+    shared_m2[tid] = m2;
+    shared_count[tid] = count;
+    __syncthreads();
+
+    for (int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            merge_welford(
+                shared_mean[tid], shared_m2[tid], shared_count[tid],
+                shared_mean[tid + stride], shared_m2[tid + stride],
+                shared_count[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    const float inv_std = rsqrtf(shared_m2[0] / (float)n + eps);
+    const int tile_start = tile * kTileSize;
+    const int remaining = n - tile_start;
+    const int tile_len = remaining < kTileSize ? remaining : kTileSize;
+    const int base = row * n + tile_start;
+
+    if ((base & 3) == 0) {
+        const int vec_count = tile_len / 4;
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        const float4* w4 = reinterpret_cast<const float4*>(weight + tile_start);
+        const float4* b4 = reinterpret_cast<const float4*>(bias + tile_start);
+        float4* y4 = reinterpret_cast<float4*>(output + base);
+
+        for (int v = tid; v < vec_count; v += blockDim.x) {
+            const float4 a = x4[v];
+            const float4 w = w4[v];
+            const float4 b = b4[v];
+            float4 y;
+            y.x = (a.x - shared_mean[0]) * inv_std * w.x + b.x;
+            y.y = (a.y - shared_mean[0]) * inv_std * w.y + b.y;
+            y.z = (a.z - shared_mean[0]) * inv_std * w.z + b.z;
+            y.w = (a.w - shared_mean[0]) * inv_std * w.w + b.w;
+            y4[v] = y;
+        }
+
+        for (int i = vec_count * 4 + tid; i < tile_len; i += blockDim.x) {
+            const int param_index = tile_start + i;
+            const float normalized = (x[base + i] - shared_mean[0]) * inv_std;
+            output[base + i] =
+                normalized * weight[param_index] + bias[param_index];
+        }
+    } else {
+        for (int i = tid; i < tile_len; i += blockDim.x) {
+            const int param_index = tile_start + i;
+            const float normalized = (x[base + i] - shared_mean[0]) * inv_std;
+            output[base + i] =
+                normalized * weight[param_index] + bias[param_index];
+        }
+    }
+}
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    double eps) {
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int n = static_cast<int>(weight.numel());
+    const int rows = static_cast<int>(x.numel() / n);
+    const int n_tiles = (n + kTileSize - 1) / kTileSize;
+
+    auto output = torch::empty_like(x);
+    auto partial_mean = torch::empty({rows, n_tiles}, x.options());
+    auto partial_m2 = torch::empty({rows, n_tiles}, x.options());
+
+    const auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
+    const int grid_size = rows * n_tiles;
+
+    partial_stats_kernel<<<grid_size, kBlockSize, 0, stream>>>(
+        x.data_ptr<float>(),
+        partial_mean.data_ptr<float>(),
+        partial_m2.data_ptr<float>(),
+        n,
+        n_tiles);
+
+    normalize_kernel<<<grid_size, kBlockSize, 0, stream>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        partial_mean.data_ptr<float>(),
+        partial_m2.data_ptr<float>(),
+        output.data_ptr<float>(),
+        n,
+        n_tiles,
+        static_cast<float>(eps));
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
+"""
+
+_layer_norm_module = load_inline(
+    name="large_row_layer_norm_optimized",
+    cpp_sources=_layer_norm_cpp,
+    cuda_sources=_layer_norm_cuda,
+    functions=["layer_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, normalized_shape: tuple):
+        super().__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.contiguous()
+        weight = self.ln.weight.contiguous()
+        bias = self.ln.bias.contiguous()
+        return _layer_norm_module.layer_norm_cuda(
+            x, weight, bias, self.ln.eps
+        )
+
+The latency of this code was 0.811 ms (2.0x T_SOL).
+Profile of this code (torch.profiler, GPU time per forward call, total 0.80 ms):
+GPU kernels: normalize_kernel(float const*, float const*, float const*, float const*, float const*, float*, int, int, fl... 0.58 ms (73%); partial_stats_kernel(float const*, float*, float*, int, int) 0.21 ms (27%)
+Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):
+normalize_kernel(const float *, const float *, const float *, const float *, const floa...: 0.58 ms, DRAM 86% of peak, SM 5%, occupancy 102%, tensor pipe 0%, L1 hit 0%, L2 hit 59%, 31 registers/thread
+partial_stats_kernel(const float *, float *, float *, int, int): 0.19 ms, DRAM 91% of peak, SM 14%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 23%, 26 registers/thread
+
+Hardware facts (measured on this run's GPU): NVIDIA A100-PCIE-40GB, DRAM bandwidth 1378 GB/s, dense matmul rates FP32 18 / TF32 129 / FP16 256 TFLOP/s.
+This problem: 0.0 GFLOP of matmul/convolution work and 570 MB that must cross DRAM at least once, so no kernel can be faster than T_SOL = 0.41 ms (speed of light; the problem is memory-bound at that limit). Latencies above are also given as multiples of T_SOL: aim at the largest gap.
+Please carefully review the program to identify any inefficiencies. 
+Speedup can be increased by using the following optimizations:
+<optimizations>: 
+1. Convert an operation to optimized CUDA C++ code
+2. Cache redundantly computed data in shared memory
+3. Use pointers to global memory rather than copying to shared memory
+4. Avoid bank conflicts in shared memory
+5. Use registers efficiently; avoid register spilling
+6. Fuse kernels when possible to reduce kernel launch overhead
+7. Store more data and reduce at the end rather than using atomic operations
+8. Tile operations for optimal cache utilization
+9. Use __restrict__ to help compiler with pointer aliasing
+10. Use cuBLASLt for Tensor Core GEMM operations
+11. Leverage fused operations in cuDNN (e.g. convolution + bias + ReLU)
+12. Prune unneeded weights for sparse computation
+13. Vectorize operations by using wider data types
+14. Use Tensor core GEMMs for GEMM-like operations
+15. Convert convolution operations to Tensor core GEMMs
+16. Ensure data is stored in contiguous memory blocks
+17. Memory Coalescing: optimize CUDA kernel performance by ensuring threads in the same warp access contiguous memory locations
+18. Pre-allocate input and output tensors during graph initialization and reuse them
+19. Substitute operations with equivalent operations that are faster
+20. Minimize data movement
+21. Simplify operations where possible
+22. Classical compiler optimizations
+23. Any other optimizations that you think are relevant
+
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Come up with a plan to apply exactly one of the <optimizations> to address the inefficiencies of the above code and reduce its execution time. The plan should be specific to this code and explain how to change it.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Limit the scope of the plan to the selected optimization.
+
+End the plan with exactly one line of the form `Prediction: <the kernel or op that gets faster>: <X> ms -> <Y> ms; total <A> ms -> <B> ms; because <the bottleneck this removes>`, using the profile and hardware facts above for the numbers.
+Remember that this is phase 5 out of 8 optimization phases.

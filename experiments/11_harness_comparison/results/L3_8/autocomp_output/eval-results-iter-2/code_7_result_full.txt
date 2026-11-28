@@ -1,0 +1,1350 @@
+{'correct': False}
+Prev latency: 3.4
+New latency: N/A
+Plan: ### Plan
+
+Replace the three `BatchNorm2d` calls with one inline-CUDA batch-normalization implementation. For training mode, compute per-channel mean and variance using partial reductions followed by a channel reduction, then normalize in a CUDA output kernel. That output kernel also applies the following operation where applicable: ReLU after `bn1`, and residual addition plus ReLU after `bn2`. The downsample batch norm remains an unfused normalization output. Preserve batch-norm running-stat updates and inference behavior.
+
+This targets the largest profiled cost, batch normalization, without changing the convolution calls or their precision. The code below keeps the same module structure and provides the CUDA implementation in a single Python file.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_bn_cpp = r"""
+torch::Tensor batch_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    torch::Tensor running_mean,
+    torch::Tensor running_var,
+    torch::Tensor residual,
+    bool use_batch_stats,
+    bool update_running_stats,
+    bool apply_relu,
+    double momentum,
+    double eps);
+"""
+
+_bn_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+constexpr int kThreads = 256;
+constexpr int kChunk = 1024;
+
+__global__ void partial_stats_kernel(
+    const float* x,
+    double* partials,
+    int64_t m,
+    int chunks) {
+    const int c = blockIdx.x;
+    const int chunk = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    const int64_t start = static_cast<int64_t>(chunk) * kChunk;
+    const int64_t end = min(start + kChunk, m);
+    const int64_t base = static_cast<int64_t>(c) * m;
+
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    for (int64_t i = start + tid; i < end; i += blockDim.x) {
+        const double v = static_cast<double>(x[base + i]);
+        sum += v;
+        sum_sq += v * v;
+    }
+
+    __shared__ double sums[kThreads];
+    __shared__ double sums_sq[kThreads];
+    sums[tid] = sum;
+    sums_sq[tid] = sum_sq;
+    __syncthreads();
+
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const int64_t offset =
+            (static_cast<int64_t>(c) * chunks + chunk) * 2;
+        partials[offset] = sums[0];
+        partials[offset + 1] = sums_sq[0];
+    }
+}
+
+__global__ void finalize_stats_kernel(
+    const double* partials,
+    float* means,
+    float* inv_stds,
+    float* running_mean,
+    float* running_var,
+    int channels,
+    int chunks,
+    int64_t m,
+    float eps,
+    float momentum,
+    bool update_running_stats) {
+    const int c = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    for (int p = tid; p < chunks; p += blockDim.x) {
+        const int64_t offset =
+            (static_cast<int64_t>(c) * chunks + p) * 2;
+        sum += partials[offset];
+        sum_sq += partials[offset + 1];
+    }
+
+    __shared__ double sums[kThreads];
+    __shared__ double sums_sq[kThreads];
+    sums[tid] = sum;
+    sums_sq[tid] = sum_sq;
+    __syncthreads();
+
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const double mean = sums[0] / static_cast<double>(m);
+        double var = sums_sq[0] / static_cast<double>(m) - mean * mean;
+        var = var > 0.0 ? var : 0.0;
+
+        means[c] = static_cast<float>(mean);
+        inv_stds[c] = rsqrtf(static_cast<float>(var) + eps);
+
+        if (update_running_stats) {
+            const double unbiased_var =
+                (m > 1) ? var * static_cast<double>(m) /
+                              static_cast<double>(m - 1)
+                        : var;
+            running_mean[c] =
+                (1.0f - momentum) * running_mean[c] +
+                momentum * static_cast<float>(mean);
+            running_var[c] =
+                (1.0f - momentum) * running_var[c] +
+                momentum * static_cast<float>(unbiased_var);
+        }
+    }
+}
+
+__global__ void inference_stats_kernel(
+    const float* running_mean,
+    const float* running_var,
+    float* means,
+    float* inv_stds,
+    int channels,
+    float eps) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < channels) {
+        means[c] = running_mean[c];
+        inv_stds[c] = rsqrtf(running_var[c] + eps);
+    }
+}
+
+__global__ void normalize_kernel(
+    const float* x,
+    const float* weight,
+    const float* bias,
+    const float* residual,
+    const float* means,
+    const float* inv_stds,
+    float* out,
+    int64_t total,
+    int64_t m,
+    int channels,
+    bool has_weight,
+    bool has_bias,
+    bool has_residual,
+    bool apply_relu) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+
+    const int c = static_cast<int>((idx / m) % channels);
+    const float gamma = has_weight ? weight[c] : 1.0f;
+    const float beta = has_bias ? bias[c] : 0.0f;
+
+    float value = (x[idx] - means[c]) * inv_stds[c];
+    value = value * gamma + beta;
+
+    if (has_residual) {
+        value += residual[idx];
+    }
+    if (apply_relu && value < 0.0f) {
+        value = 0.0f;
+    }
+    out[idx] = value;
+}
+
+torch::Tensor batch_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    torch::Tensor running_mean,
+    torch::Tensor running_var,
+    torch::Tensor residual,
+    bool use_batch_stats,
+    bool update_running_stats,
+    bool apply_relu,
+    double momentum,
+    double eps) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kFloat32,
+                "input must be a CUDA float32 tensor");
+    TORCH_CHECK(x.dim() == 4 && x.is_contiguous(),
+                "input must be contiguous NCHW");
+    TORCH_CHECK(weight.is_cuda() && bias.is_cuda(),
+                "affine parameters must be CUDA tensors");
+
+    const int channels = static_cast<int>(x.size(1));
+    const int64_t m = x.size(0) * x.size(2) * x.size(3);
+    const int64_t total = x.numel();
+    TORCH_CHECK(m > 0, "batch-normalization input must not be empty");
+
+    const bool has_weight = weight.numel() != 0;
+    const bool has_bias = bias.numel() != 0;
+    const bool has_residual = residual.numel() != 0;
+
+    if (has_residual) {
+        TORCH_CHECK(residual.is_cuda() && residual.is_contiguous() &&
+                    residual.sizes() == x.sizes(),
+                    "residual must be contiguous and match the input shape");
+    }
+
+    auto out = torch::empty_like(x);
+    auto means = torch::empty({channels}, x.options());
+    auto inv_stds = torch::empty({channels}, x.options());
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    if (use_batch_stats) {
+        TORCH_CHECK(m > 1, "batch norm requires more than one value per channel");
+        const int chunks = static_cast<int>((m + kChunk - 1) / kChunk);
+        auto partials = torch::empty(
+            {channels, chunks, 2},
+            x.options().dtype(torch::kFloat64));
+
+        partial_stats_kernel<<<dim3(channels, chunks), kThreads, 0, stream>>>(
+            x.data_ptr<float>(),
+            partials.data_ptr<double>(),
+            m,
+            chunks);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        finalize_stats_kernel<<<channels, kThreads, 0, stream>>>(
+            partials.data_ptr<double>(),
+            means.data_ptr<float>(),
+            inv_stds.data_ptr<float>(),
+            update_running_stats ? running_mean.data_ptr<float>() : nullptr,
+            update_running_stats ? running_var.data_ptr<float>() : nullptr,
+            channels,
+            chunks,
+            m,
+            static_cast<float>(eps),
+            static_cast<float>(momentum),
+            update_running_stats);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+        TORCH_CHECK(running_mean.numel() == channels &&
+                    running_var.numel() == channels,
+                    "running statistics are required for inference");
+        inference_stats_kernel<<<(channels + kThreads - 1) / kThreads,
+                                 kThreads, 0, stream>>>(
+            running_mean.data_ptr<float>(),
+            running_var.data_ptr<float>(),
+            means.data_ptr<float>(),
+            inv_stds.data_ptr<float>(),
+            channels,
+            static_cast<float>(eps));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    const int output_blocks =
+        static_cast<int>((total + kThreads - 1) / kThreads);
+    normalize_kernel<<<output_blocks, kThreads, 0, stream>>>(
+        x.data_ptr<float>(),
+        has_weight ? weight.data_ptr<float>() : nullptr,
+        has_bias ? bias.data_ptr<float>() : nullptr,
+        has_residual ? residual.data_ptr<float>() : nullptr,
+        means.data_ptr<float>(),
+        inv_stds.data_ptr<float>(),
+        out.data_ptr<float>(),
+        total,
+        m,
+        channels,
+        has_weight,
+        has_bias,
+        has_residual,
+        apply_relu);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_bn_ext = load_inline(
+    name="residual_block_batch_norm_cuda_ext",
+    cpp_sources=_bn_cpp,
+    cuda_sources=_bn_cuda,
+    functions=["batch_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+def _empty_like_on_device(x):
+    return torch.empty((0,), device=x.device, dtype=x.dtype)
+
+
+def _batch_norm_cuda(x, bn, residual=None, apply_relu=False):
+    use_batch_stats = bn.training or bn.running_mean is None
+    update_running_stats = bn.training and bn.track_running_stats
+
+    if update_running_stats:
+        with torch.no_grad():
+            bn.num_batches_tracked.add_(1)
+
+    if bn.momentum is None:
+        momentum = 1.0 / int(bn.num_batches_tracked.item())
+    else:
+        momentum = float(bn.momentum)
+
+    weight = bn.weight if bn.weight is not None else _empty_like_on_device(x)
+    bias = bn.bias if bn.bias is not None else _empty_like_on_device(x)
+    running_mean = (
+        bn.running_mean if bn.running_mean is not None else _empty_like_on_device(x)
+    )
+    running_var = (
+        bn.running_var if bn.running_var is not None else _empty_like_on_device(x)
+    )
+    residual_arg = residual if residual is not None else _empty_like_on_device(x)
+
+    return _bn_ext.batch_norm_cuda(
+        x,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        residual_arg,
+        use_batch_stats,
+        update_running_stats,
+        apply_relu,
+        momentum,
+        float(bn.eps),
+    )
+
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels, out_channels, kernel_size=3, stride=stride,
+            padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.conv2 = nn.Conv2d(
+            out_channels, out_channels, kernel_size=3, stride=1,
+            padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+
+        self.downsample = nn.Sequential(
+            nn.Conv2d(
+                in_channels, out_channels * self.expansion,
+                kernel_size=1, stride=stride, bias=False
+            ),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+    def forward(self, x):
+        out = self.conv1(x)
+        out = _batch_norm_cuda(out, self.bn1, apply_relu=True)
+
+        out = self.conv2(out)
+        identity = self.downsample[0](x)
+        identity = _batch_norm_cuda(identity, self.downsample[1])
+
+        return _batch_norm_cuda(
+            out, self.bn2, residual=identity, apply_relu=True
+        )
+```
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        """
+        :param in_channels: Number of input channels
+        :param out_channels: Number of output channels
+        :param stride: Stride for the first convolutional layer
+        :param downsample: Downsample layer for the shortcut connection
+        """
+        super(ModelNew, self).__init__()
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.downsample = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels * self.expansion, kernel_size=1, stride=stride, bias=False),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+    def forward(self, x):
+        """
+        :param x: Input tensor, shape (batch_size, in_channels, height, width)
+        :return: Output tensor, shape (batch_size, out_channels, height, width)
+        """
+        identity = x
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        if self.downsample is not None:
+            identity = self.downsample(x)
+
+        out += identity
+        out = self.relu(out)
+
+        return out
+    
+# Test code
+in_channels = 3
+out_channels = 64
+stride = 1
+batch_size = 10
+num_classes = 1000
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, 224, 224)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, stride]''',
+score=4.11,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 3.22 ms):', 'GPU kernels: void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, true, 1, true>(cudnnTensorStruct, float const... 1.62 ms (50%); sm80_xmma_fprop_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nchw_tilesize256x64x32_stage3_warpsize4x... 0.43 ms (14%); void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::launch_clamp_scalar(at... 0.37 ms (12%); _5x_cudnn_ampere_scudnn_128x32_relu_small_nn_v1 0.28 ms (9%); void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul... 0.28 ms (9%); void cudnn::engines_precompiled::nchwToNhwcKernel<float, float, float, false, true, (cudnnKernelDataType_t)... 0.21 ms (6%)', 'PyTorch operators (self GPU time): aten::cudnn_batch_norm 1.62 ms (50%); aten::cudnn_convolution 0.93 ms (29%); aten::clamp_min_ 0.37 ms (12%); aten::add_ 0.29 ms (9%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.54 ms, DRAM 46% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread', 'void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.54 ms, DRAM 46% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread', 'void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.53 ms, DRAM 45% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread', 'sm80_xmma_fprop_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nchw_tilesize256x64x...: 0.43 ms, DRAM 39% of peak, SM 57%, occupancy 12%, tensor pipe 59%, L1 hit 0%, L2 hit 89%, 193 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''**Plan — fuse the residual addition and final ReLU in one inline CUDA kernel.**
+
+The forward pass currently launches separate PyTorch operations for `out += identity` and the final `ReLU`. Replace those two operations with a custom elementwise CUDA kernel that computes, for each element:
+
+```text
+result[i] = max(out[i] + identity[i], 0)
+```
+
+Define the kernel in `cuda_sources` and its launch wrapper in `cpp_sources` using `torch.utils.cpp_extension.load_inline`. In `forward`, call the wrapper after `bn2`, passing the BN output and the downsample result. The kernel should write to a new output tensor rather than mutate either input, matching the original operation’s result without relying on aliasing.
+
+This targets the separate add and ReLU launches and their intermediate memory traffic. Keep both convolutions, both batch-normalization layers, and the downsample path unchanged; this plan applies only the selected optimization of converting these PyTorch operations to inline CUDA.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_residual_relu_cpp = r"""
+torch::Tensor residual_relu_cuda(torch::Tensor a, torch::Tensor b);
+"""
+
+_residual_relu_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+__global__ void residual_relu_kernel(
+    const float* a,
+    const float* b,
+    float* out,
+    int64_t size) {
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        float sum = a[idx] + b[idx];
+        out[idx] = (sum < 0.0f) ? 0.0f : sum;
+    }
+}
+
+torch::Tensor residual_relu_cuda(torch::Tensor a, torch::Tensor b) {
+    TORCH_CHECK(a.is_cuda() && b.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(a.scalar_type() == torch::kFloat32 &&
+                b.scalar_type() == torch::kFloat32,
+                "inputs must be float32");
+    TORCH_CHECK(a.sizes() == b.sizes(), "input shapes must match");
+    TORCH_CHECK(a.is_contiguous() && b.is_contiguous(),
+                "inputs must be contiguous");
+
+    auto out = torch::empty(a.sizes(), a.options());
+    const int64_t size = a.numel();
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((size + threads - 1) / threads);
+
+    residual_relu_kernel<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        a.data_ptr<float>(),
+        b.data_ptr<float>(),
+        out.data_ptr<float>(),
+        size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_residual_relu_ext = load_inline(
+    name="residual_relu_fused_ext",
+    cpp_sources=_residual_relu_cpp,
+    cuda_sources=_residual_relu_cuda,
+    functions=["residual_relu_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super(ModelNew, self).__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels, out_channels, kernel_size=3, stride=stride,
+            padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(
+            out_channels, out_channels, kernel_size=3, stride=1,
+            padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.downsample = nn.Sequential(
+            nn.Conv2d(
+                in_channels, out_channels * self.expansion,
+                kernel_size=1, stride=stride, bias=False
+            ),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+    def forward(self, x):
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        identity = self.downsample(x)
+        return _residual_relu_ext.residual_relu_cuda(out, identity)
+''',
+score=3.4,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 4.42 ms):', 'GPU kernels: void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, true, 1, true>(cudnnTensorStruct, float const... 2.44 ms (55%); sm80_xmma_fprop_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nchw_tilesize256x64x32_stage3_warpsize4x... 0.77 ms (17%); _5x_cudnn_ampere_scudnn_128x32_relu_small_nn_v1 0.46 ms (10%); residual_relu_kernel(float const*, float const*, float*, long) 0.31 ms (7%); void cudnn::engines_precompiled::nchwToNhwcKernel<float, float, float, false, true, (cudnnKernelDataType_t)... 0.23 ms (5%); void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::launch_clamp_scalar(at... 0.19 ms (4%)', 'PyTorch operators (self GPU time): aten::cudnn_batch_norm 2.44 ms (55%); aten::cudnn_convolution 1.48 ms (33%); aten::clamp_min_ 0.19 ms (4%); aten::add_ 0.01 ms (0%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.53 ms, DRAM 45% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread', 'void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.53 ms, DRAM 45% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread', 'void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.53 ms, DRAM 45% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread', 'sm80_xmma_fprop_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nchw_tilesize256x64x...: 0.44 ms, DRAM 36% of peak, SM 57%, occupancy 12%, tensor pipe 59%, L1 hit 0%, L2 hit 88%, 193 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''### Plan
+
+Replace the three `BatchNorm2d` calls with one inline-CUDA batch-normalization implementation. For training mode, compute per-channel mean and variance using partial reductions followed by a channel reduction, then normalize in a CUDA output kernel. That output kernel also applies the following operation where applicable: ReLU after `bn1`, and residual addition plus ReLU after `bn2`. The downsample batch norm remains an unfused normalization output. Preserve batch-norm running-stat updates and inference behavior.
+
+This targets the largest profiled cost, batch normalization, without changing the convolution calls or their precision. The code below keeps the same module structure and provides the CUDA implementation in a single Python file.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_bn_cpp = r"""
+torch::Tensor batch_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    torch::Tensor running_mean,
+    torch::Tensor running_var,
+    torch::Tensor residual,
+    bool use_batch_stats,
+    bool update_running_stats,
+    bool apply_relu,
+    double momentum,
+    double eps);
+"""
+
+_bn_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+constexpr int kThreads = 256;
+constexpr int kChunk = 1024;
+
+__global__ void partial_stats_kernel(
+    const float* x,
+    double* partials,
+    int64_t m,
+    int chunks) {
+    const int c = blockIdx.x;
+    const int chunk = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    const int64_t start = static_cast<int64_t>(chunk) * kChunk;
+    const int64_t end = min(start + kChunk, m);
+    const int64_t base = static_cast<int64_t>(c) * m;
+
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    for (int64_t i = start + tid; i < end; i += blockDim.x) {
+        const double v = static_cast<double>(x[base + i]);
+        sum += v;
+        sum_sq += v * v;
+    }
+
+    __shared__ double sums[kThreads];
+    __shared__ double sums_sq[kThreads];
+    sums[tid] = sum;
+    sums_sq[tid] = sum_sq;
+    __syncthreads();
+
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const int64_t offset =
+            (static_cast<int64_t>(c) * chunks + chunk) * 2;
+        partials[offset] = sums[0];
+        partials[offset + 1] = sums_sq[0];
+    }
+}
+
+__global__ void finalize_stats_kernel(
+    const double* partials,
+    float* means,
+    float* inv_stds,
+    float* running_mean,
+    float* running_var,
+    int channels,
+    int chunks,
+    int64_t m,
+    float eps,
+    float momentum,
+    bool update_running_stats) {
+    const int c = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    for (int p = tid; p < chunks; p += blockDim.x) {
+        const int64_t offset =
+            (static_cast<int64_t>(c) * chunks + p) * 2;
+        sum += partials[offset];
+        sum_sq += partials[offset + 1];
+    }
+
+    __shared__ double sums[kThreads];
+    __shared__ double sums_sq[kThreads];
+    sums[tid] = sum;
+    sums_sq[tid] = sum_sq;
+    __syncthreads();
+
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const double mean = sums[0] / static_cast<double>(m);
+        double var = sums_sq[0] / static_cast<double>(m) - mean * mean;
+        var = var > 0.0 ? var : 0.0;
+
+        means[c] = static_cast<float>(mean);
+        inv_stds[c] = rsqrtf(static_cast<float>(var) + eps);
+
+        if (update_running_stats) {
+            const double unbiased_var =
+                (m > 1) ? var * static_cast<double>(m) /
+                              static_cast<double>(m - 1)
+                        : var;
+            running_mean[c] =
+                (1.0f - momentum) * running_mean[c] +
+                momentum * static_cast<float>(mean);
+            running_var[c] =
+                (1.0f - momentum) * running_var[c] +
+                momentum * static_cast<float>(unbiased_var);
+        }
+    }
+}
+
+__global__ void inference_stats_kernel(
+    const float* running_mean,
+    const float* running_var,
+    float* means,
+    float* inv_stds,
+    int channels,
+    float eps) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < channels) {
+        means[c] = running_mean[c];
+        inv_stds[c] = rsqrtf(running_var[c] + eps);
+    }
+}
+
+__global__ void normalize_kernel(
+    const float* x,
+    const float* weight,
+    const float* bias,
+    const float* residual,
+    const float* means,
+    const float* inv_stds,
+    float* out,
+    int64_t total,
+    int64_t m,
+    int channels,
+    bool has_weight,
+    bool has_bias,
+    bool has_residual,
+    bool apply_relu) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+
+    const int c = static_cast<int>((idx / m) % channels);
+    const float gamma = has_weight ? weight[c] : 1.0f;
+    const float beta = has_bias ? bias[c] : 0.0f;
+
+    float value = (x[idx] - means[c]) * inv_stds[c];
+    value = value * gamma + beta;
+
+    if (has_residual) {
+        value += residual[idx];
+    }
+    if (apply_relu && value < 0.0f) {
+        value = 0.0f;
+    }
+    out[idx] = value;
+}
+
+torch::Tensor batch_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    torch::Tensor running_mean,
+    torch::Tensor running_var,
+    torch::Tensor residual,
+    bool use_batch_stats,
+    bool update_running_stats,
+    bool apply_relu,
+    double momentum,
+    double eps) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kFloat32,
+                "input must be a CUDA float32 tensor");
+    TORCH_CHECK(x.dim() == 4 && x.is_contiguous(),
+                "input must be contiguous NCHW");
+    TORCH_CHECK(weight.is_cuda() && bias.is_cuda(),
+                "affine parameters must be CUDA tensors");
+
+    const int channels = static_cast<int>(x.size(1));
+    const int64_t m = x.size(0) * x.size(2) * x.size(3);
+    const int64_t total = x.numel();
+    TORCH_CHECK(m > 0, "batch-normalization input must not be empty");
+
+    const bool has_weight = weight.numel() != 0;
+    const bool has_bias = bias.numel() != 0;
+    const bool has_residual = residual.numel() != 0;
+
+    if (has_residual) {
+        TORCH_CHECK(residual.is_cuda() && residual.is_contiguous() &&
+                    residual.sizes() == x.sizes(),
+                    "residual must be contiguous and match the input shape");
+    }
+
+    auto out = torch::empty_like(x);
+    auto means = torch::empty({channels}, x.options());
+    auto inv_stds = torch::empty({channels}, x.options());
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    if (use_batch_stats) {
+        TORCH_CHECK(m > 1, "batch norm requires more than one value per channel");
+        const int chunks = static_cast<int>((m + kChunk - 1) / kChunk);
+        auto partials = torch::empty(
+            {channels, chunks, 2},
+            x.options().dtype(torch::kFloat64));
+
+        partial_stats_kernel<<<dim3(channels, chunks), kThreads, 0, stream>>>(
+            x.data_ptr<float>(),
+            partials.data_ptr<double>(),
+            m,
+            chunks);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        finalize_stats_kernel<<<channels, kThreads, 0, stream>>>(
+            partials.data_ptr<double>(),
+            means.data_ptr<float>(),
+            inv_stds.data_ptr<float>(),
+            update_running_stats ? running_mean.data_ptr<float>() : nullptr,
+            update_running_stats ? running_var.data_ptr<float>() : nullptr,
+            channels,
+            chunks,
+            m,
+            static_cast<float>(eps),
+            static_cast<float>(momentum),
+            update_running_stats);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+        TORCH_CHECK(running_mean.numel() == channels &&
+                    running_var.numel() == channels,
+                    "running statistics are required for inference");
+        inference_stats_kernel<<<(channels + kThreads - 1) / kThreads,
+                                 kThreads, 0, stream>>>(
+            running_mean.data_ptr<float>(),
+            running_var.data_ptr<float>(),
+            means.data_ptr<float>(),
+            inv_stds.data_ptr<float>(),
+            channels,
+            static_cast<float>(eps));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    const int output_blocks =
+        static_cast<int>((total + kThreads - 1) / kThreads);
+    normalize_kernel<<<output_blocks, kThreads, 0, stream>>>(
+        x.data_ptr<float>(),
+        has_weight ? weight.data_ptr<float>() : nullptr,
+        has_bias ? bias.data_ptr<float>() : nullptr,
+        has_residual ? residual.data_ptr<float>() : nullptr,
+        means.data_ptr<float>(),
+        inv_stds.data_ptr<float>(),
+        out.data_ptr<float>(),
+        total,
+        m,
+        channels,
+        has_weight,
+        has_bias,
+        has_residual,
+        apply_relu);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_bn_ext = load_inline(
+    name="residual_block_batch_norm_cuda_ext",
+    cpp_sources=_bn_cpp,
+    cuda_sources=_bn_cuda,
+    functions=["batch_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+def _empty_like_on_device(x):
+    return torch.empty((0,), device=x.device, dtype=x.dtype)
+
+
+def _batch_norm_cuda(x, bn, residual=None, apply_relu=False):
+    use_batch_stats = bn.training or bn.running_mean is None
+    update_running_stats = bn.training and bn.track_running_stats
+
+    if update_running_stats:
+        with torch.no_grad():
+            bn.num_batches_tracked.add_(1)
+
+    if bn.momentum is None:
+        momentum = 1.0 / int(bn.num_batches_tracked.item())
+    else:
+        momentum = float(bn.momentum)
+
+    weight = bn.weight if bn.weight is not None else _empty_like_on_device(x)
+    bias = bn.bias if bn.bias is not None else _empty_like_on_device(x)
+    running_mean = (
+        bn.running_mean if bn.running_mean is not None else _empty_like_on_device(x)
+    )
+    running_var = (
+        bn.running_var if bn.running_var is not None else _empty_like_on_device(x)
+    )
+    residual_arg = residual if residual is not None else _empty_like_on_device(x)
+
+    return _bn_ext.batch_norm_cuda(
+        x,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        residual_arg,
+        use_batch_stats,
+        update_running_stats,
+        apply_relu,
+        momentum,
+        float(bn.eps),
+    )
+
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels, out_channels, kernel_size=3, stride=stride,
+            padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.conv2 = nn.Conv2d(
+            out_channels, out_channels, kernel_size=3, stride=1,
+            padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+
+        self.downsample = nn.Sequential(
+            nn.Conv2d(
+                in_channels, out_channels * self.expansion,
+                kernel_size=1, stride=stride, bias=False
+            ),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+    def forward(self, x):
+        out = self.conv1(x)
+        out = _batch_norm_cuda(out, self.bn1, apply_relu=True)
+
+        out = self.conv2(out)
+        identity = self.downsample[0](x)
+        identity = _batch_norm_cuda(identity, self.downsample[1])
+
+        return _batch_norm_cuda(
+            out, self.bn2, residual=identity, apply_relu=True
+        )
+```''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_bn_cpp = r"""
+torch::Tensor batch_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    torch::Tensor running_mean,
+    torch::Tensor running_var,
+    torch::Tensor residual,
+    bool use_batch_stats,
+    bool update_running_stats,
+    bool apply_relu,
+    double momentum,
+    double eps);
+"""
+
+_bn_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+constexpr int kThreads = 256;
+constexpr int kChunk = 1024;
+
+__global__ void partial_stats_kernel(
+    const float* x,
+    double* partials,
+    int64_t m,
+    int chunks) {
+    const int c = blockIdx.x;
+    const int chunk = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    const int64_t start = static_cast<int64_t>(chunk) * kChunk;
+    const int64_t candidate_end = start + kChunk;
+    const int64_t end = candidate_end < m ? candidate_end : m;
+    const int64_t base = static_cast<int64_t>(c) * m;
+
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    for (int64_t i = start + tid; i < end; i += blockDim.x) {
+        const double v = static_cast<double>(x[base + i]);
+        sum += v;
+        sum_sq += v * v;
+    }
+
+    __shared__ double sums[kThreads];
+    __shared__ double sums_sq[kThreads];
+    sums[tid] = sum;
+    sums_sq[tid] = sum_sq;
+    __syncthreads();
+
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const int64_t offset =
+            (static_cast<int64_t>(c) * chunks + chunk) * 2;
+        partials[offset] = sums[0];
+        partials[offset + 1] = sums_sq[0];
+    }
+}
+
+__global__ void finalize_stats_kernel(
+    const double* partials,
+    float* means,
+    float* inv_stds,
+    float* running_mean,
+    float* running_var,
+    int channels,
+    int chunks,
+    int64_t m,
+    float eps,
+    float momentum,
+    bool update_running_stats) {
+    const int c = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    for (int p = tid; p < chunks; p += blockDim.x) {
+        const int64_t offset =
+            (static_cast<int64_t>(c) * chunks + p) * 2;
+        sum += partials[offset];
+        sum_sq += partials[offset + 1];
+    }
+
+    __shared__ double sums[kThreads];
+    __shared__ double sums_sq[kThreads];
+    sums[tid] = sum;
+    sums_sq[tid] = sum_sq;
+    __syncthreads();
+
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const double mean = sums[0] / static_cast<double>(m);
+        double var = sums_sq[0] / static_cast<double>(m) - mean * mean;
+        var = var > 0.0 ? var : 0.0;
+
+        means[c] = static_cast<float>(mean);
+        inv_stds[c] = rsqrtf(static_cast<float>(var) + eps);
+
+        if (update_running_stats) {
+            const double unbiased_var =
+                (m > 1) ? var * static_cast<double>(m) /
+                              static_cast<double>(m - 1)
+                        : var;
+            running_mean[c] =
+                (1.0f - momentum) * running_mean[c] +
+                momentum * static_cast<float>(mean);
+            running_var[c] =
+                (1.0f - momentum) * running_var[c] +
+                momentum * static_cast<float>(unbiased_var);
+        }
+    }
+}
+
+__global__ void inference_stats_kernel(
+    const float* running_mean,
+    const float* running_var,
+    float* means,
+    float* inv_stds,
+    int channels,
+    float eps) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < channels) {
+        means[c] = running_mean[c];
+        inv_stds[c] = rsqrtf(running_var[c] + eps);
+    }
+}
+
+__global__ void normalize_kernel(
+    const float* x,
+    const float* weight,
+    const float* bias,
+    const float* residual,
+    const float* means,
+    const float* inv_stds,
+    float* out,
+    int64_t total,
+    int64_t m,
+    int channels,
+    bool has_weight,
+    bool has_bias,
+    bool has_residual,
+    bool apply_relu) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+
+    const int c = static_cast<int>((idx / m) % channels);
+    const float gamma = has_weight ? weight[c] : 1.0f;
+    const float beta = has_bias ? bias[c] : 0.0f;
+
+    float value = (x[idx] - means[c]) * inv_stds[c];
+    value = value * gamma + beta;
+
+    if (has_residual) {
+        value += residual[idx];
+    }
+    if (apply_relu && value < 0.0f) {
+        value = 0.0f;
+    }
+    out[idx] = value;
+}
+
+torch::Tensor batch_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    torch::Tensor running_mean,
+    torch::Tensor running_var,
+    torch::Tensor residual,
+    bool use_batch_stats,
+    bool update_running_stats,
+    bool apply_relu,
+    double momentum,
+    double eps) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kFloat32,
+                "input must be a CUDA float32 tensor");
+    TORCH_CHECK(x.dim() == 4 && x.is_contiguous(),
+                "input must be contiguous NCHW");
+    TORCH_CHECK(weight.is_cuda() && bias.is_cuda(),
+                "affine parameters must be CUDA tensors");
+
+    const int channels = static_cast<int>(x.size(1));
+    const int64_t m = x.size(0) * x.size(2) * x.size(3);
+    const int64_t total = x.numel();
+    TORCH_CHECK(m > 0, "batch-normalization input must not be empty");
+
+    const bool has_weight = weight.numel() != 0;
+    const bool has_bias = bias.numel() != 0;
+    const bool has_residual = residual.numel() != 0;
+
+    if (has_residual) {
+        TORCH_CHECK(residual.is_cuda() && residual.is_contiguous() &&
+                    residual.sizes() == x.sizes(),
+                    "residual must be contiguous and match the input shape");
+    }
+
+    auto out = torch::empty_like(x);
+    auto means = torch::empty({channels}, x.options());
+    auto inv_stds = torch::empty({channels}, x.options());
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    if (use_batch_stats) {
+        TORCH_CHECK(m > 1, "batch norm requires more than one value per channel");
+        const int chunks = static_cast<int>((m + kChunk - 1) / kChunk);
+        auto partials = torch::empty(
+            {channels, chunks, 2},
+            x.options().dtype(torch::kFloat64));
+
+        partial_stats_kernel<<<dim3(channels, chunks), kThreads, 0, stream>>>(
+            x.data_ptr<float>(),
+            partials.data_ptr<double>(),
+            m,
+            chunks);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        finalize_stats_kernel<<<channels, kThreads, 0, stream>>>(
+            partials.data_ptr<double>(),
+            means.data_ptr<float>(),
+            inv_stds.data_ptr<float>(),
+            update_running_stats ? running_mean.data_ptr<float>() : nullptr,
+            update_running_stats ? running_var.data_ptr<float>() : nullptr,
+            channels,
+            chunks,
+            m,
+            static_cast<float>(eps),
+            static_cast<float>(momentum),
+            update_running_stats);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+        TORCH_CHECK(running_mean.numel() == channels &&
+                    running_var.numel() == channels,
+                    "running statistics are required for inference");
+        inference_stats_kernel<<<(channels + kThreads - 1) / kThreads,
+                                 kThreads, 0, stream>>>(
+            running_mean.data_ptr<float>(),
+            running_var.data_ptr<float>(),
+            means.data_ptr<float>(),
+            inv_stds.data_ptr<float>(),
+            channels,
+            static_cast<float>(eps));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    const int output_blocks =
+        static_cast<int>((total + kThreads - 1) / kThreads);
+    normalize_kernel<<<output_blocks, kThreads, 0, stream>>>(
+        x.data_ptr<float>(),
+        has_weight ? weight.data_ptr<float>() : nullptr,
+        has_bias ? bias.data_ptr<float>() : nullptr,
+        has_residual ? residual.data_ptr<float>() : nullptr,
+        means.data_ptr<float>(),
+        inv_stds.data_ptr<float>(),
+        out.data_ptr<float>(),
+        total,
+        m,
+        channels,
+        has_weight,
+        has_bias,
+        has_residual,
+        apply_relu);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_bn_ext = load_inline(
+    name="residual_block_batch_norm_cuda_ext",
+    cpp_sources=_bn_cpp,
+    cuda_sources=_bn_cuda,
+    functions=["batch_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+def _empty_like_on_device(x):
+    return torch.empty((0,), device=x.device, dtype=x.dtype)
+
+
+def _batch_norm_cuda(x, bn, residual=None, apply_relu=False):
+    use_batch_stats = bn.training or bn.running_mean is None
+    update_running_stats = bn.training and bn.track_running_stats
+
+    if update_running_stats:
+        with torch.no_grad():
+            bn.num_batches_tracked.add_(1)
+
+    if bn.momentum is None:
+        momentum = 1.0 / int(bn.num_batches_tracked.item())
+    else:
+        momentum = float(bn.momentum)
+
+    weight = bn.weight if bn.weight is not None else _empty_like_on_device(x)
+    bias = bn.bias if bn.bias is not None else _empty_like_on_device(x)
+    running_mean = (
+        bn.running_mean if bn.running_mean is not None else _empty_like_on_device(x)
+    )
+    running_var = (
+        bn.running_var if bn.running_var is not None else _empty_like_on_device(x)
+    )
+    residual_arg = residual if residual is not None else _empty_like_on_device(x)
+
+    return _bn_ext.batch_norm_cuda(
+        x,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        residual_arg,
+        use_batch_stats,
+        update_running_stats,
+        apply_relu,
+        momentum,
+        float(bn.eps),
+    )
+
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels, out_channels, kernel_size=3, stride=stride,
+            padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(
+            out_channels, out_channels, kernel_size=3, stride=1,
+            padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+
+        self.downsample = nn.Sequential(
+            nn.Conv2d(
+                in_channels, out_channels * self.expansion,
+                kernel_size=1, stride=stride, bias=False
+            ),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+    def forward(self, x):
+        out = self.conv1(x)
+        out = _batch_norm_cuda(out, self.bn1, apply_relu=True)
+
+        out = self.conv2(out)
+        identity = self.downsample[0](x)
+        identity = _batch_norm_cuda(identity, self.downsample[1])
+
+        return _batch_norm_cuda(
+            out, self.bn2, residual=identity, apply_relu=True
+        )
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)

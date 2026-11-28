@@ -1,0 +1,1184 @@
+{'correct': True, 'latency': 0.845}
+Prev latency: 0.811
+New latency: 0.845
+Plan: ### Selected optimization: Use CUDA warp-level primitives for synchronization (optimization 5)
+
+Both kernels perform block-wide reductions with shared-memory trees and repeated `__syncthreads()`. Replace those trees with warp-level shuffle reductions, retaining the existing two-kernel algorithm and memory access patterns.
+
+- In `partial_stats_kernel`, each lane first accumulates its sum and squared-difference sum as it does now. Reduce both values within each warp using `__shfl_down_sync`; have each warp’s lane 0 write its two aggregates to shared memory. After one block-wide barrier, warp 0 reduces the eight warp aggregates and lane 0 writes the partial statistics.
+- In `normalize_kernel`, reduce each lane’s `(mean, m2, count)` tuple within its warp using shuffle operations and the existing Welford merge formula. Store the eight warp results in shared memory, synchronize once, then have warp 0 merge those results. The resulting row mean and inverse standard deviation are used by the existing normalization loop.
+
+This preserves the numerical method and avoids changing global-memory traffic, while replacing the multi-step shared-memory reduction trees with warp shuffles and one block barrier per reduction. Since the kernels are already close to peak DRAM bandwidth, expect a modest improvement.
+
+Prediction: block-wide reductions in `normalize_kernel` and `partial_stats_kernel`: 0.80 ms -> 0.76 ms; total 0.80 ms -> 0.76 ms; because this removes most shared-memory reduction barriers and associated synchronization overhead.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    Simple model that performs Layer Normalization.
+    """
+    def __init__(self, normalized_shape: tuple):
+        """
+        Initializes the LayerNorm layer.
+
+        Args:
+            normalized_shape (tuple): Shape of the input tensor to be normalized.
+        """
+        super(ModelNew, self).__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Applies Layer Normalization to the input tensor.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (*, normalized_shape).
+
+        Returns:
+            torch.Tensor: Output tensor with Layer Normalization applied, same shape as input.
+        """
+        return self.ln(x)
+
+batch_size = 16
+features = 64
+dim1 = 256
+dim2 = 256
+
+def get_inputs():
+    x = torch.rand(batch_size, features, dim1, dim2)
+    return [x]
+
+def get_init_inputs():
+    return [(features, dim1, dim2)]''',
+score=10.8,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 15.81 ms):', 'GPU kernels: void at::native::(anonymous namespace)::vectorized_layer_norm_kernel<float, float, false>(int, float, float... 15.80 ms (100%)', 'PyTorch operators (self GPU time): aten::native_layer_norm 15.80 ms (100%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void unnamed>::vectorized_layer_norm_kernel<float, float, 0>(int, T2, const T1 *, const...: 10.04 ms, DRAM 5% of peak, SM 1%, occupancy 6%, tensor pipe 0%, L1 hit 55%, L2 hit 60%, 37 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''### Selected optimization: Replace native LayerNorm with inline CUDA kernels
+
+The normalized region contains \(64 \times 256 \times 256 = 4{,}194{,}304\) elements per batch row. The native kernel handles these very long rows with low occupancy. Replace the `self.ln(x)` call with a custom CUDA implementation compiled via `load_inline`.
+
+Use a two-stage, tiled design:
+
+1. **Partial-statistics kernel:** Flatten each row to length \(N=4{,}194{,}304\), divide it into tiles (for example, 32K elements), and launch one CTA per row-tile. Each CTA computes partial normalization statistics for its tile and stores them in a scratch buffer. Use a numerically stable partial-statistics method, such as Welford accumulation.
+2. **Normalize-and-affine kernel:** Launch over the same row-tiles. Each CTA combines that row’s partial statistics to obtain the full-row mean and variance, then normalizes its tile and applies the existing `LayerNorm` weight, bias, and epsilon. Read the actual module parameters rather than assuming their initial values.
+
+The wrapper should pass the contiguous input and LayerNorm parameters to these kernels and return the output tensor. This retains LayerNorm semantics while exposing thousands of CTAs instead of relying on a small number of CTAs to process enormous rows. The extra input read in the second stage is the tradeoff for greater parallelism. Keep the implementation limited to this replacement of the LayerNorm operation.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_layer_norm_cpp = r"""
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    double eps);
+"""
+
+_layer_norm_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+
+constexpr int kTileSize = 32768;
+constexpr int kBlockSize = 256;
+
+// Merge two Welford accumulators.
+__device__ __forceinline__ void merge_welford(
+    float& mean_a, float& m2_a, int& count_a,
+    float mean_b, float m2_b, int count_b) {
+    if (count_b == 0) return;
+    if (count_a == 0) {
+        mean_a = mean_b;
+        m2_a = m2_b;
+        count_a = count_b;
+        return;
+    }
+
+    const int total = count_a + count_b;
+    const float delta = mean_b - mean_a;
+    m2_a += m2_b + delta * delta *
+        ((float)count_a * (float)count_b / (float)total);
+    mean_a += delta * ((float)count_b / (float)total);
+    count_a = total;
+}
+
+__global__ void partial_stats_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ partial_mean,
+    float* __restrict__ partial_m2,
+    int n,
+    int n_tiles) {
+    const int row_tile = blockIdx.x;
+    const int row = row_tile / n_tiles;
+    const int tile = row_tile - row * n_tiles;
+    const int tile_start = tile * kTileSize;
+    const int tile_len = (n - tile_start < kTileSize) ? n - tile_start : kTileSize;
+
+    const int tid = threadIdx.x;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    int count = 0;
+
+    const int base = row * n + tile_start;
+    for (int i = tid; i < tile_len; i += blockDim.x) {
+        const float value = x[base + i];
+        ++count;
+        const float delta = value - mean;
+        mean += delta / (float)count;
+        const float delta2 = value - mean;
+        m2 += delta * delta2;
+    }
+
+    __shared__ float shared_mean[kBlockSize];
+    __shared__ float shared_m2[kBlockSize];
+    __shared__ int shared_count[kBlockSize];
+
+    shared_mean[tid] = mean;
+    shared_m2[tid] = m2;
+    shared_count[tid] = count;
+    __syncthreads();
+
+    for (int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            merge_welford(
+                shared_mean[tid], shared_m2[tid], shared_count[tid],
+                shared_mean[tid + stride], shared_m2[tid + stride],
+                shared_count[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const int stats_index = row * n_tiles + tile;
+        partial_mean[stats_index] = shared_mean[0];
+        partial_m2[stats_index] = shared_m2[0];
+    }
+}
+
+__global__ void normalize_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const float* __restrict__ partial_mean,
+    const float* __restrict__ partial_m2,
+    float* __restrict__ output,
+    int n,
+    int n_tiles,
+    float eps) {
+    const int row_tile = blockIdx.x;
+    const int row = row_tile / n_tiles;
+    const int tile = row_tile - row * n_tiles;
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    int count = 0;
+
+    // Each CTA combines the row\'s tile statistics before normalizing its tile.
+    for (int p = threadIdx.x; p < n_tiles; p += blockDim.x) {
+        const int start = p * kTileSize;
+        const int tile_count = (n - start < kTileSize) ? n - start : kTileSize;
+        const int stats_index = row * n_tiles + p;
+        merge_welford(
+            mean, m2, count,
+            partial_mean[stats_index], partial_m2[stats_index], tile_count);
+    }
+
+    __shared__ float shared_mean[kBlockSize];
+    __shared__ float shared_m2[kBlockSize];
+    __shared__ int shared_count[kBlockSize];
+
+    const int tid = threadIdx.x;
+    shared_mean[tid] = mean;
+    shared_m2[tid] = m2;
+    shared_count[tid] = count;
+    __syncthreads();
+
+    for (int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            merge_welford(
+                shared_mean[tid], shared_m2[tid], shared_count[tid],
+                shared_mean[tid + stride], shared_m2[tid + stride],
+                shared_count[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    const float inv_std = rsqrtf(shared_m2[0] / (float)n + eps);
+    const int tile_start = tile * kTileSize;
+    const int tile_len = (n - tile_start < kTileSize) ? n - tile_start : kTileSize;
+    const int base = row * n + tile_start;
+
+    for (int i = tid; i < tile_len; i += blockDim.x) {
+        const int param_index = tile_start + i;
+        const float normalized = (x[base + i] - shared_mean[0]) * inv_std;
+        output[base + i] = normalized * weight[param_index] + bias[param_index];
+    }
+}
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    double eps) {
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int n = static_cast<int>(weight.numel());
+    const int rows = static_cast<int>(x.numel() / n);
+    const int n_tiles = (n + kTileSize - 1) / kTileSize;
+
+    auto output = torch::empty_like(x);
+    auto partial_mean = torch::empty({rows, n_tiles}, x.options());
+    auto partial_m2 = torch::empty({rows, n_tiles}, x.options());
+
+    const auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
+    const int grid_size = rows * n_tiles;
+
+    partial_stats_kernel<<<grid_size, kBlockSize, 0, stream>>>(
+        x.data_ptr<float>(),
+        partial_mean.data_ptr<float>(),
+        partial_m2.data_ptr<float>(),
+        n,
+        n_tiles);
+
+    normalize_kernel<<<grid_size, kBlockSize, 0, stream>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        partial_mean.data_ptr<float>(),
+        partial_m2.data_ptr<float>(),
+        output.data_ptr<float>(),
+        n,
+        n_tiles,
+        static_cast<float>(eps));
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
+"""
+
+_layer_norm_module = load_inline(
+    name="large_row_layer_norm_cuda",
+    cpp_sources=_layer_norm_cpp,
+    cuda_sources=_layer_norm_cuda,
+    functions=["layer_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, normalized_shape: tuple):
+        super().__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.contiguous()
+        weight = self.ln.weight.contiguous()
+        bias = self.ln.bias.contiguous()
+        return _layer_norm_module.layer_norm_cuda(
+            x, weight, bias, self.ln.eps
+        )
+''',
+score=0.865,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 0.83 ms):', 'GPU kernels: normalize_kernel(float const*, float const*, float const*, float const*, float const*, float*, int, int, fl... 0.54 ms (65%); partial_stats_kernel(float const*, float*, float*, int, int) 0.29 ms (35%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'normalize_kernel(const float *, const float *, const float *, const float *, const floa...: 0.55 ms, DRAM 78% of peak, SM 12%, occupancy 87%, tensor pipe 1%, L1 hit 0%, L2 hit 64%, 26 registers/thread', 'partial_stats_kernel(const float *, float *, float *, int, int): 0.29 ms, DRAM 61% of peak, SM 30%, occupancy 86%, tensor pipe 0%, L1 hit 0%, L2 hit 23%, 23 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''### Plan
+
+Replace the LayerNorm implementation with an inline CUDA implementation that keeps the two-stage reduction but reduces per-element work: compute tile statistics using centered sums and squared sums instead of serial Welford updates, then combine tile statistics with Welford before normalization. Vectorize the normalization loads and stores where alignment permits. This retains the required input reread while targeting the arithmetic and memory-instruction overhead in the profiled kernels.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_layer_norm_cpp = r"""
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    double eps);
+"""
+
+_layer_norm_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+
+constexpr int kTileSize = 32768;
+constexpr int kBlockSize = 256;
+
+__device__ __forceinline__ void merge_welford(
+    float& mean_a, float& m2_a, int& count_a,
+    float mean_b, float m2_b, int count_b) {
+    if (count_b == 0) return;
+    if (count_a == 0) {
+        mean_a = mean_b;
+        m2_a = m2_b;
+        count_a = count_b;
+        return;
+    }
+
+    const int total = count_a + count_b;
+    const float delta = mean_b - mean_a;
+    m2_a += m2_b + delta * delta *
+        ((float)count_a * (float)count_b / (float)total);
+    mean_a += delta * ((float)count_b / (float)total);
+    count_a = total;
+}
+
+// Compute tile statistics around the tile\'s first value. Centering avoids
+// subtracting two large global moments when forming the tile variance.
+__global__ void partial_stats_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ partial_mean,
+    float* __restrict__ partial_m2,
+    int n,
+    int n_tiles) {
+    const int row_tile = blockIdx.x;
+    const int row = row_tile / n_tiles;
+    const int tile = row_tile - row * n_tiles;
+    const int tile_start = tile * kTileSize;
+    const int tile_len = min(n - tile_start, kTileSize);
+    const int base = row * n + tile_start;
+    const int tid = threadIdx.x;
+
+    const float anchor = x[base];
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+
+    if ((base & 3) == 0) {
+        const int vec_count = tile_len / 4;
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+
+        for (int v = tid; v < vec_count; v += blockDim.x) {
+            const float4 a = x4[v];
+            const float d0 = a.x - anchor;
+            const float d1 = a.y - anchor;
+            const float d2 = a.z - anchor;
+            const float d3 = a.w - anchor;
+            s0 += d0; s1 += d1; s2 += d2; s3 += d3;
+            q0 += d0 * d0; q1 += d1 * d1;
+            q2 += d2 * d2; q3 += d3 * d3;
+        }
+
+        for (int i = vec_count * 4 + tid; i < tile_len; i += blockDim.x) {
+            const float d = x[base + i] - anchor;
+            s0 += d;
+            q0 += d * d;
+        }
+    } else {
+        for (int i = tid; i < tile_len; i += blockDim.x) {
+            const float d = x[base + i] - anchor;
+            s0 += d;
+            q0 += d * d;
+        }
+    }
+
+    __shared__ float shared_sum[kBlockSize];
+    __shared__ float shared_sq[kBlockSize];
+
+    shared_sum[tid] = (s0 + s1) + (s2 + s3);
+    shared_sq[tid] = (q0 + q1) + (q2 + q3);
+    __syncthreads();
+
+    for (int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            shared_sum[tid] += shared_sum[tid + stride];
+            shared_sq[tid] += shared_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const float sum = shared_sum[0];
+        const float count = (float)tile_len;
+        const float mean_delta = sum / count;
+        const float m2 = fmaxf(shared_sq[0] - sum * mean_delta, 0.0f);
+        const int stats_index = row * n_tiles + tile;
+        partial_mean[stats_index] = anchor + mean_delta;
+        partial_m2[stats_index] = m2;
+    }
+}
+
+__global__ void normalize_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const float* __restrict__ partial_mean,
+    const float* __restrict__ partial_m2,
+    float* __restrict__ output,
+    int n,
+    int n_tiles,
+    float eps) {
+    const int row_tile = blockIdx.x;
+    const int row = row_tile / n_tiles;
+    const int tile = row_tile - row * n_tiles;
+    const int tid = threadIdx.x;
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    int count = 0;
+
+    for (int p = tid; p < n_tiles; p += blockDim.x) {
+        const int start = p * kTileSize;
+        const int tile_count = min(n - start, kTileSize);
+        const int stats_index = row * n_tiles + p;
+        merge_welford(
+            mean, m2, count,
+            partial_mean[stats_index], partial_m2[stats_index], tile_count);
+    }
+
+    __shared__ float shared_mean[kBlockSize];
+    __shared__ float shared_m2[kBlockSize];
+    __shared__ int shared_count[kBlockSize];
+
+    shared_mean[tid] = mean;
+    shared_m2[tid] = m2;
+    shared_count[tid] = count;
+    __syncthreads();
+
+    for (int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            merge_welford(
+                shared_mean[tid], shared_m2[tid], shared_count[tid],
+                shared_mean[tid + stride], shared_m2[tid + stride],
+                shared_count[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    const float inv_std = rsqrtf(shared_m2[0] / (float)n + eps);
+    const int tile_start = tile * kTileSize;
+    const int tile_len = min(n - tile_start, kTileSize);
+    const int base = row * n + tile_start;
+
+    if ((base & 3) == 0) {
+        const int vec_count = tile_len / 4;
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        const float4* w4 = reinterpret_cast<const float4*>(weight + tile_start);
+        const float4* b4 = reinterpret_cast<const float4*>(bias + tile_start);
+        float4* y4 = reinterpret_cast<float4*>(output + base);
+
+        for (int v = tid; v < vec_count; v += blockDim.x) {
+            const float4 a = x4[v];
+            const float4 w = w4[v];
+            const float4 b = b4[v];
+            float4 y;
+            y.x = (a.x - shared_mean[0]) * inv_std * w.x + b.x;
+            y.y = (a.y - shared_mean[0]) * inv_std * w.y + b.y;
+            y.z = (a.z - shared_mean[0]) * inv_std * w.z + b.z;
+            y.w = (a.w - shared_mean[0]) * inv_std * w.w + b.w;
+            y4[v] = y;
+        }
+
+        for (int i = vec_count * 4 + tid; i < tile_len; i += blockDim.x) {
+            const int param_index = tile_start + i;
+            const float normalized = (x[base + i] - shared_mean[0]) * inv_std;
+            output[base + i] =
+                normalized * weight[param_index] + bias[param_index];
+        }
+    } else {
+        for (int i = tid; i < tile_len; i += blockDim.x) {
+            const int param_index = tile_start + i;
+            const float normalized = (x[base + i] - shared_mean[0]) * inv_std;
+            output[base + i] =
+                normalized * weight[param_index] + bias[param_index];
+        }
+    }
+}
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    double eps) {
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int n = static_cast<int>(weight.numel());
+    const int rows = static_cast<int>(x.numel() / n);
+    const int n_tiles = (n + kTileSize - 1) / kTileSize;
+
+    auto output = torch::empty_like(x);
+    auto partial_mean = torch::empty({rows, n_tiles}, x.options());
+    auto partial_m2 = torch::empty({rows, n_tiles}, x.options());
+
+    const auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
+    const int grid_size = rows * n_tiles;
+
+    partial_stats_kernel<<<grid_size, kBlockSize, 0, stream>>>(
+        x.data_ptr<float>(),
+        partial_mean.data_ptr<float>(),
+        partial_m2.data_ptr<float>(),
+        n,
+        n_tiles);
+
+    normalize_kernel<<<grid_size, kBlockSize, 0, stream>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        partial_mean.data_ptr<float>(),
+        partial_m2.data_ptr<float>(),
+        output.data_ptr<float>(),
+        n,
+        n_tiles,
+        static_cast<float>(eps));
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
+"""
+
+_layer_norm_module = load_inline(
+    name="large_row_layer_norm_optimized",
+    cpp_sources=_layer_norm_cpp,
+    cuda_sources=_layer_norm_cuda,
+    functions=["layer_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, normalized_shape: tuple):
+        super().__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.contiguous()
+        weight = self.ln.weight.contiguous()
+        bias = self.ln.bias.contiguous()
+        return _layer_norm_module.layer_norm_cuda(
+            x, weight, bias, self.ln.eps
+        )
+```''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_layer_norm_cpp = r"""
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    double eps);
+"""
+
+_layer_norm_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+
+constexpr int kTileSize = 32768;
+constexpr int kBlockSize = 256;
+
+__device__ __forceinline__ void merge_welford(
+    float& mean_a, float& m2_a, int& count_a,
+    float mean_b, float m2_b, int count_b) {
+    if (count_b == 0) return;
+    if (count_a == 0) {
+        mean_a = mean_b;
+        m2_a = m2_b;
+        count_a = count_b;
+        return;
+    }
+
+    const int total = count_a + count_b;
+    const float delta = mean_b - mean_a;
+    m2_a += m2_b + delta * delta *
+        ((float)count_a * (float)count_b / (float)total);
+    mean_a += delta * ((float)count_b / (float)total);
+    count_a = total;
+}
+
+__global__ void partial_stats_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ partial_mean,
+    float* __restrict__ partial_m2,
+    int n,
+    int n_tiles) {
+    const int row_tile = blockIdx.x;
+    const int row = row_tile / n_tiles;
+    const int tile = row_tile - row * n_tiles;
+    const int tile_start = tile * kTileSize;
+    const int remaining = n - tile_start;
+    const int tile_len = remaining < kTileSize ? remaining : kTileSize;
+    const int base = row * n + tile_start;
+    const int tid = threadIdx.x;
+
+    // Center around an input value so the sum-of-squares calculation is
+    // performed on small differences rather than large global moments.
+    const float anchor = x[base];
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+
+    if ((base & 3) == 0) {
+        const int vec_count = tile_len / 4;
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+
+        for (int v = tid; v < vec_count; v += blockDim.x) {
+            const float4 a = x4[v];
+            const float d0 = a.x - anchor;
+            const float d1 = a.y - anchor;
+            const float d2 = a.z - anchor;
+            const float d3 = a.w - anchor;
+            s0 += d0;
+            s1 += d1;
+            s2 += d2;
+            s3 += d3;
+            q0 += d0 * d0;
+            q1 += d1 * d1;
+            q2 += d2 * d2;
+            q3 += d3 * d3;
+        }
+
+        for (int i = vec_count * 4 + tid; i < tile_len; i += blockDim.x) {
+            const float d = x[base + i] - anchor;
+            s0 += d;
+            q0 += d * d;
+        }
+    } else {
+        for (int i = tid; i < tile_len; i += blockDim.x) {
+            const float d = x[base + i] - anchor;
+            s0 += d;
+            q0 += d * d;
+        }
+    }
+
+    __shared__ float shared_sum[kBlockSize];
+    __shared__ float shared_sq[kBlockSize];
+
+    shared_sum[tid] = (s0 + s1) + (s2 + s3);
+    shared_sq[tid] = (q0 + q1) + (q2 + q3);
+    __syncthreads();
+
+    for (int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            shared_sum[tid] += shared_sum[tid + stride];
+            shared_sq[tid] += shared_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const float sum = shared_sum[0];
+        const float mean_delta = sum / (float)tile_len;
+        const float m2 = fmaxf(shared_sq[0] - sum * mean_delta, 0.0f);
+        const int stats_index = row * n_tiles + tile;
+        partial_mean[stats_index] = anchor + mean_delta;
+        partial_m2[stats_index] = m2;
+    }
+}
+
+__global__ void normalize_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const float* __restrict__ partial_mean,
+    const float* __restrict__ partial_m2,
+    float* __restrict__ output,
+    int n,
+    int n_tiles,
+    float eps) {
+    const int row_tile = blockIdx.x;
+    const int row = row_tile / n_tiles;
+    const int tile = row_tile - row * n_tiles;
+    const int tid = threadIdx.x;
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    int count = 0;
+
+    for (int p = tid; p < n_tiles; p += blockDim.x) {
+        const int start = p * kTileSize;
+        const int remaining = n - start;
+        const int tile_count = remaining < kTileSize ? remaining : kTileSize;
+        const int stats_index = row * n_tiles + p;
+        merge_welford(
+            mean, m2, count,
+            partial_mean[stats_index], partial_m2[stats_index], tile_count);
+    }
+
+    __shared__ float shared_mean[kBlockSize];
+    __shared__ float shared_m2[kBlockSize];
+    __shared__ int shared_count[kBlockSize];
+
+    shared_mean[tid] = mean;
+    shared_m2[tid] = m2;
+    shared_count[tid] = count;
+    __syncthreads();
+
+    for (int stride = kBlockSize / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            merge_welford(
+                shared_mean[tid], shared_m2[tid], shared_count[tid],
+                shared_mean[tid + stride], shared_m2[tid + stride],
+                shared_count[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    const float inv_std = rsqrtf(shared_m2[0] / (float)n + eps);
+    const int tile_start = tile * kTileSize;
+    const int remaining = n - tile_start;
+    const int tile_len = remaining < kTileSize ? remaining : kTileSize;
+    const int base = row * n + tile_start;
+
+    if ((base & 3) == 0) {
+        const int vec_count = tile_len / 4;
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        const float4* w4 = reinterpret_cast<const float4*>(weight + tile_start);
+        const float4* b4 = reinterpret_cast<const float4*>(bias + tile_start);
+        float4* y4 = reinterpret_cast<float4*>(output + base);
+
+        for (int v = tid; v < vec_count; v += blockDim.x) {
+            const float4 a = x4[v];
+            const float4 w = w4[v];
+            const float4 b = b4[v];
+            float4 y;
+            y.x = (a.x - shared_mean[0]) * inv_std * w.x + b.x;
+            y.y = (a.y - shared_mean[0]) * inv_std * w.y + b.y;
+            y.z = (a.z - shared_mean[0]) * inv_std * w.z + b.z;
+            y.w = (a.w - shared_mean[0]) * inv_std * w.w + b.w;
+            y4[v] = y;
+        }
+
+        for (int i = vec_count * 4 + tid; i < tile_len; i += blockDim.x) {
+            const int param_index = tile_start + i;
+            const float normalized = (x[base + i] - shared_mean[0]) * inv_std;
+            output[base + i] =
+                normalized * weight[param_index] + bias[param_index];
+        }
+    } else {
+        for (int i = tid; i < tile_len; i += blockDim.x) {
+            const int param_index = tile_start + i;
+            const float normalized = (x[base + i] - shared_mean[0]) * inv_std;
+            output[base + i] =
+                normalized * weight[param_index] + bias[param_index];
+        }
+    }
+}
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    double eps) {
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int n = static_cast<int>(weight.numel());
+    const int rows = static_cast<int>(x.numel() / n);
+    const int n_tiles = (n + kTileSize - 1) / kTileSize;
+
+    auto output = torch::empty_like(x);
+    auto partial_mean = torch::empty({rows, n_tiles}, x.options());
+    auto partial_m2 = torch::empty({rows, n_tiles}, x.options());
+
+    const auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
+    const int grid_size = rows * n_tiles;
+
+    partial_stats_kernel<<<grid_size, kBlockSize, 0, stream>>>(
+        x.data_ptr<float>(),
+        partial_mean.data_ptr<float>(),
+        partial_m2.data_ptr<float>(),
+        n,
+        n_tiles);
+
+    normalize_kernel<<<grid_size, kBlockSize, 0, stream>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        partial_mean.data_ptr<float>(),
+        partial_m2.data_ptr<float>(),
+        output.data_ptr<float>(),
+        n,
+        n_tiles,
+        static_cast<float>(eps));
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
+"""
+
+_layer_norm_module = load_inline(
+    name="large_row_layer_norm_optimized",
+    cpp_sources=_layer_norm_cpp,
+    cuda_sources=_layer_norm_cuda,
+    functions=["layer_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, normalized_shape: tuple):
+        super().__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.contiguous()
+        weight = self.ln.weight.contiguous()
+        bias = self.ln.bias.contiguous()
+        return _layer_norm_module.layer_norm_cuda(
+            x, weight, bias, self.ln.eps
+        )
+''',
+score=0.811,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 0.80 ms):', 'GPU kernels: normalize_kernel(float const*, float const*, float const*, float const*, float const*, float*, int, int, fl... 0.58 ms (73%); partial_stats_kernel(float const*, float*, float*, int, int) 0.21 ms (27%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'normalize_kernel(const float *, const float *, const float *, const float *, const floa...: 0.58 ms, DRAM 86% of peak, SM 5%, occupancy 102%, tensor pipe 0%, L1 hit 0%, L2 hit 59%, 31 registers/thread', 'partial_stats_kernel(const float *, float *, float *, int, int): 0.19 ms, DRAM 91% of peak, SM 14%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 23%, 26 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''### Selected optimization: Use CUDA warp-level primitives for synchronization (optimization 5)
+
+Both kernels perform block-wide reductions with shared-memory trees and repeated `__syncthreads()`. Replace those trees with warp-level shuffle reductions, retaining the existing two-kernel algorithm and memory access patterns.
+
+- In `partial_stats_kernel`, each lane first accumulates its sum and squared-difference sum as it does now. Reduce both values within each warp using `__shfl_down_sync`; have each warp’s lane 0 write its two aggregates to shared memory. After one block-wide barrier, warp 0 reduces the eight warp aggregates and lane 0 writes the partial statistics.
+- In `normalize_kernel`, reduce each lane’s `(mean, m2, count)` tuple within its warp using shuffle operations and the existing Welford merge formula. Store the eight warp results in shared memory, synchronize once, then have warp 0 merge those results. The resulting row mean and inverse standard deviation are used by the existing normalization loop.
+
+This preserves the numerical method and avoids changing global-memory traffic, while replacing the multi-step shared-memory reduction trees with warp shuffles and one block barrier per reduction. Since the kernels are already close to peak DRAM bandwidth, expect a modest improvement.
+
+Prediction: block-wide reductions in `normalize_kernel` and `partial_stats_kernel`: 0.80 ms -> 0.76 ms; total 0.80 ms -> 0.76 ms; because this removes most shared-memory reduction barriers and associated synchronization overhead.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_layer_norm_cpp = r"""
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    double eps);
+"""
+
+_layer_norm_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime.h>
+
+constexpr int kTileSize = 32768;
+constexpr int kBlockSize = 256;
+constexpr int kWarpSize = 32;
+constexpr int kNumWarps = kBlockSize / kWarpSize;
+
+__device__ __forceinline__ void merge_welford(
+    float& mean_a, float& m2_a, int& count_a,
+    float mean_b, float m2_b, int count_b) {
+    if (count_b == 0) return;
+    if (count_a == 0) {
+        mean_a = mean_b;
+        m2_a = m2_b;
+        count_a = count_b;
+        return;
+    }
+
+    const int total = count_a + count_b;
+    const float delta = mean_b - mean_a;
+    m2_a += m2_b + delta * delta *
+        ((float)count_a * (float)count_b / (float)total);
+    mean_a += delta * ((float)count_b / (float)total);
+    count_a = total;
+}
+
+__global__ void partial_stats_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ partial_mean,
+    float* __restrict__ partial_m2,
+    int n,
+    int n_tiles) {
+    const int row_tile = blockIdx.x;
+    const int row = row_tile / n_tiles;
+    const int tile = row_tile - row * n_tiles;
+    const int tile_start = tile * kTileSize;
+    const int remaining = n - tile_start;
+    const int tile_len = remaining < kTileSize ? remaining : kTileSize;
+    const int base = row * n + tile_start;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarpSize - 1);
+    const int warp = tid / kWarpSize;
+
+    const float anchor = x[base];
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+
+    if ((base & 3) == 0) {
+        const int vec_count = tile_len / 4;
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+
+        for (int v = tid; v < vec_count; v += blockDim.x) {
+            const float4 a = x4[v];
+            const float d0 = a.x - anchor;
+            const float d1 = a.y - anchor;
+            const float d2 = a.z - anchor;
+            const float d3 = a.w - anchor;
+            s0 += d0;
+            s1 += d1;
+            s2 += d2;
+            s3 += d3;
+            q0 += d0 * d0;
+            q1 += d1 * d1;
+            q2 += d2 * d2;
+            q3 += d3 * d3;
+        }
+
+        for (int i = vec_count * 4 + tid; i < tile_len; i += blockDim.x) {
+            const float d = x[base + i] - anchor;
+            s0 += d;
+            q0 += d * d;
+        }
+    } else {
+        for (int i = tid; i < tile_len; i += blockDim.x) {
+            const float d = x[base + i] - anchor;
+            s0 += d;
+            q0 += d * d;
+        }
+    }
+
+    float sum = (s0 + s1) + (s2 + s3);
+    float sq = (q0 + q1) + (q2 + q3);
+
+    constexpr unsigned int kFullWarpMask = 0xffffffffu;
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(kFullWarpMask, sum, offset);
+        sq += __shfl_down_sync(kFullWarpMask, sq, offset);
+    }
+
+    __shared__ float warp_sum[kNumWarps];
+    __shared__ float warp_sq[kNumWarps];
+
+    if (lane == 0) {
+        warp_sum[warp] = sum;
+        warp_sq[warp] = sq;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float block_sum = lane < kNumWarps ? warp_sum[lane] : 0.0f;
+        float block_sq = lane < kNumWarps ? warp_sq[lane] : 0.0f;
+
+        for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+            block_sum += __shfl_down_sync(kFullWarpMask, block_sum, offset);
+            block_sq += __shfl_down_sync(kFullWarpMask, block_sq, offset);
+        }
+
+        if (lane == 0) {
+            const float mean_delta = block_sum / (float)tile_len;
+            const float m2 = fmaxf(block_sq - block_sum * mean_delta, 0.0f);
+            const int stats_index = row * n_tiles + tile;
+            partial_mean[stats_index] = anchor + mean_delta;
+            partial_m2[stats_index] = m2;
+        }
+    }
+}
+
+__global__ void normalize_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const float* __restrict__ partial_mean,
+    const float* __restrict__ partial_m2,
+    float* __restrict__ output,
+    int n,
+    int n_tiles,
+    float eps) {
+    const int row_tile = blockIdx.x;
+    const int row = row_tile / n_tiles;
+    const int tile = row_tile - row * n_tiles;
+    const int tid = threadIdx.x;
+    const int lane = tid & (kWarpSize - 1);
+    const int warp = tid / kWarpSize;
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    int count = 0;
+
+    for (int p = tid; p < n_tiles; p += blockDim.x) {
+        const int start = p * kTileSize;
+        const int remaining = n - start;
+        const int tile_count = remaining < kTileSize ? remaining : kTileSize;
+        const int stats_index = row * n_tiles + p;
+        merge_welford(
+            mean, m2, count,
+            partial_mean[stats_index], partial_m2[stats_index], tile_count);
+    }
+
+    constexpr unsigned int kFullWarpMask = 0xffffffffu;
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        const float other_mean = __shfl_down_sync(kFullWarpMask, mean, offset);
+        const float other_m2 = __shfl_down_sync(kFullWarpMask, m2, offset);
+        const int other_count = __shfl_down_sync(kFullWarpMask, count, offset);
+
+        if (lane < kWarpSize - offset) {
+            merge_welford(mean, m2, count, other_mean, other_m2, other_count);
+        }
+    }
+
+    __shared__ float warp_mean[kNumWarps];
+    __shared__ float warp_m2[kNumWarps];
+    __shared__ int warp_count[kNumWarps];
+
+    if (lane == 0) {
+        warp_mean[warp] = mean;
+        warp_m2[warp] = m2;
+        warp_count[warp] = count;
+    }
+    __syncthreads();
+
+    // Each warp independently combines the eight warp aggregates. This
+    // avoids a second block-wide barrier to broadcast warp 0\'s result.
+    float row_mean = lane < kNumWarps ? warp_mean[lane] : 0.0f;
+    float row_m2 = lane < kNumWarps ? warp_m2[lane] : 0.0f;
+    int row_count = lane < kNumWarps ? warp_count[lane] : 0;
+
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        const float other_mean = __shfl_down_sync(kFullWarpMask, row_mean, offset);
+        const float other_m2 = __shfl_down_sync(kFullWarpMask, row_m2, offset);
+        const int other_count = __shfl_down_sync(kFullWarpMask, row_count, offset);
+
+        if (lane < kWarpSize - offset) {
+            merge_welford(
+                row_mean, row_m2, row_count,
+                other_mean, other_m2, other_count);
+        }
+    }
+
+    row_mean = __shfl_sync(kFullWarpMask, row_mean, 0);
+    row_m2 = __shfl_sync(kFullWarpMask, row_m2, 0);
+    const float inv_std = rsqrtf(row_m2 / (float)n + eps);
+
+    const int tile_start = tile * kTileSize;
+    const int remaining = n - tile_start;
+    const int tile_len = remaining < kTileSize ? remaining : kTileSize;
+    const int base = row * n + tile_start;
+
+    if ((base & 3) == 0) {
+        const int vec_count = tile_len / 4;
+        const float4* x4 = reinterpret_cast<const float4*>(x + base);
+        const float4* w4 = reinterpret_cast<const float4*>(weight + tile_start);
+        const float4* b4 = reinterpret_cast<const float4*>(bias + tile_start);
+        float4* y4 = reinterpret_cast<float4*>(output + base);
+
+        for (int v = tid; v < vec_count; v += blockDim.x) {
+            const float4 a = x4[v];
+            const float4 w = w4[v];
+            const float4 b = b4[v];
+            float4 y;
+            y.x = (a.x - row_mean) * inv_std * w.x + b.x;
+            y.y = (a.y - row_mean) * inv_std * w.y + b.y;
+            y.z = (a.z - row_mean) * inv_std * w.z + b.z;
+            y.w = (a.w - row_mean) * inv_std * w.w + b.w;
+            y4[v] = y;
+        }
+
+        for (int i = vec_count * 4 + tid; i < tile_len; i += blockDim.x) {
+            const int param_index = tile_start + i;
+            const float normalized = (x[base + i] - row_mean) * inv_std;
+            output[base + i] =
+                normalized * weight[param_index] + bias[param_index];
+        }
+    } else {
+        for (int i = tid; i < tile_len; i += blockDim.x) {
+            const int param_index = tile_start + i;
+            const float normalized = (x[base + i] - row_mean) * inv_std;
+            output[base + i] =
+                normalized * weight[param_index] + bias[param_index];
+        }
+    }
+}
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias,
+    double eps) {
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int n = static_cast<int>(weight.numel());
+    const int rows = static_cast<int>(x.numel() / n);
+    const int n_tiles = (n + kTileSize - 1) / kTileSize;
+
+    auto output = torch::empty_like(x);
+    auto partial_mean = torch::empty({rows, n_tiles}, x.options());
+    auto partial_m2 = torch::empty({rows, n_tiles}, x.options());
+
+    const auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
+    const int grid_size = rows * n_tiles;
+
+    partial_stats_kernel<<<grid_size, kBlockSize, 0, stream>>>(
+        x.data_ptr<float>(),
+        partial_mean.data_ptr<float>(),
+        partial_m2.data_ptr<float>(),
+        n,
+        n_tiles);
+
+    normalize_kernel<<<grid_size, kBlockSize, 0, stream>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        partial_mean.data_ptr<float>(),
+        partial_m2.data_ptr<float>(),
+        output.data_ptr<float>(),
+        n,
+        n_tiles,
+        static_cast<float>(eps));
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
+"""
+
+_layer_norm_module = load_inline(
+    name="large_row_layer_norm_warp_reductions",
+    cpp_sources=_layer_norm_cpp,
+    cuda_sources=_layer_norm_cuda,
+    functions=["layer_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, normalized_shape: tuple):
+        super().__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.contiguous()
+        weight = self.ln.weight.contiguous()
+        bias = self.ln.bias.contiguous()
+        return _layer_norm_module.layer_norm_cuda(
+            x, weight, bias, self.ln.eps
+        )
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)

@@ -1,0 +1,1373 @@
+{'correct': True, 'latency': 10.7}
+Prev latency: 12.2
+New latency: 10.7
+Plan: The 1.58 ms `aten::add_` is the Conv2d bias being applied as a separate full-tensor pass. I would keep the same convolution weights and bias, but run `F.conv2d` without its bias and pass `self.conv.bias` to the existing CUDA postprocessing. Add that bias in both the statistics and output kernels, before the existing postprocessing bias and scale. This removes the separate PyTorch add and its read/write of the full convolution output, while preserving the operation order.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_postprocess_cpp = r"""
+#include <torch/extension.h>
+
+torch::Tensor postprocess_cuda(
+    torch::Tensor input,
+    torch::Tensor conv_bias,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor norm_weight,
+    torch::Tensor norm_bias,
+    int64_t groups);
+"""
+
+_postprocess_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__device__ __forceinline__ float transformed_value(
+    const float* input,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    int64_t base,
+    int64_t local_idx,
+    int64_t spatial,
+    int64_t group,
+    int64_t channels_per_group) {
+    const int64_t channel = group * channels_per_group + local_idx / spatial;
+    const float v = (input[base + local_idx] + conv_bias[channel] + bias[channel])
+        * scale[channel];
+    return 1.0f / (1.0f + __expf(-v));
+}
+
+__global__ void partial_statistics_kernel(
+    const float* input,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    float* partials,
+    int64_t groups,
+    int64_t channels,
+    int64_t spatial,
+    int64_t channels_per_group,
+    int64_t group_size,
+    int chunks,
+    int64_t total_groups,
+    int chunk_size) {
+    constexpr int THREADS = 256;
+    __shared__ float means[THREADS];
+    __shared__ float m2s[THREADS];
+    __shared__ int counts[THREADS];
+
+    const int64_t block = blockIdx.x;
+    const int64_t group_id = block / chunks;
+    const int chunk = block % chunks;
+    if (group_id >= total_groups) return;
+
+    const int64_t n = group_id / groups;
+    const int64_t group = group_id % groups;
+    const int64_t base = n * channels * spatial
+        + group * channels_per_group * spatial;
+    const int64_t start = static_cast<int64_t>(chunk) * chunk_size;
+    const int64_t end = min(start + chunk_size, group_size);
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    int count = 0;
+
+    for (int64_t idx = start + threadIdx.x; idx < end; idx += THREADS) {
+        const float value = transformed_value(
+            input, conv_bias, bias, scale, base, idx, spatial,
+            group, channels_per_group);
+        ++count;
+        const float delta = value - mean;
+        mean += delta / static_cast<float>(count);
+        const float delta2 = value - mean;
+        m2 += delta * delta2;
+    }
+
+    means[threadIdx.x] = mean;
+    m2s[threadIdx.x] = m2;
+    counts[threadIdx.x] = count;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            const int count_a = counts[threadIdx.x];
+            const int count_b = counts[threadIdx.x + stride];
+            if (count_b != 0) {
+                if (count_a == 0) {
+                    means[threadIdx.x] = means[threadIdx.x + stride];
+                    m2s[threadIdx.x] = m2s[threadIdx.x + stride];
+                    counts[threadIdx.x] = count_b;
+                } else {
+                    const float delta =
+                        means[threadIdx.x + stride] - means[threadIdx.x];
+                    const int combined = count_a + count_b;
+                    means[threadIdx.x] +=
+                        delta * (static_cast<float>(count_b) / combined);
+                    m2s[threadIdx.x] += m2s[threadIdx.x + stride]
+                        + delta * delta
+                            * (static_cast<float>(count_a) * count_b / combined);
+                    counts[threadIdx.x] = combined;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const int64_t partial_idx = (group_id * chunks + chunk) * 3;
+        partials[partial_idx] = means[0];
+        partials[partial_idx + 1] = m2s[0];
+        partials[partial_idx + 2] = static_cast<float>(counts[0]);
+    }
+}
+
+__global__ void group_statistics_kernel(
+    const float* partials,
+    float* statistics,
+    int chunks,
+    int64_t total_groups) {
+    const int64_t group_id = blockIdx.x;
+    if (group_id >= total_groups || threadIdx.x != 0) return;
+
+    float count = 0.0f;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int64_t idx = (group_id * chunks + chunk) * 3;
+        const float next_mean = partials[idx];
+        const float next_m2 = partials[idx + 1];
+        const float next_count = partials[idx + 2];
+
+        if (next_count != 0.0f) {
+            if (count == 0.0f) {
+                count = next_count;
+                mean = next_mean;
+                m2 = next_m2;
+            } else {
+                const float delta = next_mean - mean;
+                const float combined = count + next_count;
+                mean += delta * (next_count / combined);
+                m2 += next_m2
+                    + delta * delta * (count * next_count / combined);
+                count = combined;
+            }
+        }
+    }
+
+    const float variance = m2 / count;
+    statistics[group_id * 2] = mean;
+    statistics[group_id * 2 + 1] = rsqrtf(variance + 1.0e-5f);
+}
+
+__global__ void output_kernel(
+    const float* input,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    const float* norm_weight,
+    const float* norm_bias,
+    const float* statistics,
+    float* output,
+    int64_t numel,
+    int64_t channels,
+    int64_t spatial,
+    int64_t groups,
+    int64_t channels_per_group) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= numel) return;
+
+    const int64_t channel = (idx / spatial) % channels;
+    const int64_t n = idx / (channels * spatial);
+    const int64_t group = channel / channels_per_group;
+    const int64_t group_id = n * groups + group;
+    const float mean = statistics[group_id * 2];
+    const float rstd = statistics[group_id * 2 + 1];
+
+    const float v = (input[idx] + conv_bias[channel] + bias[channel])
+        * scale[channel];
+    const float z = 1.0f / (1.0f + __expf(-v));
+    output[idx] = (z - mean) * rstd * norm_weight[channel] + norm_bias[channel];
+}
+
+torch::Tensor postprocess_cuda(
+    torch::Tensor input,
+    torch::Tensor conv_bias,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor norm_weight,
+    torch::Tensor norm_bias,
+    int64_t groups) {
+    TORCH_CHECK(input.is_cuda(), "input must be a CUDA tensor");
+    TORCH_CHECK(input.scalar_type() == torch::kFloat32,
+                "input must be float32");
+    TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
+
+    const int64_t batch = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t spatial = input.size(2) * input.size(3);
+    TORCH_CHECK(groups > 0 && channels % groups == 0,
+                "invalid number of groups");
+
+    const int64_t channels_per_group = channels / groups;
+    const int64_t group_size = channels_per_group * spatial;
+    const int64_t total_groups = batch * groups;
+    constexpr int chunk_size = 4096;
+    const int chunks =
+        static_cast<int>((group_size + chunk_size - 1) / chunk_size);
+
+    auto partials = torch::empty({total_groups, chunks, 3}, input.options());
+    auto statistics = torch::empty({total_groups, 2}, input.options());
+    auto output = torch::empty_like(input);
+
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int64_t partial_blocks = total_groups * chunks;
+
+    partial_statistics_kernel<<<
+        static_cast<unsigned int>(partial_blocks), 256, 0, stream>>>(
+        input.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        groups,
+        channels,
+        spatial,
+        channels_per_group,
+        group_size,
+        chunks,
+        total_groups,
+        chunk_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    group_statistics_kernel<<<
+        static_cast<unsigned int>(total_groups), 32, 0, stream>>>(
+        partials.data_ptr<float>(),
+        statistics.data_ptr<float>(),
+        chunks,
+        total_groups);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    constexpr int output_threads = 256;
+    const int64_t output_blocks =
+        (input.numel() + output_threads - 1) / output_threads;
+    output_kernel<<<
+        static_cast<unsigned int>(output_blocks), output_threads, 0, stream>>>(
+        input.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        norm_weight.data_ptr<float>(),
+        norm_bias.data_ptr<float>(),
+        statistics.data_ptr<float>(),
+        output.data_ptr<float>(),
+        input.numel(),
+        channels,
+        spatial,
+        groups,
+        channels_per_group);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return output;
+}
+"""
+
+_postprocess = load_inline(
+    name="fused_postprocess_groupnorm_cuda_with_conv_bias",
+    cpp_sources=_postprocess_cpp,
+    cuda_sources=_postprocess_cuda,
+    functions=["postprocess_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        # Compute the convolution without its separate PyTorch bias-add pass.
+        x = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _postprocess.postprocess_cuda(
+            x,
+            self.conv.bias,
+            self.bias,
+            self.scale,
+            self.group_norm.weight,
+            self.group_norm.bias,
+            self.group_norm.num_groups,
+        )
+```
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, adds a bias term, scales, applies sigmoid, and performs group normalization.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, num_groups, bias_shape, scale_shape):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape)) 
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = x + self.bias
+        x = x * self.scale
+        x = torch.sigmoid(x)
+        x = self.group_norm(x)
+        return x
+
+batch_size = 128
+in_channels = 8
+out_channels = 32
+height = width = 256
+kernel_size = 3
+num_groups = 8
+bias_shape = (out_channels, 1, 1)
+scale_shape = (out_channels, 1, 1)
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, num_groups, bias_shape, scale_shape]''',
+score=14.9,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 19.13 ms):', 'GPU kernels: _5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1 7.32 ms (38%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 4.40 ms (23%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<fl... 2.20 ms (12%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::(anonymous names... 2.14 ms (11%); void at::native::(anonymous namespace)::RowwiseMomentsCUDAKernel<float, float>(long, float, float const*, f... 1.54 ms (8%); void at::native::vectorized_elementwise_kernel<4, at::native::sigmoid_kernel_cuda(at::TensorIteratorBase&):... 1.52 ms (8%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 7.32 ms (38%); aten::native_group_norm 3.69 ms (19%); aten::add_ 2.20 ms (12%); aten::add 2.20 ms (12%); aten::mul 2.20 ms (12%); aten::sigmoid 1.52 ms (8%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", '_5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1: 5.58 ms, DRAM 35% of peak, SM 22%, occupancy 24%, tensor pipe 0%, L1 hit 30%, L2 hit 70%, 126 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 11%, L2 hit 62%, 16 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::BinaryFunctor<f...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 11%, L2 hit 62%, 16 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''### Selected optimization: convert the post-convolution operations to inline CUDA C++
+
+Keep `self.conv` and all parameter initialization unchanged. Replace the Python `add`, `mul`, `sigmoid`, and `GroupNorm` calls with one call to an inline CUDA extension compiled with `load_inline` (`cpp_sources` for the binding and `cuda_sources` for the kernels).
+
+Because GroupNorm needs statistics across each sample’s entire channel group, use three CUDA kernels:
+
+1. **Partial-statistics kernel:** For each `(batch, group)` and chunk of its elements, compute the existing transformation
+   `z = sigmoid((conv_output + bias[channel]) * scale[channel])`.
+   Accumulate a partial Welford `(count, mean, M2)` for `z`; write only those partial statistics, not an intermediate transformed tensor.
+2. **Group-statistics kernel:** Combine the partial Welford results for each `(batch, group)`. Compute the population variance `M2 / count` and `rstd = rsqrt(variance + 1e-5)`, matching PyTorch GroupNorm’s default epsilon and variance convention.
+3. **Output kernel:** Recompute `z` from the convolution output, then write
+   `(z - mean) * rstd * group_norm.weight[channel] + group_norm.bias[channel]`.
+
+For this workload, each group contains `(32 / 8) * 254 * 254 = 258,064` elements. Use chunks for the partial reduction and tiled output blocks; index bias and scale by channel, and statistics by batch and group. Return the output tensor from the extension.
+
+This preserves the original operation order and learned parameters while replacing several full-tensor PyTorch passes with CUDA kernels. The convolution remains a normal PyTorch convolution; the sole optimization is implementing the post-convolution operations in inline CUDA C++.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_postprocess_cpp = r"""
+#include <torch/extension.h>
+
+torch::Tensor postprocess_cuda(
+    torch::Tensor input,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor norm_weight,
+    torch::Tensor norm_bias,
+    int64_t groups);
+"""
+
+_postprocess_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__device__ __forceinline__ float transformed_value(
+    const float* input,
+    const float* bias,
+    const float* scale,
+    int64_t base,
+    int64_t local_idx,
+    int64_t spatial,
+    int64_t group,
+    int64_t channels_per_group) {
+    const int64_t channel = group * channels_per_group + local_idx / spatial;
+    const float v = (input[base + local_idx] + bias[channel]) * scale[channel];
+    return 1.0f / (1.0f + __expf(-v));
+}
+
+__global__ void partial_statistics_kernel(
+    const float* input,
+    const float* bias,
+    const float* scale,
+    float* partials,
+    int64_t groups,
+    int64_t channels,
+    int64_t spatial,
+    int64_t channels_per_group,
+    int64_t group_size,
+    int chunks,
+    int64_t total_groups,
+    int chunk_size) {
+    constexpr int THREADS = 256;
+    __shared__ float means[THREADS];
+    __shared__ float m2s[THREADS];
+    __shared__ int counts[THREADS];
+
+    const int64_t block = blockIdx.x;
+    const int64_t group_id = block / chunks;
+    const int chunk = block % chunks;
+    if (group_id >= total_groups) return;
+
+    const int64_t n = group_id / groups;
+    const int64_t group = group_id % groups;
+    const int64_t base = n * channels * spatial + group * channels_per_group * spatial;
+    const int64_t start = static_cast<int64_t>(chunk) * chunk_size;
+    const int64_t end = min(start + chunk_size, group_size);
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    int count = 0;
+
+    for (int64_t idx = start + threadIdx.x; idx < end; idx += THREADS) {
+        const float value = transformed_value(
+            input, bias, scale, base, idx, spatial, group, channels_per_group);
+        ++count;
+        const float delta = value - mean;
+        mean += delta / static_cast<float>(count);
+        const float delta2 = value - mean;
+        m2 += delta * delta2;
+    }
+
+    means[threadIdx.x] = mean;
+    m2s[threadIdx.x] = m2;
+    counts[threadIdx.x] = count;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            const int count_a = counts[threadIdx.x];
+            const int count_b = counts[threadIdx.x + stride];
+            if (count_b != 0) {
+                if (count_a == 0) {
+                    means[threadIdx.x] = means[threadIdx.x + stride];
+                    m2s[threadIdx.x] = m2s[threadIdx.x + stride];
+                    counts[threadIdx.x] = count_b;
+                } else {
+                    const float delta = means[threadIdx.x + stride] - means[threadIdx.x];
+                    const int combined = count_a + count_b;
+                    means[threadIdx.x] += delta * (static_cast<float>(count_b) / combined);
+                    m2s[threadIdx.x] += m2s[threadIdx.x + stride]
+                        + delta * delta * (static_cast<float>(count_a) * count_b / combined);
+                    counts[threadIdx.x] = combined;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const int64_t partial_idx = (group_id * chunks + chunk) * 3;
+        partials[partial_idx] = means[0];
+        partials[partial_idx + 1] = m2s[0];
+        partials[partial_idx + 2] = static_cast<float>(counts[0]);
+    }
+}
+
+__global__ void group_statistics_kernel(
+    const float* partials,
+    float* statistics,
+    int chunks,
+    int64_t total_groups) {
+    const int64_t group_id = blockIdx.x;
+    if (group_id >= total_groups || threadIdx.x != 0) return;
+
+    float count = 0.0f;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int64_t idx = (group_id * chunks + chunk) * 3;
+        const float next_mean = partials[idx];
+        const float next_m2 = partials[idx + 1];
+        const float next_count = partials[idx + 2];
+
+        if (next_count != 0.0f) {
+            if (count == 0.0f) {
+                count = next_count;
+                mean = next_mean;
+                m2 = next_m2;
+            } else {
+                const float delta = next_mean - mean;
+                const float combined = count + next_count;
+                mean += delta * (next_count / combined);
+                m2 += next_m2 + delta * delta * (count * next_count / combined);
+                count = combined;
+            }
+        }
+    }
+
+    const float variance = m2 / count;
+    statistics[group_id * 2] = mean;
+    statistics[group_id * 2 + 1] = rsqrtf(variance + 1.0e-5f);
+}
+
+__global__ void output_kernel(
+    const float* input,
+    const float* bias,
+    const float* scale,
+    const float* norm_weight,
+    const float* norm_bias,
+    const float* statistics,
+    float* output,
+    int64_t numel,
+    int64_t channels,
+    int64_t spatial,
+    int64_t groups,
+    int64_t channels_per_group) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= numel) return;
+
+    const int64_t channel = (idx / spatial) % channels;
+    const int64_t n = idx / (channels * spatial);
+    const int64_t group = channel / channels_per_group;
+    const int64_t group_id = n * groups + group;
+    const float mean = statistics[group_id * 2];
+    const float rstd = statistics[group_id * 2 + 1];
+
+    const float v = (input[idx] + bias[channel]) * scale[channel];
+    const float z = 1.0f / (1.0f + __expf(-v));
+    output[idx] = (z - mean) * rstd * norm_weight[channel] + norm_bias[channel];
+}
+
+torch::Tensor postprocess_cuda(
+    torch::Tensor input,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor norm_weight,
+    torch::Tensor norm_bias,
+    int64_t groups) {
+    TORCH_CHECK(input.is_cuda(), "input must be a CUDA tensor");
+    TORCH_CHECK(input.scalar_type() == torch::kFloat32, "input must be float32");
+    TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
+
+    const int64_t batch = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t spatial = input.size(2) * input.size(3);
+    TORCH_CHECK(groups > 0 && channels % groups == 0, "invalid number of groups");
+
+    const int64_t channels_per_group = channels / groups;
+    const int64_t group_size = channels_per_group * spatial;
+    const int64_t total_groups = batch * groups;
+    constexpr int chunk_size = 4096;
+    const int chunks = static_cast<int>((group_size + chunk_size - 1) / chunk_size);
+
+    auto partials = torch::empty({total_groups, chunks, 3}, input.options());
+    auto statistics = torch::empty({total_groups, 2}, input.options());
+    auto output = torch::empty_like(input);
+
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int64_t partial_blocks = total_groups * chunks;
+
+    partial_statistics_kernel<<<static_cast<unsigned int>(partial_blocks), 256, 0, stream>>>(
+        input.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        groups,
+        channels,
+        spatial,
+        channels_per_group,
+        group_size,
+        chunks,
+        total_groups,
+        chunk_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    group_statistics_kernel<<<static_cast<unsigned int>(total_groups), 32, 0, stream>>>(
+        partials.data_ptr<float>(),
+        statistics.data_ptr<float>(),
+        chunks,
+        total_groups);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    constexpr int output_threads = 256;
+    const int64_t output_blocks = (input.numel() + output_threads - 1) / output_threads;
+    output_kernel<<<static_cast<unsigned int>(output_blocks), output_threads, 0, stream>>>(
+        input.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        norm_weight.data_ptr<float>(),
+        norm_bias.data_ptr<float>(),
+        statistics.data_ptr<float>(),
+        output.data_ptr<float>(),
+        input.numel(),
+        channels,
+        spatial,
+        groups,
+        channels_per_group);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return output;
+}
+"""
+
+_postprocess = load_inline(
+    name="fused_postprocess_groupnorm_cuda",
+    cpp_sources=_postprocess_cpp,
+    cuda_sources=_postprocess_cuda,
+    functions=["postprocess_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by fused add, multiply, sigmoid, and GroupNorm postprocessing.
+    """
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        x = self.conv(x)
+        return _postprocess.postprocess_cuda(
+            x,
+            self.bias,
+            self.scale,
+            self.group_norm.weight,
+            self.group_norm.bias,
+            self.group_norm.num_groups,
+        )
+
+
+def get_inputs():
+    return [torch.rand(128, 8, 256, 256)]
+
+
+def get_init_inputs():
+    return [8, 32, 3, 8, (32, 1, 1), (32, 1, 1)]
+''',
+score=12.2,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 12.21 ms):', 'GPU kernels: _5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1 5.59 ms (46%); output_kernel(float const*, float const*, float const*, float const*, float const*, float const*, float*, l... 2.89 ms (24%); partial_statistics_kernel(float const*, float const*, float const*, float*, long, long, long, long, long, i... 2.12 ms (17%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 1.58 ms (13%); group_statistics_kernel(float const*, float*, int, long) 0.02 ms (0%); void cudnn::winograd::generateWinogradTilesKernel<0, float, float>(cudnn::winograd::GenerateWinogradTilesPa... 0.00 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 5.60 ms (46%); aten::add_ 1.58 ms (13%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", '_5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1: 5.58 ms, DRAM 35% of peak, SM 22%, occupancy 24%, tensor pipe 0%, L1 hit 30%, L2 hit 70%, 126 registers/thread', 'output_kernel(const float *, const float *, const float *, const float *, const float *...: 2.72 ms, DRAM 50% of peak, SM 81%, occupancy 90%, tensor pipe 0%, L1 hit 43%, L2 hit 62%, 26 registers/thread', 'partial_statistics_kernel(const float *, const float *, const float *, float *, long, l...: 2.09 ms, DRAM 33% of peak, SM 58%, occupancy 62%, tensor pipe 1%, L1 hit 36%, L2 hit 25%, 46 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''The 1.58 ms `aten::add_` is the Conv2d bias being applied as a separate full-tensor pass. I would keep the same convolution weights and bias, but run `F.conv2d` without its bias and pass `self.conv.bias` to the existing CUDA postprocessing. Add that bias in both the statistics and output kernels, before the existing postprocessing bias and scale. This removes the separate PyTorch add and its read/write of the full convolution output, while preserving the operation order.
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_postprocess_cpp = r"""
+#include <torch/extension.h>
+
+torch::Tensor postprocess_cuda(
+    torch::Tensor input,
+    torch::Tensor conv_bias,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor norm_weight,
+    torch::Tensor norm_bias,
+    int64_t groups);
+"""
+
+_postprocess_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__device__ __forceinline__ float transformed_value(
+    const float* input,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    int64_t base,
+    int64_t local_idx,
+    int64_t spatial,
+    int64_t group,
+    int64_t channels_per_group) {
+    const int64_t channel = group * channels_per_group + local_idx / spatial;
+    const float v = (input[base + local_idx] + conv_bias[channel] + bias[channel])
+        * scale[channel];
+    return 1.0f / (1.0f + __expf(-v));
+}
+
+__global__ void partial_statistics_kernel(
+    const float* input,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    float* partials,
+    int64_t groups,
+    int64_t channels,
+    int64_t spatial,
+    int64_t channels_per_group,
+    int64_t group_size,
+    int chunks,
+    int64_t total_groups,
+    int chunk_size) {
+    constexpr int THREADS = 256;
+    __shared__ float means[THREADS];
+    __shared__ float m2s[THREADS];
+    __shared__ int counts[THREADS];
+
+    const int64_t block = blockIdx.x;
+    const int64_t group_id = block / chunks;
+    const int chunk = block % chunks;
+    if (group_id >= total_groups) return;
+
+    const int64_t n = group_id / groups;
+    const int64_t group = group_id % groups;
+    const int64_t base = n * channels * spatial
+        + group * channels_per_group * spatial;
+    const int64_t start = static_cast<int64_t>(chunk) * chunk_size;
+    const int64_t end = min(start + chunk_size, group_size);
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    int count = 0;
+
+    for (int64_t idx = start + threadIdx.x; idx < end; idx += THREADS) {
+        const float value = transformed_value(
+            input, conv_bias, bias, scale, base, idx, spatial,
+            group, channels_per_group);
+        ++count;
+        const float delta = value - mean;
+        mean += delta / static_cast<float>(count);
+        const float delta2 = value - mean;
+        m2 += delta * delta2;
+    }
+
+    means[threadIdx.x] = mean;
+    m2s[threadIdx.x] = m2;
+    counts[threadIdx.x] = count;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            const int count_a = counts[threadIdx.x];
+            const int count_b = counts[threadIdx.x + stride];
+            if (count_b != 0) {
+                if (count_a == 0) {
+                    means[threadIdx.x] = means[threadIdx.x + stride];
+                    m2s[threadIdx.x] = m2s[threadIdx.x + stride];
+                    counts[threadIdx.x] = count_b;
+                } else {
+                    const float delta =
+                        means[threadIdx.x + stride] - means[threadIdx.x];
+                    const int combined = count_a + count_b;
+                    means[threadIdx.x] +=
+                        delta * (static_cast<float>(count_b) / combined);
+                    m2s[threadIdx.x] += m2s[threadIdx.x + stride]
+                        + delta * delta
+                            * (static_cast<float>(count_a) * count_b / combined);
+                    counts[threadIdx.x] = combined;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const int64_t partial_idx = (group_id * chunks + chunk) * 3;
+        partials[partial_idx] = means[0];
+        partials[partial_idx + 1] = m2s[0];
+        partials[partial_idx + 2] = static_cast<float>(counts[0]);
+    }
+}
+
+__global__ void group_statistics_kernel(
+    const float* partials,
+    float* statistics,
+    int chunks,
+    int64_t total_groups) {
+    const int64_t group_id = blockIdx.x;
+    if (group_id >= total_groups || threadIdx.x != 0) return;
+
+    float count = 0.0f;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int64_t idx = (group_id * chunks + chunk) * 3;
+        const float next_mean = partials[idx];
+        const float next_m2 = partials[idx + 1];
+        const float next_count = partials[idx + 2];
+
+        if (next_count != 0.0f) {
+            if (count == 0.0f) {
+                count = next_count;
+                mean = next_mean;
+                m2 = next_m2;
+            } else {
+                const float delta = next_mean - mean;
+                const float combined = count + next_count;
+                mean += delta * (next_count / combined);
+                m2 += next_m2
+                    + delta * delta * (count * next_count / combined);
+                count = combined;
+            }
+        }
+    }
+
+    const float variance = m2 / count;
+    statistics[group_id * 2] = mean;
+    statistics[group_id * 2 + 1] = rsqrtf(variance + 1.0e-5f);
+}
+
+__global__ void output_kernel(
+    const float* input,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    const float* norm_weight,
+    const float* norm_bias,
+    const float* statistics,
+    float* output,
+    int64_t numel,
+    int64_t channels,
+    int64_t spatial,
+    int64_t groups,
+    int64_t channels_per_group) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= numel) return;
+
+    const int64_t channel = (idx / spatial) % channels;
+    const int64_t n = idx / (channels * spatial);
+    const int64_t group = channel / channels_per_group;
+    const int64_t group_id = n * groups + group;
+    const float mean = statistics[group_id * 2];
+    const float rstd = statistics[group_id * 2 + 1];
+
+    const float v = (input[idx] + conv_bias[channel] + bias[channel])
+        * scale[channel];
+    const float z = 1.0f / (1.0f + __expf(-v));
+    output[idx] = (z - mean) * rstd * norm_weight[channel] + norm_bias[channel];
+}
+
+torch::Tensor postprocess_cuda(
+    torch::Tensor input,
+    torch::Tensor conv_bias,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor norm_weight,
+    torch::Tensor norm_bias,
+    int64_t groups) {
+    TORCH_CHECK(input.is_cuda(), "input must be a CUDA tensor");
+    TORCH_CHECK(input.scalar_type() == torch::kFloat32,
+                "input must be float32");
+    TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
+
+    const int64_t batch = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t spatial = input.size(2) * input.size(3);
+    TORCH_CHECK(groups > 0 && channels % groups == 0,
+                "invalid number of groups");
+
+    const int64_t channels_per_group = channels / groups;
+    const int64_t group_size = channels_per_group * spatial;
+    const int64_t total_groups = batch * groups;
+    constexpr int chunk_size = 4096;
+    const int chunks =
+        static_cast<int>((group_size + chunk_size - 1) / chunk_size);
+
+    auto partials = torch::empty({total_groups, chunks, 3}, input.options());
+    auto statistics = torch::empty({total_groups, 2}, input.options());
+    auto output = torch::empty_like(input);
+
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int64_t partial_blocks = total_groups * chunks;
+
+    partial_statistics_kernel<<<
+        static_cast<unsigned int>(partial_blocks), 256, 0, stream>>>(
+        input.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        groups,
+        channels,
+        spatial,
+        channels_per_group,
+        group_size,
+        chunks,
+        total_groups,
+        chunk_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    group_statistics_kernel<<<
+        static_cast<unsigned int>(total_groups), 32, 0, stream>>>(
+        partials.data_ptr<float>(),
+        statistics.data_ptr<float>(),
+        chunks,
+        total_groups);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    constexpr int output_threads = 256;
+    const int64_t output_blocks =
+        (input.numel() + output_threads - 1) / output_threads;
+    output_kernel<<<
+        static_cast<unsigned int>(output_blocks), output_threads, 0, stream>>>(
+        input.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        norm_weight.data_ptr<float>(),
+        norm_bias.data_ptr<float>(),
+        statistics.data_ptr<float>(),
+        output.data_ptr<float>(),
+        input.numel(),
+        channels,
+        spatial,
+        groups,
+        channels_per_group);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return output;
+}
+"""
+
+_postprocess = load_inline(
+    name="fused_postprocess_groupnorm_cuda_with_conv_bias",
+    cpp_sources=_postprocess_cpp,
+    cuda_sources=_postprocess_cuda,
+    functions=["postprocess_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        # Compute the convolution without its separate PyTorch bias-add pass.
+        x = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _postprocess.postprocess_cuda(
+            x,
+            self.conv.bias,
+            self.bias,
+            self.scale,
+            self.group_norm.weight,
+            self.group_norm.bias,
+            self.group_norm.num_groups,
+        )
+```''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+
+_postprocess_cpp = r"""
+#include <torch/extension.h>
+
+torch::Tensor postprocess_cuda(
+    torch::Tensor input,
+    torch::Tensor conv_bias,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor norm_weight,
+    torch::Tensor norm_bias,
+    int64_t groups);
+"""
+
+_postprocess_cuda = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__device__ __forceinline__ float transformed_value(
+    const float* input,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    int64_t base,
+    int64_t local_idx,
+    int64_t spatial,
+    int64_t group,
+    int64_t channels_per_group) {
+    const int64_t channel = group * channels_per_group + local_idx / spatial;
+    const float v =
+        (input[base + local_idx] + conv_bias[channel] + bias[channel])
+        * scale[channel];
+    return 1.0f / (1.0f + __expf(-v));
+}
+
+__global__ void partial_statistics_kernel(
+    const float* input,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    float* partials,
+    int64_t groups,
+    int64_t channels,
+    int64_t spatial,
+    int64_t channels_per_group,
+    int64_t group_size,
+    int chunks,
+    int64_t total_groups,
+    int chunk_size) {
+    constexpr int THREADS = 256;
+    __shared__ float means[THREADS];
+    __shared__ float m2s[THREADS];
+    __shared__ int counts[THREADS];
+
+    const int64_t block = blockIdx.x;
+    const int64_t group_id = block / chunks;
+    const int chunk = block % chunks;
+    if (group_id >= total_groups) return;
+
+    const int64_t n = group_id / groups;
+    const int64_t group = group_id % groups;
+    const int64_t base =
+        n * channels * spatial + group * channels_per_group * spatial;
+    const int64_t start = static_cast<int64_t>(chunk) * chunk_size;
+    const int64_t end = min(start + chunk_size, group_size);
+
+    float mean = 0.0f;
+    float m2 = 0.0f;
+    int count = 0;
+
+    for (int64_t idx = start + threadIdx.x; idx < end; idx += THREADS) {
+        const float value = transformed_value(
+            input, conv_bias, bias, scale, base, idx, spatial,
+            group, channels_per_group);
+        ++count;
+        const float delta = value - mean;
+        mean += delta / static_cast<float>(count);
+        const float delta2 = value - mean;
+        m2 += delta * delta2;
+    }
+
+    means[threadIdx.x] = mean;
+    m2s[threadIdx.x] = m2;
+    counts[threadIdx.x] = count;
+    __syncthreads();
+
+    for (int stride = THREADS / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            const int count_a = counts[threadIdx.x];
+            const int count_b = counts[threadIdx.x + stride];
+            if (count_b != 0) {
+                if (count_a == 0) {
+                    means[threadIdx.x] = means[threadIdx.x + stride];
+                    m2s[threadIdx.x] = m2s[threadIdx.x + stride];
+                    counts[threadIdx.x] = count_b;
+                } else {
+                    const float delta =
+                        means[threadIdx.x + stride] - means[threadIdx.x];
+                    const int combined = count_a + count_b;
+                    means[threadIdx.x] +=
+                        delta * (static_cast<float>(count_b) / combined);
+                    m2s[threadIdx.x] += m2s[threadIdx.x + stride]
+                        + delta * delta
+                            * (static_cast<float>(count_a) * count_b / combined);
+                    counts[threadIdx.x] = combined;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        const int64_t partial_idx = (group_id * chunks + chunk) * 3;
+        partials[partial_idx] = means[0];
+        partials[partial_idx + 1] = m2s[0];
+        partials[partial_idx + 2] = static_cast<float>(counts[0]);
+    }
+}
+
+__global__ void group_statistics_kernel(
+    const float* partials,
+    float* statistics,
+    int chunks,
+    int64_t total_groups) {
+    const int64_t group_id = blockIdx.x;
+    if (group_id >= total_groups || threadIdx.x != 0) return;
+
+    float count = 0.0f;
+    float mean = 0.0f;
+    float m2 = 0.0f;
+
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int64_t idx = (group_id * chunks + chunk) * 3;
+        const float next_mean = partials[idx];
+        const float next_m2 = partials[idx + 1];
+        const float next_count = partials[idx + 2];
+
+        if (next_count != 0.0f) {
+            if (count == 0.0f) {
+                count = next_count;
+                mean = next_mean;
+                m2 = next_m2;
+            } else {
+                const float delta = next_mean - mean;
+                const float combined = count + next_count;
+                mean += delta * (next_count / combined);
+                m2 += next_m2
+                    + delta * delta * (count * next_count / combined);
+                count = combined;
+            }
+        }
+    }
+
+    const float variance = m2 / count;
+    statistics[group_id * 2] = mean;
+    statistics[group_id * 2 + 1] = rsqrtf(variance + 1.0e-5f);
+}
+
+__global__ void output_kernel(
+    const float* input,
+    const float* conv_bias,
+    const float* bias,
+    const float* scale,
+    const float* norm_weight,
+    const float* norm_bias,
+    const float* statistics,
+    float* output,
+    int64_t numel,
+    int64_t channels,
+    int64_t spatial,
+    int64_t groups,
+    int64_t channels_per_group) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= numel) return;
+
+    const int64_t channel = (idx / spatial) % channels;
+    const int64_t n = idx / (channels * spatial);
+    const int64_t group = channel / channels_per_group;
+    const int64_t group_id = n * groups + group;
+    const float mean = statistics[group_id * 2];
+    const float rstd = statistics[group_id * 2 + 1];
+
+    const float v =
+        (input[idx] + conv_bias[channel] + bias[channel]) * scale[channel];
+    const float z = 1.0f / (1.0f + __expf(-v));
+    output[idx] = (z - mean) * rstd * norm_weight[channel] + norm_bias[channel];
+}
+
+torch::Tensor postprocess_cuda(
+    torch::Tensor input,
+    torch::Tensor conv_bias,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor norm_weight,
+    torch::Tensor norm_bias,
+    int64_t groups) {
+    TORCH_CHECK(input.is_cuda(), "input must be a CUDA tensor");
+    TORCH_CHECK(input.scalar_type() == torch::kFloat32,
+                "input must be float32");
+    TORCH_CHECK(input.is_contiguous(), "input must be contiguous");
+
+    const int64_t batch = input.size(0);
+    const int64_t channels = input.size(1);
+    const int64_t spatial = input.size(2) * input.size(3);
+    TORCH_CHECK(groups > 0 && channels % groups == 0,
+                "invalid number of groups");
+
+    const int64_t channels_per_group = channels / groups;
+    const int64_t group_size = channels_per_group * spatial;
+    const int64_t total_groups = batch * groups;
+    constexpr int chunk_size = 4096;
+    const int chunks =
+        static_cast<int>((group_size + chunk_size - 1) / chunk_size);
+
+    auto partials = torch::empty({total_groups, chunks, 3}, input.options());
+    auto statistics = torch::empty({total_groups, 2}, input.options());
+    auto output = torch::empty_like(input);
+
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int64_t partial_blocks = total_groups * chunks;
+
+    partial_statistics_kernel<<<
+        static_cast<unsigned int>(partial_blocks), 256, 0, stream>>>(
+        input.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        groups,
+        channels,
+        spatial,
+        channels_per_group,
+        group_size,
+        chunks,
+        total_groups,
+        chunk_size);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    group_statistics_kernel<<<
+        static_cast<unsigned int>(total_groups), 32, 0, stream>>>(
+        partials.data_ptr<float>(),
+        statistics.data_ptr<float>(),
+        chunks,
+        total_groups);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    constexpr int output_threads = 256;
+    const int64_t output_blocks =
+        (input.numel() + output_threads - 1) / output_threads;
+    output_kernel<<<
+        static_cast<unsigned int>(output_blocks), output_threads, 0, stream>>>(
+        input.data_ptr<float>(),
+        conv_bias.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        scale.data_ptr<float>(),
+        norm_weight.data_ptr<float>(),
+        norm_bias.data_ptr<float>(),
+        statistics.data_ptr<float>(),
+        output.data_ptr<float>(),
+        input.numel(),
+        channels,
+        spatial,
+        groups,
+        channels_per_group);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return output;
+}
+"""
+
+_postprocess = load_inline(
+    name="fused_postprocess_groupnorm_cuda_with_conv_bias",
+    cpp_sources=_postprocess_cpp,
+    cuda_sources=_postprocess_cuda,
+    functions=["postprocess_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by fused add, multiply, sigmoid, and GroupNorm.
+    The convolution bias is added inside the custom postprocessing kernels.
+    """
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        # Defer convolution bias addition to the postprocessing kernels.
+        x = F.conv2d(
+            x,
+            self.conv.weight,
+            None,
+            self.conv.stride,
+            self.conv.padding,
+            self.conv.dilation,
+            self.conv.groups,
+        )
+        return _postprocess.postprocess_cuda(
+            x,
+            self.conv.bias,
+            self.bias,
+            self.scale,
+            self.group_norm.weight,
+            self.group_norm.bias,
+            self.group_norm.num_groups,
+        )
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)

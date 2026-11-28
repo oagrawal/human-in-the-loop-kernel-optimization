@@ -1,0 +1,1046 @@
+{'correct': True, 'latency': 11.7}
+Prev latency: 11.7
+New latency: 11.7
+Plan: **Plan:** Keep the convolution in PyTorch, but replace the separate affine-sigmoid kernel and `GroupNorm` call with one inline CUDA operation. Its first kernel computes partial moments of the sigmoid-transformed values; its second reduces those partials and writes the normalized, affine-transformed output in place. Tiling the moments lets many blocks process each group, rather than assigning an entire group to one block.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_affine_group_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor group_weight,
+    torch::Tensor group_bias,
+    int64_t num_groups,
+    double eps);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+namespace {
+constexpr int kThreads = 256;
+constexpr int64_t kChunk = 2048;
+
+__device__ __forceinline__ void reduce_pair(
+    float* sums, float* sums_sq, int tid)
+{
+    __syncthreads();
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void partial_moments_kernel(
+    const float* x,
+    const float* bias,
+    const float* scale,
+    float* partials,
+    int64_t channels,
+    int64_t spatial,
+    int64_t channels_per_group,
+    int64_t group_size,
+    int64_t num_groups,
+    int64_t tiles_per_group)
+{
+    const int64_t block = static_cast<int64_t>(blockIdx.x);
+    const int64_t group_id = block / tiles_per_group;
+    const int64_t tile_id = block - group_id * tiles_per_group;
+    const int64_t n = group_id / num_groups;
+    const int64_t group = group_id % num_groups;
+    const int64_t channel_start = group * channels_per_group;
+    const int64_t x_base = n * channels * spatial + channel_start * spatial;
+    const int64_t start = tile_id * kChunk;
+    const int64_t end = min(start + kChunk, group_size);
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int64_t i = start + threadIdx.x; i < end; i += blockDim.x) {
+        const int64_t c = channel_start + i / spatial;
+        const float v = (x[x_base + i] + bias[c]) * scale[c];
+        const float y = 1.0f / (1.0f + expf(-v));
+        sum += y;
+        sum_sq += y * y;
+    }
+
+    __shared__ float sums[kThreads];
+    __shared__ float sums_sq[kThreads];
+    sums[threadIdx.x] = sum;
+    sums_sq[threadIdx.x] = sum_sq;
+    reduce_pair(sums, sums_sq, threadIdx.x);
+
+    if (threadIdx.x == 0) {
+        const int64_t out = (group_id * tiles_per_group + tile_id) * 2;
+        partials[out] = sums[0];
+        partials[out + 1] = sums_sq[0];
+    }
+}
+
+__global__ void normalize_kernel(
+    float* x,
+    const float* bias,
+    const float* scale,
+    const float* group_weight,
+    const float* group_bias,
+    const float* partials,
+    int64_t channels,
+    int64_t spatial,
+    int64_t channels_per_group,
+    int64_t group_size,
+    int64_t num_groups,
+    int64_t tiles_per_group,
+    float eps)
+{
+    const int64_t block = static_cast<int64_t>(blockIdx.x);
+    const int64_t group_id = block / tiles_per_group;
+    const int64_t tile_id = block - group_id * tiles_per_group;
+    const int64_t n = group_id / num_groups;
+    const int64_t group = group_id % num_groups;
+    const int64_t channel_start = group * channels_per_group;
+    const int64_t x_base = n * channels * spatial + channel_start * spatial;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int64_t t = threadIdx.x; t < tiles_per_group; t += blockDim.x) {
+        const int64_t p = (group_id * tiles_per_group + t) * 2;
+        sum += partials[p];
+        sum_sq += partials[p + 1];
+    }
+
+    __shared__ float sums[kThreads];
+    __shared__ float sums_sq[kThreads];
+    sums[threadIdx.x] = sum;
+    sums_sq[threadIdx.x] = sum_sq;
+    reduce_pair(sums, sums_sq, threadIdx.x);
+
+    const float mean = sums[0] / static_cast<float>(group_size);
+    const float variance = fmaxf(
+        sums_sq[0] / static_cast<float>(group_size) - mean * mean, 0.0f);
+    const float rstd = rsqrtf(variance + eps);
+
+    const int64_t start = tile_id * kChunk;
+    const int64_t end = min(start + kChunk, group_size);
+    for (int64_t i = start + threadIdx.x; i < end; i += blockDim.x) {
+        const int64_t c = channel_start + i / spatial;
+        const int64_t index = x_base + i;
+        const float v = (x[index] + bias[c]) * scale[c];
+        const float y = 1.0f / (1.0f + expf(-v));
+        x[index] = ((y - mean) * rstd) * group_weight[c] + group_bias[c];
+    }
+}
+} // namespace
+
+torch::Tensor fused_affine_group_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor group_weight,
+    torch::Tensor group_bias,
+    int64_t num_groups,
+    double eps)
+{
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda() && scale.is_cuda() &&
+                group_weight.is_cuda() && group_bias.is_cuda(),
+                "All inputs must be CUDA tensors");
+    TORCH_CHECK(x.device() == bias.device() && x.device() == scale.device() &&
+                x.device() == group_weight.device() &&
+                x.device() == group_bias.device(),
+                "All inputs must be on the same device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat &&
+                scale.scalar_type() == at::kFloat &&
+                group_weight.scalar_type() == at::kFloat &&
+                group_bias.scalar_type() == at::kFloat,
+                "All inputs must be float32 tensors");
+    TORCH_CHECK(x.is_contiguous() && bias.is_contiguous() &&
+                scale.is_contiguous() && group_weight.is_contiguous() &&
+                group_bias.is_contiguous(),
+                "All inputs must be contiguous");
+    TORCH_CHECK(x.dim() == 4, "x must be a 4D NCHW tensor");
+
+    const int64_t batch = x.size(0);
+    const int64_t channels = x.size(1);
+    const int64_t spatial = x.size(2) * x.size(3);
+    TORCH_CHECK(num_groups > 0 && channels % num_groups == 0,
+                "num_groups must divide the channel count");
+    TORCH_CHECK(bias.numel() == channels && scale.numel() == channels &&
+                group_weight.numel() == channels &&
+                group_bias.numel() == channels,
+                "All affine parameters must contain one value per channel");
+
+    const int64_t channels_per_group = channels / num_groups;
+    const int64_t group_size = channels_per_group * spatial;
+    const int64_t tiles_per_group = (group_size + 2047) / 2048;
+    const int64_t total_groups = batch * num_groups;
+    const int64_t total_blocks = total_groups * tiles_per_group;
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    auto partials = at::empty(
+        {total_groups * tiles_per_group * 2}, x.options());
+    const dim3 grid(static_cast<unsigned int>(total_blocks));
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    partial_moments_kernel<<<grid, kThreads, 0, stream>>>(
+        x.data_ptr<float>(), bias.data_ptr<float>(), scale.data_ptr<float>(),
+        partials.data_ptr<float>(), channels, spatial, channels_per_group,
+        group_size, num_groups, tiles_per_group);
+
+    normalize_kernel<<<grid, kThreads, 0, stream>>>(
+        x.data_ptr<float>(), bias.data_ptr<float>(), scale.data_ptr<float>(),
+        group_weight.data_ptr<float>(), group_bias.data_ptr<float>(),
+        partials.data_ptr<float>(), channels, spatial, channels_per_group,
+        group_size, num_groups, tiles_per_group, static_cast<float>(eps));
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return x;
+}
+"""
+
+_fused_ops = load_inline(
+    name="modelnew_fused_affine_group_norm",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_affine_group_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        x = self.conv(x)
+        return _fused_ops.fused_affine_group_norm_cuda(
+            x,
+            self.bias,
+            self.scale,
+            self.group_norm.weight,
+            self.group_norm.bias,
+            self.group_norm.num_groups,
+            self.group_norm.eps,
+        )
+```
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, adds a bias term, scales, applies sigmoid, and performs group normalization.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, num_groups, bias_shape, scale_shape):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape)) 
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = x + self.bias
+        x = x * self.scale
+        x = torch.sigmoid(x)
+        x = self.group_norm(x)
+        return x
+
+batch_size = 128
+in_channels = 8
+out_channels = 32
+height = width = 256
+kernel_size = 3
+num_groups = 8
+bias_shape = (out_channels, 1, 1)
+scale_shape = (out_channels, 1, 1)
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, num_groups, bias_shape, scale_shape]''',
+score=14.9,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 19.13 ms):', 'GPU kernels: _5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1 7.32 ms (38%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 4.40 ms (23%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::BinaryFunctor<fl... 2.20 ms (12%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::(anonymous names... 2.14 ms (11%); void at::native::(anonymous namespace)::RowwiseMomentsCUDAKernel<float, float>(long, float, float const*, f... 1.54 ms (8%); void at::native::vectorized_elementwise_kernel<4, at::native::sigmoid_kernel_cuda(at::TensorIteratorBase&):... 1.52 ms (8%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 7.32 ms (38%); aten::native_group_norm 3.69 ms (19%); aten::add_ 2.20 ms (12%); aten::add 2.20 ms (12%); aten::mul 2.20 ms (12%); aten::sigmoid 1.52 ms (8%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", '_5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1: 5.58 ms, DRAM 35% of peak, SM 22%, occupancy 24%, tensor pipe 0%, L1 hit 30%, L2 hit 70%, 126 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 11%, L2 hit 62%, 16 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::BinaryFunctor<f...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 11%, L2 hit 62%, 16 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''**Plan:** Replace the separate bias-add, scale, and sigmoid operations with one inline CUDA kernel. It reads each convolution output value, applies the channel-specific bias and scale, computes sigmoid, and writes the result back in place. Keep the convolution and native GroupNorm unchanged; GroupNorm still receives exactly the same transformed tensor and retains its existing parameters and behavior.
+
+This removes two full-tensor intermediate writes and avoids launching three separate pointwise kernels. The code below puts the C++ and CUDA sources in `cpp_sources` and `cuda_sources` and calls the custom kernel from `ModelNew`.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_affine_sigmoid_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void affine_sigmoid_kernel(
+    float* x,
+    const float* bias,
+    const float* scale,
+    int64_t total,
+    int64_t channels,
+    int64_t spatial)
+{
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) {
+        return;
+    }
+
+    // The input is contiguous NCHW, so each channel occupies `spatial`
+    // consecutive elements.
+    int64_t c = (i / spatial) % channels;
+    float v = (x[i] + bias[c]) * scale[c];
+    x[i] = 1.0f / (1.0f + expf(-v));
+}
+
+torch::Tensor fused_affine_sigmoid_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale)
+{
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda() && scale.is_cuda(),
+                "x, bias, and scale must be CUDA tensors");
+    TORCH_CHECK(x.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat &&
+                scale.scalar_type() == at::kFloat,
+                "x, bias, and scale must be float32 tensors");
+    TORCH_CHECK(x.is_contiguous() && bias.is_contiguous() &&
+                scale.is_contiguous(),
+                "x, bias, and scale must be contiguous");
+    TORCH_CHECK(x.dim() == 4, "x must be a 4D NCHW tensor");
+
+    const int64_t channels = x.size(1);
+    const int64_t spatial = x.size(2) * x.size(3);
+    const int64_t total = x.numel();
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+
+    affine_sigmoid_kernel<<<
+        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            x.data_ptr<float>(),
+            bias.data_ptr<float>(),
+            scale.data_ptr<float>(),
+            total,
+            channels,
+            spatial);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return x;
+}
+"""
+
+_fused_ops = load_inline(
+    name="modelnew_fused_affine_sigmoid",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_affine_sigmoid_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = _fused_ops.fused_affine_sigmoid_cuda(x, self.bias, self.scale)
+        return self.group_norm(x)
+```''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_affine_sigmoid_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void affine_sigmoid_kernel(
+    float* x,
+    const float* bias,
+    const float* scale,
+    int64_t spatial,
+    int64_t channels)
+{
+    // Each grid-y entry represents one batch/channel plane.
+    const int64_t plane = blockIdx.y;
+    const int64_t c = plane % channels;
+    const int64_t offset =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (offset < spatial) {
+        const int64_t i = plane * spatial + offset;
+        const float v = (x[i] + bias[c]) * scale[c];
+        x[i] = 1.0f / (1.0f + expf(-v));
+    }
+}
+
+torch::Tensor fused_affine_sigmoid_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale)
+{
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda() && scale.is_cuda(),
+                "x, bias, and scale must be CUDA tensors");
+    TORCH_CHECK(x.device() == bias.device() && x.device() == scale.device(),
+                "x, bias, and scale must be on the same device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat &&
+                scale.scalar_type() == at::kFloat,
+                "x, bias, and scale must be float32 tensors");
+    TORCH_CHECK(x.is_contiguous() && bias.is_contiguous() &&
+                scale.is_contiguous(),
+                "x, bias, and scale must be contiguous");
+    TORCH_CHECK(x.dim() == 4, "x must be a 4D NCHW tensor");
+
+    const int64_t batch = x.size(0);
+    const int64_t channels = x.size(1);
+    const int64_t spatial = x.size(2) * x.size(3);
+    TORCH_CHECK(bias.numel() == channels && scale.numel() == channels,
+                "bias and scale must contain one value per channel");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    constexpr int threads = 256;
+    const dim3 blocks(
+        static_cast<unsigned int>((spatial + threads - 1) / threads),
+        static_cast<unsigned int>(batch * channels));
+
+    affine_sigmoid_kernel<<<
+        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            x.data_ptr<float>(),
+            bias.data_ptr<float>(),
+            scale.data_ptr<float>(),
+            spatial,
+            channels);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return x;
+}
+"""
+
+_fused_ops = load_inline(
+    name="modelnew_fused_affine_sigmoid",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_affine_sigmoid_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = _fused_ops.fused_affine_sigmoid_cuda(x, self.bias, self.scale)
+        return self.group_norm(x)
+''',
+score=11.7,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 11.63 ms):', 'GPU kernels: _5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1 5.57 ms (48%); affine_sigmoid_kernel(float*, float const*, float const*, long, long) 1.74 ms (15%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 1.58 ms (14%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::(anonymous names... 1.56 ms (13%); void at::native::(anonymous namespace)::RowwiseMomentsCUDAKernel<float, float>(long, float, float const*, f... 1.17 ms (10%); void at::native::(anonymous namespace)::ComputeFusedParamsCUDAKernel<float, float>(long, long, long, float ... 0.00 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 5.57 ms (48%); aten::native_group_norm 2.74 ms (24%); aten::add_ 1.58 ms (14%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", '_5x_cudnn_ampere_scudnn_winograd_128x128_ldg1_ldg4_relu_tile148t_nt_v1: 5.58 ms, DRAM 35% of peak, SM 22%, occupancy 24%, tensor pipe 0%, L1 hit 30%, L2 hit 70%, 126 registers/thread', 'affine_sigmoid_kernel(float *, const float *, const float *, long, long): 1.67 ms, DRAM 81% of peak, SM 55%, occupancy 86%, tensor pipe 2%, L1 hit 65%, L2 hit 62%, 18 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<void at::<unnamed>:...: 1.55 ms, DRAM 88% of peak, SM 42%, occupancy 92%, tensor pipe 3%, L1 hit 20%, L2 hit 62%, 16 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.55 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''**Plan:** Keep the convolution in PyTorch, but replace the separate affine-sigmoid kernel and `GroupNorm` call with one inline CUDA operation. Its first kernel computes partial moments of the sigmoid-transformed values; its second reduces those partials and writes the normalized, affine-transformed output in place. Tiling the moments lets many blocks process each group, rather than assigning an entire group to one block.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_affine_group_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor group_weight,
+    torch::Tensor group_bias,
+    int64_t num_groups,
+    double eps);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+namespace {
+constexpr int kThreads = 256;
+constexpr int64_t kChunk = 2048;
+
+__device__ __forceinline__ void reduce_pair(
+    float* sums, float* sums_sq, int tid)
+{
+    __syncthreads();
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void partial_moments_kernel(
+    const float* x,
+    const float* bias,
+    const float* scale,
+    float* partials,
+    int64_t channels,
+    int64_t spatial,
+    int64_t channels_per_group,
+    int64_t group_size,
+    int64_t num_groups,
+    int64_t tiles_per_group)
+{
+    const int64_t block = static_cast<int64_t>(blockIdx.x);
+    const int64_t group_id = block / tiles_per_group;
+    const int64_t tile_id = block - group_id * tiles_per_group;
+    const int64_t n = group_id / num_groups;
+    const int64_t group = group_id % num_groups;
+    const int64_t channel_start = group * channels_per_group;
+    const int64_t x_base = n * channels * spatial + channel_start * spatial;
+    const int64_t start = tile_id * kChunk;
+    const int64_t end = min(start + kChunk, group_size);
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int64_t i = start + threadIdx.x; i < end; i += blockDim.x) {
+        const int64_t c = channel_start + i / spatial;
+        const float v = (x[x_base + i] + bias[c]) * scale[c];
+        const float y = 1.0f / (1.0f + expf(-v));
+        sum += y;
+        sum_sq += y * y;
+    }
+
+    __shared__ float sums[kThreads];
+    __shared__ float sums_sq[kThreads];
+    sums[threadIdx.x] = sum;
+    sums_sq[threadIdx.x] = sum_sq;
+    reduce_pair(sums, sums_sq, threadIdx.x);
+
+    if (threadIdx.x == 0) {
+        const int64_t out = (group_id * tiles_per_group + tile_id) * 2;
+        partials[out] = sums[0];
+        partials[out + 1] = sums_sq[0];
+    }
+}
+
+__global__ void normalize_kernel(
+    float* x,
+    const float* bias,
+    const float* scale,
+    const float* group_weight,
+    const float* group_bias,
+    const float* partials,
+    int64_t channels,
+    int64_t spatial,
+    int64_t channels_per_group,
+    int64_t group_size,
+    int64_t num_groups,
+    int64_t tiles_per_group,
+    float eps)
+{
+    const int64_t block = static_cast<int64_t>(blockIdx.x);
+    const int64_t group_id = block / tiles_per_group;
+    const int64_t tile_id = block - group_id * tiles_per_group;
+    const int64_t n = group_id / num_groups;
+    const int64_t group = group_id % num_groups;
+    const int64_t channel_start = group * channels_per_group;
+    const int64_t x_base = n * channels * spatial + channel_start * spatial;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int64_t t = threadIdx.x; t < tiles_per_group; t += blockDim.x) {
+        const int64_t p = (group_id * tiles_per_group + t) * 2;
+        sum += partials[p];
+        sum_sq += partials[p + 1];
+    }
+
+    __shared__ float sums[kThreads];
+    __shared__ float sums_sq[kThreads];
+    sums[threadIdx.x] = sum;
+    sums_sq[threadIdx.x] = sum_sq;
+    reduce_pair(sums, sums_sq, threadIdx.x);
+
+    const float mean = sums[0] / static_cast<float>(group_size);
+    const float variance = fmaxf(
+        sums_sq[0] / static_cast<float>(group_size) - mean * mean, 0.0f);
+    const float rstd = rsqrtf(variance + eps);
+
+    const int64_t start = tile_id * kChunk;
+    const int64_t end = min(start + kChunk, group_size);
+    for (int64_t i = start + threadIdx.x; i < end; i += blockDim.x) {
+        const int64_t c = channel_start + i / spatial;
+        const int64_t index = x_base + i;
+        const float v = (x[index] + bias[c]) * scale[c];
+        const float y = 1.0f / (1.0f + expf(-v));
+        x[index] = ((y - mean) * rstd) * group_weight[c] + group_bias[c];
+    }
+}
+} // namespace
+
+torch::Tensor fused_affine_group_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor group_weight,
+    torch::Tensor group_bias,
+    int64_t num_groups,
+    double eps)
+{
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda() && scale.is_cuda() &&
+                group_weight.is_cuda() && group_bias.is_cuda(),
+                "All inputs must be CUDA tensors");
+    TORCH_CHECK(x.device() == bias.device() && x.device() == scale.device() &&
+                x.device() == group_weight.device() &&
+                x.device() == group_bias.device(),
+                "All inputs must be on the same device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat &&
+                scale.scalar_type() == at::kFloat &&
+                group_weight.scalar_type() == at::kFloat &&
+                group_bias.scalar_type() == at::kFloat,
+                "All inputs must be float32 tensors");
+    TORCH_CHECK(x.is_contiguous() && bias.is_contiguous() &&
+                scale.is_contiguous() && group_weight.is_contiguous() &&
+                group_bias.is_contiguous(),
+                "All inputs must be contiguous");
+    TORCH_CHECK(x.dim() == 4, "x must be a 4D NCHW tensor");
+
+    const int64_t batch = x.size(0);
+    const int64_t channels = x.size(1);
+    const int64_t spatial = x.size(2) * x.size(3);
+    TORCH_CHECK(num_groups > 0 && channels % num_groups == 0,
+                "num_groups must divide the channel count");
+    TORCH_CHECK(bias.numel() == channels && scale.numel() == channels &&
+                group_weight.numel() == channels &&
+                group_bias.numel() == channels,
+                "All affine parameters must contain one value per channel");
+
+    const int64_t channels_per_group = channels / num_groups;
+    const int64_t group_size = channels_per_group * spatial;
+    const int64_t tiles_per_group = (group_size + 2047) / 2048;
+    const int64_t total_groups = batch * num_groups;
+    const int64_t total_blocks = total_groups * tiles_per_group;
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    auto partials = at::empty(
+        {total_groups * tiles_per_group * 2}, x.options());
+    const dim3 grid(static_cast<unsigned int>(total_blocks));
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    partial_moments_kernel<<<grid, kThreads, 0, stream>>>(
+        x.data_ptr<float>(), bias.data_ptr<float>(), scale.data_ptr<float>(),
+        partials.data_ptr<float>(), channels, spatial, channels_per_group,
+        group_size, num_groups, tiles_per_group);
+
+    normalize_kernel<<<grid, kThreads, 0, stream>>>(
+        x.data_ptr<float>(), bias.data_ptr<float>(), scale.data_ptr<float>(),
+        group_weight.data_ptr<float>(), group_bias.data_ptr<float>(),
+        partials.data_ptr<float>(), channels, spatial, channels_per_group,
+        group_size, num_groups, tiles_per_group, static_cast<float>(eps));
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return x;
+}
+"""
+
+_fused_ops = load_inline(
+    name="modelnew_fused_affine_group_norm",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_affine_group_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        x = self.conv(x)
+        return _fused_ops.fused_affine_group_norm_cuda(
+            x,
+            self.bias,
+            self.scale,
+            self.group_norm.weight,
+            self.group_norm.bias,
+            self.group_norm.num_groups,
+            self.group_norm.eps,
+        )
+```''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_affine_group_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor group_weight,
+    torch::Tensor group_bias,
+    int64_t num_groups,
+    double eps);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+namespace {
+constexpr int kThreads = 256;
+constexpr int64_t kChunk = 2048;
+
+__device__ __forceinline__ void reduce_pair(
+    float* sums, float* sums_sq, int tid)
+{
+    __syncthreads();
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void partial_moments_kernel(
+    const float* x,
+    const float* bias,
+    const float* scale,
+    float* partials,
+    int64_t channels,
+    int64_t spatial,
+    int64_t channels_per_group,
+    int64_t group_size,
+    int64_t num_groups,
+    int64_t tiles_per_group)
+{
+    const int64_t block = static_cast<int64_t>(blockIdx.x);
+    const int64_t group_id = block / tiles_per_group;
+    const int64_t tile_id = block - group_id * tiles_per_group;
+    const int64_t n = group_id / num_groups;
+    const int64_t group = group_id % num_groups;
+    const int64_t channel_start = group * channels_per_group;
+    const int64_t x_base = n * channels * spatial + channel_start * spatial;
+    const int64_t start = tile_id * kChunk;
+    const int64_t candidate_end = start + kChunk;
+    const int64_t end = candidate_end < group_size ? candidate_end : group_size;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int64_t i = start + threadIdx.x; i < end; i += blockDim.x) {
+        const int64_t c = channel_start + i / spatial;
+        const float v = (x[x_base + i] + bias[c]) * scale[c];
+        const float y = 1.0f / (1.0f + expf(-v));
+        sum += y;
+        sum_sq += y * y;
+    }
+
+    __shared__ float sums[kThreads];
+    __shared__ float sums_sq[kThreads];
+    sums[threadIdx.x] = sum;
+    sums_sq[threadIdx.x] = sum_sq;
+    reduce_pair(sums, sums_sq, threadIdx.x);
+
+    if (threadIdx.x == 0) {
+        const int64_t out = (group_id * tiles_per_group + tile_id) * 2;
+        partials[out] = sums[0];
+        partials[out + 1] = sums_sq[0];
+    }
+}
+
+__global__ void normalize_kernel(
+    float* x,
+    const float* bias,
+    const float* scale,
+    const float* group_weight,
+    const float* group_bias,
+    const float* partials,
+    int64_t channels,
+    int64_t spatial,
+    int64_t channels_per_group,
+    int64_t group_size,
+    int64_t num_groups,
+    int64_t tiles_per_group,
+    float eps)
+{
+    const int64_t block = static_cast<int64_t>(blockIdx.x);
+    const int64_t group_id = block / tiles_per_group;
+    const int64_t tile_id = block - group_id * tiles_per_group;
+    const int64_t n = group_id / num_groups;
+    const int64_t group = group_id % num_groups;
+    const int64_t channel_start = group * channels_per_group;
+    const int64_t x_base = n * channels * spatial + channel_start * spatial;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int64_t t = threadIdx.x; t < tiles_per_group; t += blockDim.x) {
+        const int64_t p = (group_id * tiles_per_group + t) * 2;
+        sum += partials[p];
+        sum_sq += partials[p + 1];
+    }
+
+    __shared__ float sums[kThreads];
+    __shared__ float sums_sq[kThreads];
+    sums[threadIdx.x] = sum;
+    sums_sq[threadIdx.x] = sum_sq;
+    reduce_pair(sums, sums_sq, threadIdx.x);
+
+    const float mean = sums[0] / static_cast<float>(group_size);
+    const float variance = fmaxf(
+        sums_sq[0] / static_cast<float>(group_size) - mean * mean, 0.0f);
+    const float rstd = rsqrtf(variance + eps);
+
+    const int64_t start = tile_id * kChunk;
+    const int64_t candidate_end = start + kChunk;
+    const int64_t end = candidate_end < group_size ? candidate_end : group_size;
+    for (int64_t i = start + threadIdx.x; i < end; i += blockDim.x) {
+        const int64_t c = channel_start + i / spatial;
+        const int64_t index = x_base + i;
+        const float v = (x[index] + bias[c]) * scale[c];
+        const float y = 1.0f / (1.0f + expf(-v));
+        x[index] = ((y - mean) * rstd) * group_weight[c] + group_bias[c];
+    }
+}
+} // namespace
+
+torch::Tensor fused_affine_group_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale,
+    torch::Tensor group_weight,
+    torch::Tensor group_bias,
+    int64_t num_groups,
+    double eps)
+{
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda() && scale.is_cuda() &&
+                group_weight.is_cuda() && group_bias.is_cuda(),
+                "All inputs must be CUDA tensors");
+    TORCH_CHECK(x.device() == bias.device() && x.device() == scale.device() &&
+                x.device() == group_weight.device() &&
+                x.device() == group_bias.device(),
+                "All inputs must be on the same device");
+    TORCH_CHECK(x.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat &&
+                scale.scalar_type() == at::kFloat &&
+                group_weight.scalar_type() == at::kFloat &&
+                group_bias.scalar_type() == at::kFloat,
+                "All inputs must be float32 tensors");
+    TORCH_CHECK(x.is_contiguous() && bias.is_contiguous() &&
+                scale.is_contiguous() && group_weight.is_contiguous() &&
+                group_bias.is_contiguous(),
+                "All inputs must be contiguous");
+    TORCH_CHECK(x.dim() == 4, "x must be a 4D NCHW tensor");
+
+    const int64_t batch = x.size(0);
+    const int64_t channels = x.size(1);
+    const int64_t spatial = x.size(2) * x.size(3);
+    TORCH_CHECK(num_groups > 0 && channels % num_groups == 0,
+                "num_groups must divide the channel count");
+    TORCH_CHECK(bias.numel() == channels && scale.numel() == channels &&
+                group_weight.numel() == channels &&
+                group_bias.numel() == channels,
+                "All affine parameters must contain one value per channel");
+
+    const int64_t channels_per_group = channels / num_groups;
+    const int64_t group_size = channels_per_group * spatial;
+    const int64_t tiles_per_group = (group_size + kChunk - 1) / kChunk;
+    const int64_t total_groups = batch * num_groups;
+    const int64_t total_blocks = total_groups * tiles_per_group;
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    auto partials = at::empty({total_groups * tiles_per_group * 2}, x.options());
+    const dim3 grid(static_cast<unsigned int>(total_blocks));
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    partial_moments_kernel<<<grid, kThreads, 0, stream>>>(
+        x.data_ptr<float>(), bias.data_ptr<float>(), scale.data_ptr<float>(),
+        partials.data_ptr<float>(), channels, spatial, channels_per_group,
+        group_size, num_groups, tiles_per_group);
+
+    normalize_kernel<<<grid, kThreads, 0, stream>>>(
+        x.data_ptr<float>(), bias.data_ptr<float>(), scale.data_ptr<float>(),
+        group_weight.data_ptr<float>(), group_bias.data_ptr<float>(),
+        partials.data_ptr<float>(), channels, spatial, channels_per_group,
+        group_size, num_groups, tiles_per_group, static_cast<float>(eps));
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return x;
+}
+"""
+
+_fused_ops = load_inline(
+    name="modelnew_fused_affine_group_norm",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_affine_group_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        x = self.conv(x)
+        return _fused_ops.fused_affine_group_norm_cuda(
+            x,
+            self.bias,
+            self.scale,
+            self.group_norm.weight,
+            self.group_norm.bias,
+            self.group_norm.num_groups,
+            self.group_norm.eps,
+        )
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)

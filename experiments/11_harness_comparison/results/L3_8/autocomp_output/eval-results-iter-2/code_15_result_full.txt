@@ -1,0 +1,544 @@
+{'correct': True, 'latency': 3.51}
+Prev latency: 4.11
+New latency: 3.51
+Plan: ### Plan
+
+Use one custom CUDA kernel to fuse the residual addition and final ReLU. The current code launches separate GPU operations for `out += identity` and `self.relu(out)`, each requiring another pass over the feature maps. The fused kernel reads both inputs once, adds them, applies ReLU, and writes the result once.
+
+Keep both convolutions, both batch-normalization layers, and the first ReLU unchanged. This avoids changing batch-normalization behavior in either training or evaluation mode.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_add_relu_cuda(torch::Tensor a, torch::Tensor b);
+
+torch::Tensor fused_add_relu(torch::Tensor a, torch::Tensor b) {
+    return fused_add_relu_cuda(a, b);
+}
+"""
+
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_add_relu_kernel(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int64_t n,
+    int64_t n4)
+{
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (i < n4) {
+        const float4 av = reinterpret_cast<const float4*>(a)[i];
+        const float4 bv = reinterpret_cast<const float4*>(b)[i];
+
+        float4 v;
+        v.x = av.x + bv.x;
+        v.y = av.y + bv.y;
+        v.z = av.z + bv.z;
+        v.w = av.w + bv.w;
+
+        v.x = (v.x < 0.0f) ? 0.0f : v.x;
+        v.y = (v.y < 0.0f) ? 0.0f : v.y;
+        v.z = (v.z < 0.0f) ? 0.0f : v.z;
+        v.w = (v.w < 0.0f) ? 0.0f : v.w;
+
+        reinterpret_cast<float4*>(out)[i] = v;
+    }
+
+    // Handle any remaining elements when n is not divisible by four.
+    if (i == n4) {
+        for (int64_t j = n4 * 4; j < n; ++j) {
+            float v = a[j] + b[j];
+            out[j] = (v < 0.0f) ? 0.0f : v;
+        }
+    }
+}
+
+torch::Tensor fused_add_relu_cuda(torch::Tensor a, torch::Tensor b) {
+    TORCH_CHECK(a.is_cuda() && b.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(a.scalar_type() == torch::kFloat32 &&
+                b.scalar_type() == torch::kFloat32,
+                "inputs must be float32");
+    TORCH_CHECK(a.sizes() == b.sizes(), "input shapes must match");
+    TORCH_CHECK(a.is_contiguous() && b.is_contiguous(),
+                "inputs must be contiguous");
+
+    auto out = torch::empty_like(a);
+    const int64_t n = a.numel();
+    if (n == 0) {
+        return out;
+    }
+
+    const int64_t n4 = n / 4;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((n4 + 1 + threads - 1) / threads);
+
+    fused_add_relu_kernel<<<blocks, threads, 0,
+        at::cuda::getCurrentCUDAStream(a.get_device())>>>(
+            a.data_ptr<float>(),
+            b.data_ptr<float>(),
+            out.data_ptr<float>(),
+            n,
+            n4);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+
+_fused_ops = None
+
+
+def _get_fused_ops():
+    global _fused_ops
+    if _fused_ops is None:
+        _fused_ops = load_inline(
+            name="residual_add_relu_fused",
+            cpp_sources=_CPP_SOURCE,
+            cuda_sources=_CUDA_SOURCE,
+            functions=["fused_add_relu"],
+            extra_cuda_cflags=["-O3"],
+            verbose=False,
+        )
+    return _fused_ops
+
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels, out_channels, kernel_size=3,
+            stride=stride, padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(
+            out_channels, out_channels, kernel_size=3,
+            stride=1, padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.downsample = nn.Sequential(
+            nn.Conv2d(
+                in_channels, out_channels * self.expansion,
+                kernel_size=1, stride=stride, bias=False
+            ),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+    def forward(self, x):
+        identity = self.downsample(x)
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        return _get_fused_ops().fused_add_relu(out, identity)
+```
+
+CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        """
+        :param in_channels: Number of input channels
+        :param out_channels: Number of output channels
+        :param stride: Stride for the first convolutional layer
+        :param downsample: Downsample layer for the shortcut connection
+        """
+        super(ModelNew, self).__init__()
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.downsample = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels * self.expansion, kernel_size=1, stride=stride, bias=False),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+    def forward(self, x):
+        """
+        :param x: Input tensor, shape (batch_size, in_channels, height, width)
+        :return: Output tensor, shape (batch_size, out_channels, height, width)
+        """
+        identity = x
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        if self.downsample is not None:
+            identity = self.downsample(x)
+
+        out += identity
+        out = self.relu(out)
+
+        return out
+    
+# Test code
+in_channels = 3
+out_channels = 64
+stride = 1
+batch_size = 10
+num_classes = 1000
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, 224, 224)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, stride]''',
+score=4.11,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 3.22 ms):', 'GPU kernels: void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, true, 1, true>(cudnnTensorStruct, float const... 1.62 ms (50%); sm80_xmma_fprop_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nchw_tilesize256x64x32_stage3_warpsize4x... 0.43 ms (14%); void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::launch_clamp_scalar(at... 0.37 ms (12%); _5x_cudnn_ampere_scudnn_128x32_relu_small_nn_v1 0.28 ms (9%); void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul... 0.28 ms (9%); void cudnn::engines_precompiled::nchwToNhwcKernel<float, float, float, false, true, (cudnnKernelDataType_t)... 0.21 ms (6%)', 'PyTorch operators (self GPU time): aten::cudnn_batch_norm 1.62 ms (50%); aten::cudnn_convolution 0.93 ms (29%); aten::clamp_min_ 0.37 ms (12%); aten::add_ 0.29 ms (9%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.54 ms, DRAM 46% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread', 'void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.54 ms, DRAM 46% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread', 'void cudnn::bn_fw_tr_1C11_kernel_NCHW<float, float, int, 512, 1, 1, 1>(cudnnTensorStruc...: 0.53 ms, DRAM 45% of peak, SM 8%, occupancy 25%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 40 registers/thread', 'sm80_xmma_fprop_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nchw_tilesize256x64x...: 0.43 ms, DRAM 39% of peak, SM 57%, occupancy 12%, tensor pipe 59%, L1 hit 0%, L2 hit 89%, 193 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''### Plan
+
+Use one custom CUDA kernel to fuse the residual addition and final ReLU. The current code launches separate GPU operations for `out += identity` and `self.relu(out)`, each requiring another pass over the feature maps. The fused kernel reads both inputs once, adds them, applies ReLU, and writes the result once.
+
+Keep both convolutions, both batch-normalization layers, and the first ReLU unchanged. This avoids changing batch-normalization behavior in either training or evaluation mode.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_add_relu_cuda(torch::Tensor a, torch::Tensor b);
+
+torch::Tensor fused_add_relu(torch::Tensor a, torch::Tensor b) {
+    return fused_add_relu_cuda(a, b);
+}
+"""
+
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_add_relu_kernel(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int64_t n,
+    int64_t n4)
+{
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (i < n4) {
+        const float4 av = reinterpret_cast<const float4*>(a)[i];
+        const float4 bv = reinterpret_cast<const float4*>(b)[i];
+
+        float4 v;
+        v.x = av.x + bv.x;
+        v.y = av.y + bv.y;
+        v.z = av.z + bv.z;
+        v.w = av.w + bv.w;
+
+        v.x = (v.x < 0.0f) ? 0.0f : v.x;
+        v.y = (v.y < 0.0f) ? 0.0f : v.y;
+        v.z = (v.z < 0.0f) ? 0.0f : v.z;
+        v.w = (v.w < 0.0f) ? 0.0f : v.w;
+
+        reinterpret_cast<float4*>(out)[i] = v;
+    }
+
+    // Handle any remaining elements when n is not divisible by four.
+    if (i == n4) {
+        for (int64_t j = n4 * 4; j < n; ++j) {
+            float v = a[j] + b[j];
+            out[j] = (v < 0.0f) ? 0.0f : v;
+        }
+    }
+}
+
+torch::Tensor fused_add_relu_cuda(torch::Tensor a, torch::Tensor b) {
+    TORCH_CHECK(a.is_cuda() && b.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(a.scalar_type() == torch::kFloat32 &&
+                b.scalar_type() == torch::kFloat32,
+                "inputs must be float32");
+    TORCH_CHECK(a.sizes() == b.sizes(), "input shapes must match");
+    TORCH_CHECK(a.is_contiguous() && b.is_contiguous(),
+                "inputs must be contiguous");
+
+    auto out = torch::empty_like(a);
+    const int64_t n = a.numel();
+    if (n == 0) {
+        return out;
+    }
+
+    const int64_t n4 = n / 4;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((n4 + 1 + threads - 1) / threads);
+
+    fused_add_relu_kernel<<<blocks, threads, 0,
+        at::cuda::getCurrentCUDAStream(a.get_device())>>>(
+            a.data_ptr<float>(),
+            b.data_ptr<float>(),
+            out.data_ptr<float>(),
+            n,
+            n4);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+
+_fused_ops = None
+
+
+def _get_fused_ops():
+    global _fused_ops
+    if _fused_ops is None:
+        _fused_ops = load_inline(
+            name="residual_add_relu_fused",
+            cpp_sources=_CPP_SOURCE,
+            cuda_sources=_CUDA_SOURCE,
+            functions=["fused_add_relu"],
+            extra_cuda_cflags=["-O3"],
+            verbose=False,
+        )
+    return _fused_ops
+
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels, out_channels, kernel_size=3,
+            stride=stride, padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(
+            out_channels, out_channels, kernel_size=3,
+            stride=1, padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.downsample = nn.Sequential(
+            nn.Conv2d(
+                in_channels, out_channels * self.expansion,
+                kernel_size=1, stride=stride, bias=False
+            ),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+    def forward(self, x):
+        identity = self.downsample(x)
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        return _get_fused_ops().fused_add_relu(out, identity)
+```''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_CPP_SOURCE = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_add_relu_cuda(torch::Tensor a, torch::Tensor b);
+
+torch::Tensor fused_add_relu(torch::Tensor a, torch::Tensor b) {
+    return fused_add_relu_cuda(a, b);
+}
+"""
+
+
+_CUDA_SOURCE = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_add_relu_kernel(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ out,
+    int64_t n,
+    int64_t n4)
+{
+    const int64_t i =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (i < n4) {
+        const float4 av = reinterpret_cast<const float4*>(a)[i];
+        const float4 bv = reinterpret_cast<const float4*>(b)[i];
+
+        float4 v;
+        v.x = av.x + bv.x;
+        v.y = av.y + bv.y;
+        v.z = av.z + bv.z;
+        v.w = av.w + bv.w;
+
+        v.x = (v.x < 0.0f) ? 0.0f : v.x;
+        v.y = (v.y < 0.0f) ? 0.0f : v.y;
+        v.z = (v.z < 0.0f) ? 0.0f : v.z;
+        v.w = (v.w < 0.0f) ? 0.0f : v.w;
+
+        reinterpret_cast<float4*>(out)[i] = v;
+    } else if (i == n4) {
+        for (int64_t j = n4 * 4; j < n; ++j) {
+            const float v = a[j] + b[j];
+            out[j] = (v < 0.0f) ? 0.0f : v;
+        }
+    }
+}
+
+torch::Tensor fused_add_relu_cuda(torch::Tensor a, torch::Tensor b) {
+    TORCH_CHECK(a.is_cuda() && b.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(
+        a.scalar_type() == torch::kFloat32 &&
+        b.scalar_type() == torch::kFloat32,
+        "inputs must be float32");
+    TORCH_CHECK(a.sizes() == b.sizes(), "input shapes must match");
+    TORCH_CHECK(
+        a.is_contiguous() && b.is_contiguous(),
+        "inputs must be contiguous");
+
+    auto out = torch::empty_like(a);
+    const int64_t n = a.numel();
+    if (n == 0) {
+        return out;
+    }
+
+    const int64_t n4 = n / 4;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((n4 + 1 + threads - 1) / threads);
+
+    fused_add_relu_kernel<<<
+        blocks, threads, 0,
+        at::cuda::getCurrentCUDAStream(a.get_device())>>>(
+            a.data_ptr<float>(),
+            b.data_ptr<float>(),
+            out.data_ptr<float>(),
+            n,
+            n4);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+
+_fused_ops = None
+
+
+def _get_fused_ops():
+    global _fused_ops
+    if _fused_ops is None:
+        _fused_ops = load_inline(
+            name="residual_add_relu_fused",
+            cpp_sources=_CPP_SOURCE,
+            cuda_sources=_CUDA_SOURCE,
+            functions=["fused_add_relu"],
+            extra_cuda_cflags=["-O3"],
+            verbose=False,
+        )
+    return _fused_ops
+
+
+class ModelNew(nn.Module):
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=3,
+            stride=stride,
+            padding=1,
+            bias=False,
+        )
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(
+            out_channels,
+            out_channels,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            bias=False,
+        )
+        self.bn2 = nn.BatchNorm2d(out_channels)
+        self.downsample = nn.Sequential(
+            nn.Conv2d(
+                in_channels,
+                out_channels * self.expansion,
+                kernel_size=1,
+                stride=stride,
+                bias=False,
+            ),
+            nn.BatchNorm2d(out_channels * self.expansion),
+        )
+        self.stride = stride
+
+    def forward(self, x):
+        identity = self.downsample(x)
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        return _get_fused_ops().fused_add_relu(out, identity)
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)

@@ -1,0 +1,116 @@
+**Plan:** Replace the separate bias-add, scale, and sigmoid operations with one inline CUDA kernel. It reads each convolution output value, applies the channel-specific bias and scale, computes sigmoid, and writes the result back in place. Keep the convolution and native GroupNorm unchanged; GroupNorm still receives exactly the same transformed tensor and retains its existing parameters and behavior.
+
+This removes two full-tensor intermediate writes and avoids launching three separate pointwise kernels. The code below puts the C++ and CUDA sources in `cpp_sources` and `cuda_sources` and calls the custom kernel from `ModelNew`.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_cpp_sources = r"""
+#include <torch/extension.h>
+
+torch::Tensor fused_affine_sigmoid_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale);
+"""
+
+_cuda_sources = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void affine_sigmoid_kernel(
+    float* x,
+    const float* bias,
+    const float* scale,
+    int64_t total,
+    int64_t channels,
+    int64_t spatial)
+{
+    int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= total) {
+        return;
+    }
+
+    // The input is contiguous NCHW, so each channel occupies `spatial`
+    // consecutive elements.
+    int64_t c = (i / spatial) % channels;
+    float v = (x[i] + bias[c]) * scale[c];
+    x[i] = 1.0f / (1.0f + expf(-v));
+}
+
+torch::Tensor fused_affine_sigmoid_cuda(
+    torch::Tensor x,
+    torch::Tensor bias,
+    torch::Tensor scale)
+{
+    TORCH_CHECK(x.is_cuda() && bias.is_cuda() && scale.is_cuda(),
+                "x, bias, and scale must be CUDA tensors");
+    TORCH_CHECK(x.scalar_type() == at::kFloat &&
+                bias.scalar_type() == at::kFloat &&
+                scale.scalar_type() == at::kFloat,
+                "x, bias, and scale must be float32 tensors");
+    TORCH_CHECK(x.is_contiguous() && bias.is_contiguous() &&
+                scale.is_contiguous(),
+                "x, bias, and scale must be contiguous");
+    TORCH_CHECK(x.dim() == 4, "x must be a 4D NCHW tensor");
+
+    const int64_t channels = x.size(1);
+    const int64_t spatial = x.size(2) * x.size(3);
+    const int64_t total = x.numel();
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+
+    affine_sigmoid_kernel<<<
+        blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            x.data_ptr<float>(),
+            bias.data_ptr<float>(),
+            scale.data_ptr<float>(),
+            total,
+            channels,
+            spatial);
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return x;
+}
+"""
+
+_fused_ops = load_inline(
+    name="modelnew_fused_affine_sigmoid",
+    cpp_sources=_cpp_sources,
+    cuda_sources=_cuda_sources,
+    functions=["fused_affine_sigmoid_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        num_groups,
+        bias_shape,
+        scale_shape,
+    ):
+        super().__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.scale = nn.Parameter(torch.randn(scale_shape))
+        self.group_norm = nn.GroupNorm(num_groups, out_channels)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = _fused_ops.fused_affine_sigmoid_cuda(x, self.bias, self.scale)
+        return self.group_norm(x)
+```

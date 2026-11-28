@@ -1,0 +1,1091 @@
+{'correct': True, 'latency': 3.45}
+Prev latency: 0.893
+New latency: 3.45
+Plan: **Selected optimization: 15. Minimize data movement.**
+
+Replace `partial_stats_kernel` and `normalize_affine_kernel` with one fused per-row kernel. Assign one CTA to each normalized row, load the row’s FP32 values once into dynamic shared memory, reduce them to obtain the mean and variance, then normalize and apply `weight` and `bias` using the cached values. Preserve the existing variance clamp, epsilon, and affine arithmetic so the result remains numerically equivalent.
+
+This targets the dominant cost: the current pipeline reads `x` for statistics and reads it again for normalization. Keeping the row values on-chip avoids that second input read and removes the partial-statistics scratch traffic. Retain coalesced vector loads and stores; do not change the normalization formula.
+
+Prediction: fused_layer_norm_kernel (replacing partial_stats_kernel + normalize_affine_kernel): 0.87 ms -> 0.55 ms; total 0.893 ms -> 0.55 ms; because it avoids rereading the input for normalization and eliminates the partial-statistics scratch traffic.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    Simple model that performs Layer Normalization.
+    """
+    def __init__(self, normalized_shape: tuple):
+        """
+        Initializes the LayerNorm layer.
+
+        Args:
+            normalized_shape (tuple): Shape of the input tensor to be normalized.
+        """
+        super(ModelNew, self).__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Applies Layer Normalization to the input tensor.
+
+        Args:
+            x (torch.Tensor): Input tensor of shape (*, normalized_shape).
+
+        Returns:
+            torch.Tensor: Output tensor with Layer Normalization applied, same shape as input.
+        """
+        return self.ln(x)
+
+batch_size = 16
+features = 64
+dim1 = 256
+dim2 = 256
+
+def get_inputs():
+    x = torch.rand(batch_size, features, dim1, dim2)
+    return [x]
+
+def get_init_inputs():
+    return [(features, dim1, dim2)]''',
+score=10.8,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 15.81 ms):', 'GPU kernels: void at::native::(anonymous namespace)::vectorized_layer_norm_kernel<float, float, false>(int, float, float... 15.80 ms (100%)', 'PyTorch operators (self GPU time): aten::native_layer_norm 15.80 ms (100%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void unnamed>::vectorized_layer_norm_kernel<float, float, 0>(int, T2, const T1 *, const...: 10.04 ms, DRAM 5% of peak, SM 1%, occupancy 6%, tensor pipe 0%, L1 hit 55%, L2 hit 60%, 37 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''### Plan: replace `nn.LayerNorm` with an inline CUDA implementation
+
+Flatten the normalized dimensions into one row: the input is 16 rows of \(N=64\cdot256\cdot256=4{,}194{,}304\) FP32 values. Keep an `nn.LayerNorm` in `ModelNew` to retain its initialized, trainable weight and bias, but call a custom CUDA extension in `forward` instead of `self.ln(x)`.
+
+Use two CUDA kernels, compiled with `load_inline`:
+
+1. **Partial-statistics kernel:** Divide each row into 256 contiguous 16K-element chunks. Launch one CTA per row and chunk; each CTA computes FP32 partial sum and sum of squares and writes them to a small scratch buffer.
+2. **Normalize-and-affine kernel:** Launch one CTA per row and chunk. Each CTA reduces that row’s 256 partial records to obtain the global mean and variance, then rereads its input chunk and writes
+   \[
+   y=(x-\mu)\,\mathrm{rsqrt}(\max(E[x^2]-\mu^2,0)+10^{-5})\cdot\text{weight}+\text{bias}.
+   \]
+   Index weight and bias across the flattened normalized dimensions.
+
+Use contiguous, coalesced loads and stores, and launch both kernels on PyTorch’s current CUDA stream. This preserves the LayerNorm shape, epsilon, affine behavior, and FP32 output while parallelizing the very large row reduction. The single selected optimization is converting the PyTorch LayerNorm operation to inline CUDA C++.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_layer_norm_cpp = r"""
+#include <torch/extension.h>
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias);
+"""
+
+_layer_norm_cuda_src = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+constexpr int kChunkSize = 16384;
+constexpr int kThreads = 256;
+
+__global__ void partial_stats_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ partials,
+    int64_t N,
+    int chunks)
+{
+    const int row = blockIdx.x / chunks;
+    const int chunk = blockIdx.x % chunks;
+    const int tid = threadIdx.x;
+
+    const int64_t start = static_cast<int64_t>(chunk) * kChunkSize;
+    const int64_t end = (start + kChunkSize < N) ? start + kChunkSize : N;
+    const int64_t row_base = static_cast<int64_t>(row) * N;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int64_t i = start + tid; i < end; i += blockDim.x) {
+        const float v = x[row_base + i];
+        sum += v;
+        sum_sq += v * v;
+    }
+
+    __shared__ float sums[kThreads];
+    __shared__ float sums_sq[kThreads];
+    sums[tid] = sum;
+    sums_sq[tid] = sum_sq;
+    __syncthreads();
+
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const int64_t offset =
+            (static_cast<int64_t>(row) * chunks + chunk) * 2;
+        partials[offset] = sums[0];
+        partials[offset + 1] = sums_sq[0];
+    }
+}
+
+__global__ void normalize_affine_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const float* __restrict__ partials,
+    float* __restrict__ out,
+    int64_t N,
+    int chunks)
+{
+    const int row = blockIdx.x / chunks;
+    const int chunk = blockIdx.x % chunks;
+    const int tid = threadIdx.x;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int c = tid; c < chunks; c += blockDim.x) {
+        const int64_t offset =
+            (static_cast<int64_t>(row) * chunks + c) * 2;
+        sum += partials[offset];
+        sum_sq += partials[offset + 1];
+    }
+
+    __shared__ float sums[kThreads];
+    __shared__ float sums_sq[kThreads];
+    sums[tid] = sum;
+    sums_sq[tid] = sum_sq;
+    __syncthreads();
+
+    for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sums[tid] += sums[tid + stride];
+            sums_sq[tid] += sums_sq[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    const float mean = sums[0] / static_cast<float>(N);
+    float variance = sums_sq[0] / static_cast<float>(N) - mean * mean;
+    variance = fmaxf(variance, 0.0f);
+    const float inv_std = rsqrtf(variance + 1.0e-5f);
+
+    const int64_t start = static_cast<int64_t>(chunk) * kChunkSize;
+    const int64_t end = (start + kChunkSize < N) ? start + kChunkSize : N;
+    const int64_t row_base = static_cast<int64_t>(row) * N;
+
+    for (int64_t i = start + tid; i < end; i += blockDim.x) {
+        const float value = x[row_base + i];
+        out[row_base + i] = (value - mean) * inv_std * weight[i] + bias[i];
+    }
+}
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias)
+{
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == at::kFloat, "x must be FP32");
+    TORCH_CHECK(weight.scalar_type() == at::kFloat, "weight must be FP32");
+    TORCH_CHECK(bias.scalar_type() == at::kFloat, "bias must be FP32");
+    TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+    TORCH_CHECK(weight.is_contiguous() && bias.is_contiguous(),
+                "weight and bias must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int64_t N = weight.numel();
+    TORCH_CHECK(N > 0 && x.numel() % N == 0,
+                "input size must be divisible by normalized size");
+    const int64_t rows = x.numel() / N;
+    const int chunks = static_cast<int>((N + kChunkSize - 1) / kChunkSize);
+
+    auto out = torch::empty(x.sizes(), x.options().requires_grad(false));
+    auto partials = torch::empty(
+        {rows, chunks, 2}, x.options().requires_grad(false));
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int blocks = static_cast<int>(rows) * chunks;
+
+    partial_stats_kernel<<<blocks, kThreads, 0, stream>>>(
+        x.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        N,
+        chunks);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    normalize_affine_kernel<<<blocks, kThreads, 0, stream>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        out.data_ptr<float>(),
+        N,
+        chunks);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_layer_norm_ext = load_inline(
+    name="custom_large_layer_norm",
+    cpp_sources=_layer_norm_cpp,
+    cuda_sources=_layer_norm_cuda_src,
+    functions=["layer_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, normalized_shape: tuple):
+        super().__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _layer_norm_ext.layer_norm_cuda(
+            x.contiguous(),
+            self.ln.weight,
+            self.ln.bias,
+        )
+''',
+score=0.969,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 0.93 ms):', 'GPU kernels: normalize_affine_kernel(float const*, float const*, float const*, float const*, float*, long, int) 0.73 ms (78%); partial_stats_kernel(float const*, float*, long, int) 0.20 ms (22%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'normalize_affine_kernel(const float *, const float *, const float *, const float *, flo...: 0.74 ms, DRAM 86% of peak, SM 10%, occupancy 94%, tensor pipe 0%, L1 hit 1%, L2 hit 48%, 32 registers/thread', 'partial_stats_kernel(const float *, float *, long, int): 0.20 ms, DRAM 91% of peak, SM 17%, occupancy 95%, tensor pipe 0%, L1 hit 0%, L2 hit 23%, 30 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''The main opportunity is to keep the existing two-pass CUDA design but make its memory-bound work more efficient. Both kernels currently process scalar floats in long per-thread loops and use a shared-memory reduction with repeated block-wide barriers. The replacement below uses `float4` loads and stores when the normalized size is divisible by four, and warp-shuffle reductions with shared memory only for the warp totals. It retains the same statistics, affine transform, and two-kernel execution.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_layer_norm_cpp = r"""
+#include <torch/extension.h>
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias);
+"""
+
+_layer_norm_cuda_src = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+constexpr int kChunkSize = 16384;
+constexpr int kThreads = 256;
+constexpr int kWarps = kThreads / 32;
+
+// Reduces a pair of values across the block. Each warp first reduces locally;
+// only eight warp totals then pass through shared memory.
+__device__ __forceinline__ void reduce_pair(
+    float& sum,
+    float& sum_sq,
+    float* warp_sums,
+    float* warp_sums_sq)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+        sum_sq += __shfl_down_sync(0xffffffff, sum_sq, offset);
+    }
+
+    if (lane == 0) {
+        warp_sums[warp] = sum;
+        warp_sums_sq[warp] = sum_sq;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float s = lane < kWarps ? warp_sums[lane] : 0.0f;
+        float q = lane < kWarps ? warp_sums_sq[lane] : 0.0f;
+
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            s += __shfl_down_sync(0xffffffff, s, offset);
+            q += __shfl_down_sync(0xffffffff, q, offset);
+        }
+
+        if (lane == 0) {
+            warp_sums[0] = s;
+            warp_sums_sq[0] = q;
+        }
+    }
+    __syncthreads();
+
+    sum = warp_sums[0];
+    sum_sq = warp_sums_sq[0];
+}
+
+__global__ void partial_stats_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ partials,
+    int64_t N,
+    int chunks)
+{
+    const int row = blockIdx.x / chunks;
+    const int chunk = blockIdx.x % chunks;
+    const int tid = threadIdx.x;
+    const int64_t row_base = static_cast<int64_t>(row) * N;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+
+    if ((N & 3) == 0) {
+        // N and chunk boundaries are four-float aligned in this branch.
+        const float4* x4 = reinterpret_cast<const float4*>(x + row_base);
+        const int64_t start4 =
+            static_cast<int64_t>(chunk) * (kChunkSize / 4);
+        const int64_t end4 =
+            min(start4 + kChunkSize / 4, N / 4);
+
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+
+        for (int64_t i = start4 + tid; i < end4; i += blockDim.x) {
+            const float4 v = x4[i];
+            s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+            q0 += v.x * v.x; q1 += v.y * v.y;
+            q2 += v.z * v.z; q3 += v.w * v.w;
+        }
+
+        sum = (s0 + s1) + (s2 + s3);
+        sum_sq = (q0 + q1) + (q2 + q3);
+    } else {
+        const int64_t start = static_cast<int64_t>(chunk) * kChunkSize;
+        const int64_t end = min(start + kChunkSize, N);
+
+        for (int64_t i = start + tid; i < end; i += blockDim.x) {
+            const float v = x[row_base + i];
+            sum += v;
+            sum_sq += v * v;
+        }
+    }
+
+    __shared__ float warp_sums[kWarps];
+    __shared__ float warp_sums_sq[kWarps];
+    reduce_pair(sum, sum_sq, warp_sums, warp_sums_sq);
+
+    if (tid == 0) {
+        const int64_t offset =
+            (static_cast<int64_t>(row) * chunks + chunk) * 2;
+        partials[offset] = sum;
+        partials[offset + 1] = sum_sq;
+    }
+}
+
+__global__ void normalize_affine_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const float* __restrict__ partials,
+    float* __restrict__ out,
+    int64_t N,
+    int chunks)
+{
+    const int row = blockIdx.x / chunks;
+    const int chunk = blockIdx.x % chunks;
+    const int tid = threadIdx.x;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+
+    for (int c = tid; c < chunks; c += blockDim.x) {
+        const int64_t offset =
+            (static_cast<int64_t>(row) * chunks + c) * 2;
+        sum += partials[offset];
+        sum_sq += partials[offset + 1];
+    }
+
+    __shared__ float warp_sums[kWarps];
+    __shared__ float warp_sums_sq[kWarps];
+    reduce_pair(sum, sum_sq, warp_sums, warp_sums_sq);
+
+    __shared__ float mean_shared;
+    __shared__ float inv_std_shared;
+
+    if (tid == 0) {
+        const float mean = sum / static_cast<float>(N);
+        float variance = sum_sq / static_cast<float>(N) - mean * mean;
+        variance = fmaxf(variance, 0.0f);
+        mean_shared = mean;
+        inv_std_shared = rsqrtf(variance + 1.0e-5f);
+    }
+    __syncthreads();
+
+    const float mean = mean_shared;
+    const float inv_std = inv_std_shared;
+    const int64_t row_base = static_cast<int64_t>(row) * N;
+
+    if ((N & 3) == 0) {
+        const int64_t start4 =
+            static_cast<int64_t>(chunk) * (kChunkSize / 4);
+        const int64_t end4 =
+            min(start4 + kChunkSize / 4, N / 4);
+
+        const float4* x4 =
+            reinterpret_cast<const float4*>(x + row_base);
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        const float4* b4 = reinterpret_cast<const float4*>(bias);
+        float4* out4 = reinterpret_cast<float4*>(out + row_base);
+
+        for (int64_t i = start4 + tid; i < end4; i += blockDim.x) {
+            const float4 xv = x4[i];
+            const float4 wv = w4[i];
+            const float4 bv = b4[i];
+
+            float4 ov;
+            ov.x = (xv.x - mean) * inv_std * wv.x + bv.x;
+            ov.y = (xv.y - mean) * inv_std * wv.y + bv.y;
+            ov.z = (xv.z - mean) * inv_std * wv.z + bv.z;
+            ov.w = (xv.w - mean) * inv_std * wv.w + bv.w;
+            out4[i] = ov;
+        }
+    } else {
+        const int64_t start = static_cast<int64_t>(chunk) * kChunkSize;
+        const int64_t end = min(start + kChunkSize, N);
+
+        for (int64_t i = start + tid; i < end; i += blockDim.x) {
+            const float value = x[row_base + i];
+            out[row_base + i] =
+                (value - mean) * inv_std * weight[i] + bias[i];
+        }
+    }
+}
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias)
+{
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == at::kFloat, "x must be FP32");
+    TORCH_CHECK(weight.scalar_type() == at::kFloat, "weight must be FP32");
+    TORCH_CHECK(bias.scalar_type() == at::kFloat, "bias must be FP32");
+    TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+    TORCH_CHECK(weight.is_contiguous() && bias.is_contiguous(),
+                "weight and bias must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int64_t N = weight.numel();
+    TORCH_CHECK(N > 0 && x.numel() % N == 0,
+                "input size must be divisible by normalized size");
+
+    const int64_t rows = x.numel() / N;
+    const int chunks = static_cast<int>((N + kChunkSize - 1) / kChunkSize);
+
+    auto out = torch::empty(x.sizes(), x.options().requires_grad(false));
+    auto partials = torch::empty(
+        {rows, chunks, 2}, x.options().requires_grad(false));
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int blocks = static_cast<int>(rows) * chunks;
+
+    partial_stats_kernel<<<blocks, kThreads, 0, stream>>>(
+        x.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        N,
+        chunks);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    normalize_affine_kernel<<<blocks, kThreads, 0, stream>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        out.data_ptr<float>(),
+        N,
+        chunks);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_layer_norm_ext = load_inline(
+    name="custom_large_layer_norm_vectorized",
+    cpp_sources=_layer_norm_cpp,
+    cuda_sources=_layer_norm_cuda_src,
+    functions=["layer_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, normalized_shape: tuple):
+        super().__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _layer_norm_ext.layer_norm_cuda(
+            x.contiguous(),
+            self.ln.weight,
+            self.ln.bias,
+        )
+```
+
+This applies the selected inline-CUDA optimization to the LayerNorm computation; the scalar path handles normalized sizes that are not divisible by four. The changed reduction order can produce small floating-point differences, as is typical for parallel reductions.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_layer_norm_cpp = r"""
+#include <torch/extension.h>
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias);
+"""
+
+_layer_norm_cuda_src = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+constexpr int kChunkSize = 16384;
+constexpr int kThreads = 256;
+constexpr int kWarps = kThreads / 32;
+
+__device__ __forceinline__ void reduce_pair(
+    float& sum,
+    float& sum_sq,
+    float* warp_sums,
+    float* warp_sums_sq)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+        sum_sq += __shfl_down_sync(0xffffffff, sum_sq, offset);
+    }
+
+    if (lane == 0) {
+        warp_sums[warp] = sum;
+        warp_sums_sq[warp] = sum_sq;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float s = lane < kWarps ? warp_sums[lane] : 0.0f;
+        float q = lane < kWarps ? warp_sums_sq[lane] : 0.0f;
+
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            s += __shfl_down_sync(0xffffffff, s, offset);
+            q += __shfl_down_sync(0xffffffff, q, offset);
+        }
+
+        if (lane == 0) {
+            warp_sums[0] = s;
+            warp_sums_sq[0] = q;
+        }
+    }
+    __syncthreads();
+
+    sum = warp_sums[0];
+    sum_sq = warp_sums_sq[0];
+}
+
+__global__ void partial_stats_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ partials,
+    int64_t N,
+    int chunks)
+{
+    const int row = blockIdx.x / chunks;
+    const int chunk = blockIdx.x % chunks;
+    const int tid = threadIdx.x;
+    const int64_t row_base = static_cast<int64_t>(row) * N;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+
+    if ((N & 3) == 0) {
+        const float4* x4 = reinterpret_cast<const float4*>(x + row_base);
+        const int64_t start4 =
+            static_cast<int64_t>(chunk) * (kChunkSize / 4);
+        const int64_t limit4 = N / 4;
+        const int64_t candidate_end4 = start4 + kChunkSize / 4;
+        const int64_t end4 =
+            candidate_end4 < limit4 ? candidate_end4 : limit4;
+
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+
+        for (int64_t i = start4 + tid; i < end4; i += blockDim.x) {
+            const float4 v = x4[i];
+            s0 += v.x;
+            s1 += v.y;
+            s2 += v.z;
+            s3 += v.w;
+            q0 += v.x * v.x;
+            q1 += v.y * v.y;
+            q2 += v.z * v.z;
+            q3 += v.w * v.w;
+        }
+
+        sum = (s0 + s1) + (s2 + s3);
+        sum_sq = (q0 + q1) + (q2 + q3);
+    } else {
+        const int64_t start = static_cast<int64_t>(chunk) * kChunkSize;
+        const int64_t candidate_end = start + kChunkSize;
+        const int64_t end = candidate_end < N ? candidate_end : N;
+
+        for (int64_t i = start + tid; i < end; i += blockDim.x) {
+            const float v = x[row_base + i];
+            sum += v;
+            sum_sq += v * v;
+        }
+    }
+
+    __shared__ float warp_sums[kWarps];
+    __shared__ float warp_sums_sq[kWarps];
+    reduce_pair(sum, sum_sq, warp_sums, warp_sums_sq);
+
+    if (tid == 0) {
+        const int64_t offset =
+            (static_cast<int64_t>(row) * chunks + chunk) * 2;
+        partials[offset] = sum;
+        partials[offset + 1] = sum_sq;
+    }
+}
+
+__global__ void normalize_affine_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    const float* __restrict__ partials,
+    float* __restrict__ out,
+    int64_t N,
+    int chunks)
+{
+    const int row = blockIdx.x / chunks;
+    const int chunk = blockIdx.x % chunks;
+    const int tid = threadIdx.x;
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+
+    for (int c = tid; c < chunks; c += blockDim.x) {
+        const int64_t offset =
+            (static_cast<int64_t>(row) * chunks + c) * 2;
+        sum += partials[offset];
+        sum_sq += partials[offset + 1];
+    }
+
+    __shared__ float warp_sums[kWarps];
+    __shared__ float warp_sums_sq[kWarps];
+    reduce_pair(sum, sum_sq, warp_sums, warp_sums_sq);
+
+    __shared__ float mean_shared;
+    __shared__ float inv_std_shared;
+
+    if (tid == 0) {
+        const float mean = sum / static_cast<float>(N);
+        float variance = sum_sq / static_cast<float>(N) - mean * mean;
+        variance = fmaxf(variance, 0.0f);
+        mean_shared = mean;
+        inv_std_shared = rsqrtf(variance + 1.0e-5f);
+    }
+    __syncthreads();
+
+    const float mean = mean_shared;
+    const float inv_std = inv_std_shared;
+    const int64_t row_base = static_cast<int64_t>(row) * N;
+
+    if ((N & 3) == 0) {
+        const int64_t start4 =
+            static_cast<int64_t>(chunk) * (kChunkSize / 4);
+        const int64_t limit4 = N / 4;
+        const int64_t candidate_end4 = start4 + kChunkSize / 4;
+        const int64_t end4 =
+            candidate_end4 < limit4 ? candidate_end4 : limit4;
+
+        const float4* x4 =
+            reinterpret_cast<const float4*>(x + row_base);
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        const float4* b4 = reinterpret_cast<const float4*>(bias);
+        float4* out4 = reinterpret_cast<float4*>(out + row_base);
+
+        for (int64_t i = start4 + tid; i < end4; i += blockDim.x) {
+            const float4 xv = x4[i];
+            const float4 wv = w4[i];
+            const float4 bv = b4[i];
+
+            float4 ov;
+            ov.x = (xv.x - mean) * inv_std * wv.x + bv.x;
+            ov.y = (xv.y - mean) * inv_std * wv.y + bv.y;
+            ov.z = (xv.z - mean) * inv_std * wv.z + bv.z;
+            ov.w = (xv.w - mean) * inv_std * wv.w + bv.w;
+            out4[i] = ov;
+        }
+    } else {
+        const int64_t start = static_cast<int64_t>(chunk) * kChunkSize;
+        const int64_t candidate_end = start + kChunkSize;
+        const int64_t end = candidate_end < N ? candidate_end : N;
+
+        for (int64_t i = start + tid; i < end; i += blockDim.x) {
+            const float value = x[row_base + i];
+            out[row_base + i] =
+                (value - mean) * inv_std * weight[i] + bias[i];
+        }
+    }
+}
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias)
+{
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == at::kFloat, "x must be FP32");
+    TORCH_CHECK(weight.scalar_type() == at::kFloat, "weight must be FP32");
+    TORCH_CHECK(bias.scalar_type() == at::kFloat, "bias must be FP32");
+    TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+    TORCH_CHECK(weight.is_contiguous() && bias.is_contiguous(),
+                "weight and bias must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int64_t N = weight.numel();
+    TORCH_CHECK(N > 0 && x.numel() % N == 0,
+                "input size must be divisible by normalized size");
+
+    const int64_t rows = x.numel() / N;
+    const int chunks = static_cast<int>((N + kChunkSize - 1) / kChunkSize);
+
+    auto out = torch::empty(x.sizes(), x.options().requires_grad(false));
+    auto partials = torch::empty(
+        {rows, chunks, 2}, x.options().requires_grad(false));
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int blocks = static_cast<int>(rows) * chunks;
+
+    partial_stats_kernel<<<blocks, kThreads, 0, stream>>>(
+        x.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        N,
+        chunks);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    normalize_affine_kernel<<<blocks, kThreads, 0, stream>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        partials.data_ptr<float>(),
+        out.data_ptr<float>(),
+        N,
+        chunks);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_layer_norm_ext = load_inline(
+    name="custom_large_layer_norm_vectorized",
+    cpp_sources=_layer_norm_cpp,
+    cuda_sources=_layer_norm_cuda_src,
+    functions=["layer_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, normalized_shape: tuple):
+        super().__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _layer_norm_ext.layer_norm_cuda(
+            x.contiguous(),
+            self.ln.weight,
+            self.ln.bias,
+        )
+''',
+score=0.893,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 0.87 ms):', 'GPU kernels: normalize_affine_kernel(float const*, float const*, float const*, float const*, float*, long, int) 0.66 ms (76%); partial_stats_kernel(float const*, float*, long, int) 0.20 ms (24%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'normalize_affine_kernel(const float *, const float *, const float *, const float *, flo...: 0.67 ms, DRAM 88% of peak, SM 5%, occupancy 96%, tensor pipe 0%, L1 hit 1%, L2 hit 50%, 32 registers/thread', 'partial_stats_kernel(const float *, float *, long, int): 0.19 ms, DRAM 92% of peak, SM 13%, occupancy 63%, tensor pipe 0%, L1 hit 0%, L2 hit 23%, 34 registers/thread'],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None),
+plan='''**Selected optimization: 15. Minimize data movement.**
+
+Replace `partial_stats_kernel` and `normalize_affine_kernel` with one fused per-row kernel. Assign one CTA to each normalized row, load the row’s FP32 values once into dynamic shared memory, reduce them to obtain the mean and variance, then normalize and apply `weight` and `bias` using the cached values. Preserve the existing variance clamp, epsilon, and affine arithmetic so the result remains numerically equivalent.
+
+This targets the dominant cost: the current pipeline reads `x` for statistics and reads it again for normalization. Keeping the row values on-chip avoids that second input read and removes the partial-statistics scratch traffic. Retain coalesced vector loads and stores; do not change the normalization formula.
+
+Prediction: fused_layer_norm_kernel (replacing partial_stats_kernel + normalize_affine_kernel): 0.87 ms -> 0.55 ms; total 0.893 ms -> 0.55 ms; because it avoids rereading the input for normalization and eliminates the partial-statistics scratch traffic.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+
+_layer_norm_cpp = r"""
+#include <torch/extension.h>
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias);
+"""
+
+_layer_norm_cuda_src = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime.h>
+
+constexpr int kThreads = 256;
+constexpr int kWarps = kThreads / 32;
+
+__global__ void fused_layer_norm_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int64_t N,
+    bool use_shared_cache)
+{
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int64_t row_base = row * N;
+    const int tid = threadIdx.x;
+
+    extern __shared__ float row_cache[];
+    __shared__ float warp_sums[kWarps];
+    __shared__ float warp_sums_sq[kWarps];
+    __shared__ float stats[2];
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+
+    if ((N & 3) == 0) {
+        const float4* x4 = reinterpret_cast<const float4*>(x + row_base);
+        const int64_t n4 = N / 4;
+
+        for (int64_t i = tid; i < n4; i += blockDim.x) {
+            const float4 v = x4[i];
+            const int64_t j = i * 4;
+
+            if (use_shared_cache) {
+                row_cache[j] = v.x;
+                row_cache[j + 1] = v.y;
+                row_cache[j + 2] = v.z;
+                row_cache[j + 3] = v.w;
+            } else {
+                reinterpret_cast<float4*>(out + row_base)[i] = v;
+            }
+
+            sum += v.x + v.y + v.z + v.w;
+            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (int64_t i = tid; i < N; i += blockDim.x) {
+            const float v = x[row_base + i];
+            if (use_shared_cache) {
+                row_cache[i] = v;
+            } else {
+                out[row_base + i] = v;
+            }
+            sum += v;
+            sum_sq += v * v;
+        }
+    }
+
+    // Reduce the per-thread statistics first within each warp, then across warps.
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+        sum_sq += __shfl_down_sync(0xffffffff, sum_sq, offset);
+    }
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) {
+        warp_sums[warp] = sum;
+        warp_sums_sq[warp] = sum_sq;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float s = lane < kWarps ? warp_sums[lane] : 0.0f;
+        float q = lane < kWarps ? warp_sums_sq[lane] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            s += __shfl_down_sync(0xffffffff, s, offset);
+            q += __shfl_down_sync(0xffffffff, q, offset);
+        }
+        if (lane == 0) {
+            const float mean = s / static_cast<float>(N);
+            float variance = q / static_cast<float>(N) - mean * mean;
+            variance = fmaxf(variance, 0.0f);
+            stats[0] = mean;
+            stats[1] = rsqrtf(variance + 1.0e-5f);
+        }
+    }
+    __syncthreads();
+
+    const float mean = stats[0];
+    const float inv_std = stats[1];
+
+    if ((N & 3) == 0) {
+        const float4* w4 = reinterpret_cast<const float4*>(weight);
+        const float4* b4 = reinterpret_cast<const float4*>(bias);
+        float4* out4 = reinterpret_cast<float4*>(out + row_base);
+        const int64_t n4 = N / 4;
+
+        for (int64_t i = tid; i < n4; i += blockDim.x) {
+            const int64_t j = i * 4;
+            float4 v;
+            if (use_shared_cache) {
+                v.x = row_cache[j];
+                v.y = row_cache[j + 1];
+                v.z = row_cache[j + 2];
+                v.w = row_cache[j + 3];
+            } else {
+                v = reinterpret_cast<const float4*>(out + row_base)[i];
+            }
+
+            const float4 w = w4[i];
+            const float4 b = b4[i];
+            float4 o;
+            o.x = (v.x - mean) * inv_std * w.x + b.x;
+            o.y = (v.y - mean) * inv_std * w.y + b.y;
+            o.z = (v.z - mean) * inv_std * w.z + b.z;
+            o.w = (v.w - mean) * inv_std * w.w + b.w;
+            out4[i] = o;
+        }
+    } else {
+        for (int64_t i = tid; i < N; i += blockDim.x) {
+            const float v = use_shared_cache ? row_cache[i] : out[row_base + i];
+            out[row_base + i] =
+                (v - mean) * inv_std * weight[i] + bias[i];
+        }
+    }
+}
+
+torch::Tensor layer_norm_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor bias)
+{
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == at::kFloat, "x must be FP32");
+    TORCH_CHECK(weight.scalar_type() == at::kFloat, "weight must be FP32");
+    TORCH_CHECK(bias.scalar_type() == at::kFloat, "bias must be FP32");
+    TORCH_CHECK(x.is_contiguous(), "x must be contiguous");
+    TORCH_CHECK(weight.is_contiguous() && bias.is_contiguous(),
+                "weight and bias must be contiguous");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+
+    const int64_t N = weight.numel();
+    TORCH_CHECK(N > 0 && x.numel() % N == 0,
+                "input size must be divisible by normalized size");
+
+    const int64_t rows = x.numel() / N;
+    auto out = torch::empty(x.sizes(), x.options().requires_grad(false));
+    if (rows == 0) {
+        return out;
+    }
+
+    TORCH_CHECK(rows <= 2147483647LL, "too many rows for a single grid dimension");
+
+    cudaDeviceProp prop;
+    C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, x.get_device()));
+
+    const size_t shared_bytes = static_cast<size_t>(N) * sizeof(float);
+    const size_t shared_limit =
+        prop.sharedMemPerBlockOptin > 1024
+            ? static_cast<size_t>(prop.sharedMemPerBlockOptin - 1024)
+            : 0;
+    const bool use_shared_cache = shared_bytes <= shared_limit;
+
+    if (use_shared_cache &&
+        shared_bytes > static_cast<size_t>(prop.sharedMemPerBlock)) {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(
+            fused_layer_norm_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(shared_bytes)));
+    }
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    fused_layer_norm_kernel<<<
+        static_cast<unsigned int>(rows),
+        kThreads,
+        use_shared_cache ? shared_bytes : 0,
+        stream>>>(
+            x.data_ptr<float>(),
+            weight.data_ptr<float>(),
+            bias.data_ptr<float>(),
+            out.data_ptr<float>(),
+            N,
+            use_shared_cache);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+_layer_norm_ext = load_inline(
+    name="fused_cached_layer_norm",
+    cpp_sources=_layer_norm_cpp,
+    cuda_sources=_layer_norm_cuda_src,
+    functions=["layer_norm_cuda"],
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self, normalized_shape: tuple):
+        super().__init__()
+        self.ln = nn.LayerNorm(normalized_shape=normalized_shape)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _layer_norm_ext.layer_norm_cuda(
+            x.contiguous(),
+            self.ln.weight,
+            self.ln.bias,
+        )
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='gpt-6-luna',
+code_gen_model='gpt-6-luna',
+stdout=None,
+stderr=None)
