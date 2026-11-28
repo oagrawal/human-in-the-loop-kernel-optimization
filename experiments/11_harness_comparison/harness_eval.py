@@ -81,7 +81,7 @@ trace = _load("autocomp_trace", os.path.join(REPO, "scripts", "autocomp_trace.py
 sol_bound = _load("sol_bound", os.path.join(REPO, "scripts", "sol_bound.py"))
 
 
-def _parse_targets(args: list[str]) -> list[tuple[str, int, int, str]]:
+def _parse_targets(args):
     targets = []
     for item in args:
         label, lvl, pid, path = item.split(":", 3)
@@ -89,7 +89,7 @@ def _parse_targets(args: list[str]) -> list[tuple[str, int, int, str]]:
     return targets
 
 
-def _run_kb(level: int, pid: int, kernel_path: str, gpu: str, tmp: str, antihack: bool, sol_path: str | None, tag: str) -> tuple[str, str, str, str]:
+def _run_kb(level, pid, kernel_path, gpu, tmp, antihack, sol_path, tag):
     ref_path = sol_bound.problem_path(level, pid)
     timing_method = "cuda_event_sync" if antihack else "cuda_event"
     build_tag = f"build_{'ah' if antihack else 'up'}_{tag}"
@@ -125,7 +125,7 @@ def _run_kb(level: int, pid: int, kernel_path: str, gpu: str, tmp: str, antihack
     return outcome, (runtime.group(1) if runtime else ""), (hack.group(1) if hack else ""), text
 
 
-def _run_isolated(level: int, pid: int, kernel_path: str, mode: str, gpu: str) -> dict | None:
+def _run_isolated(level, pid, kernel_path, mode, gpu):
     ref_path = sol_bound.problem_path(level, pid)
     cmd = [sys.executable, TIMING_ISOLATED, ref_path, kernel_path, mode]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu)
@@ -145,8 +145,8 @@ def _run_isolated(level: int, pid: int, kernel_path: str, mode: str, gpu: str) -
     return None
 
 
-def _measure_baselines(problems: list[tuple[int, int]], gpu_q: queue.Queue, out_dir: str) -> dict[tuple[int, int], dict]:
-    def worker(prob: tuple[int, int]) -> tuple[tuple[int, int], dict]:
+def _measure_baselines(problems, gpu_q, out_dir):
+    def worker(prob):
         level, pid = prob
         gpu = gpu_q.get()
         try:
@@ -165,8 +165,7 @@ def _measure_baselines(problems: list[tuple[int, int]], gpu_q: queue.Queue, out_
         return dict(ex.map(worker, problems))
 
 
-def _evaluate_target(target: tuple[str, int, int, str], baselines: dict, sol: dict | None,
-                     gpu_q: queue.Queue, tmp: str, out_dir: str, sol_path: str | None) -> dict:
+def _evaluate_target(target, baselines, sol, gpu_q, tmp, out_dir, sol_path):
     label, level, pid, kernel_path = target
     safe = re.sub(r"[^\w.-]", "_", f"{label}_L{level}_{pid}")
     gpu = gpu_q.get()
@@ -216,20 +215,20 @@ def _evaluate_target(target: tuple[str, int, int, str], baselines: dict, sol: di
     }
 
 
-def _f(v: str) -> float | None:
+def _f(v):
     try:
         return float(v) if v else None
     except ValueError:
         return None
 
 
-def _ratio(base: float | None, val: float | None) -> str:
+def _ratio(base, val):
     if base and val and val > 0:
         return f"{base / val:.2f}x"
     return "-"
 
 
-def summarize(md_path: str, csv_path: str, sol_path: str | None = None) -> None:
+def summarize(md_path, csv_path, sol_path=None):
     rows = list(csv.DictReader(open(csv_path, encoding="utf-8")))
     sol = json.load(open(sol_path, encoding="utf-8")) if sol_path and os.path.exists(sol_path) else None
     lines = ["# Experiment 11: Cross-Harness Evaluation Summary", ""]
@@ -293,7 +292,7 @@ def summarize(md_path: str, csv_path: str, sol_path: str | None = None) -> None:
     print(text)
 
 
-def main(argv: list[str]) -> None:
+def main(argv):
     sol_path = None
     if "--sol" in argv:
         i = argv.index("--sol")
