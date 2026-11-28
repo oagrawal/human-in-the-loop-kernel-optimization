@@ -1,0 +1,56 @@
+## Plan: warp-level shuffle reduction in the fused bias-min-tanh kernel
+
+**Optimization selected:** 2. Use CUDA warp-level primitives.
+
+**Bottleneck:** `fused_bias_min_tanh_cl_kernel` takes 1.65 ms (24% of GPU time) and runs at 85% of DRAM peak, but it reads far more data than necessary. Each thread owns one pixel and walks its channel row with `float4` loads. Across a warp, consecutive threads are `C*4` bytes apart, so each warp load touches 32 different cache lines and uses only 16 bytes of each. The L1 hit rate of 52% shows that lines are re-fetched rather than reused. The kernel therefore moves roughly 2 GB to reduce a tensor that should need one pass.
+
+**Change:** Assign a group of G lanes to each pixel, where G is the smallest power of two ≥ C4 (capped at 32). Consecutive lanes then read consecutive `float4`s of the same contiguous NHWC row, so each warp load is coalesced. Each lane keeps a running min in registers, and the group combines results with `__shfl_xor_sync`. No shared memory or atomics are needed.
+
+**Steps:**
+
+1. **Replace the kernel** with a templated version (`template<int G>`) that operates on sub-warp groups:
+   ```cpp
+   template<int G>
+   __global__ void fused_bias_min_tanh_warp_kernel(const float4* __restrict__ y4,
+                                                   const float4* __restrict__ bias4,
+                                                   float* __restrict__ out,
+                                                   int C4, int total_pixels) {
+       const int lane_g = threadIdx.x % G;               // lane within the group
+       const int p = blockIdx.x * (BLOCK / G) + threadIdx.x / G;
+       // Keep all lanes active so the full-mask shuffles are legal.
+       const int pc = min(p, total_pixels - 1);          // clamp for safe loads
+       const float4* row = y4 + (size_t)pc * C4;
+
+       float4 m = make_float4(INFINITY, INFINITY, INFINITY, INFINITY);
+       for (int c4 = lane_g; c4 < C4; c4 += G) {          // coalesced across the group
+           float4 v = row[c4];
+           float4 b = __ldg(&bias4[c4]);
+           m.x = fminf(m.x, v.x + b.x);
+           m.y = fminf(m.y, v.y + b.y);
+           m.z = fminf(m.z, v.z + b.z);
+           m.w = fminf(m.w, v.w + b.w);
+       }
+       float r = fminf(fminf(m.x, m.y), fminf(m.z, m.w));
+
+       // Butterfly reduction within the group (offsets < G stay inside the group).
+       #pragma unroll
+       for (int off = G / 2; off > 0; off >>= 1)
+           r = fminf(r, __shfl_xor_sync(0xffffffffu, r, off));
+
+       if (lane_g == 0 && p < total_pixels)
+           out[p] = tanh2(r);
+   }
+   ```
+   Lanes with `c4 >= C4` keep `INFINITY`, which leaves the min unchanged. Clamping `p` instead of returning early keeps every lane in the warp converged, which the full-mask shuffle requires.
+
+2. **Update the host launcher** `fused_bias_min_tanh_cl`:
+   - Compute `G = min(32, next_pow2(C4))`.
+   - Use a `switch` on G (1, 2, 4, 8, 16, 32) to dispatch the matching template instance.
+   - Set `blocks = ceil(total_pixels / (BLOCK / G))` with `BLOCK = 256`.
+   - Keep the existing checks (channels-last input, `C % 4 == 0`, bias shape) and the same output allocation `[N, 1, H, W]`.
+
+3. **Leave everything else unchanged:** the NCHW→NHWC pad kernel, the weight padding, and the cuDNN convolution call. Min is exact in floating point and the order of reduction does not change the result beyond rounding, so the output stays within tolerance.
+
+**Expected effect:** Coalesced reads should bring the kernel's DRAM traffic close to one pass over the conv output. At about 1.2 TB/s effective bandwidth, the kernel should drop from 1.65 ms to about 0.45 ms. The conv, pad, and cuDNN convert kernels are not touched.
+
+Prediction: fused_bias_min_tanh_cl_kernel: 1.65 ms -> 0.45 ms; total 6.74 ms -> 5.54 ms; because the per-thread row walk issues uncoalesced 16-byte loads, so the kernel re-fetches cache lines and moves about 2 GB of DRAM traffic instead of one pass over the conv output.

@@ -1,0 +1,44 @@
+## Bottleneck
+
+The epilogue kernel `epi_tiled_transpose_vec_kernel` takes 2.32 ms, at 88% of DRAM peak. Its traffic is:
+
+- read conv output (NDHWC): 1.07 GB
+- read `add` (NCDHW): 1.07 GB
+- write `out` (NCDHW): 1.07 GB
+
+That is about 3.2 GB, or roughly 2.3 ms at 1381 GB/s, so the kernel is already at its roofline for this data flow. The removable cost is the conv output round trip. cuDNN writes the full 1.07 GB NDHWC tensor to DRAM, then the epilogue reads it back from DRAM because the whole tensor (8.4 MB per sample) is far larger than the 40 MB L2. The epilogue's conv reads show only 50% L2 hit rate.
+
+## Selected optimization: #20, reduce passes over global memory by restructuring the algorithm (streaming by batch chunk)
+
+Process the batch in chunks of 2 samples. For each chunk, run the ConvTranspose3d and then the fused epilogue immediately. The chunk's conv output is about 16.8 MB, so it should still be resident in L2 when the epilogue reads it. This removes about 1.07 GB of DRAM reads from the epilogue. The kernel's arithmetic, the layout handling, and the vectorized access pattern stay the same.
+
+## Changes
+
+**1. CUDA kernel (minimal change).** Keep `epi_tiled_transpose_vec_kernel` as is. The kernel already indexes by `n = blockIdx.y` relative to its base pointers, so it works unchanged when given chunk-offset pointers. Chunk offsets are multiples of `2*S*C*4` bytes, so the 16-byte alignment holds.
+
+**2. C++ wrapper.** Replace `fused_bias_add_hardswish_mul_ndhwc` with `fused_epilogue_into(conv, add, bias, out)`:
+- It takes a preallocated `out` instead of allocating one.
+- It derives `N` from `add.size(0)` and keeps the existing TORCH_CHECKs.
+- It takes the stream from `at::cuda::getCurrentCUDAStream()` as before.
+
+**3. Python `ModelNew.forward`.** Pre-allocate `out` once and loop over chunks:
+
+```python
+CHUNK = 2  # 2 samples -> ~16.8 MB conv output per chunk, fits in 40 MB L2
+
+def forward(self, x, add_input):
+    x = x.contiguous(memory_format=torch.channels_last_3d)
+    add = add_input.contiguous()
+    bias = self.conv_bias.contiguous()
+    out = torch.empty_like(add)               # contiguous NCDHW
+    for i in range(0, x.shape[0], CHUNK):
+        conv = self.conv_transpose(x[i:i + CHUNK])   # NDHWC, contiguous slice
+        fused_ext.fused_epilogue_into(conv, add[i:i + CHUNK], bias, out[i:i + CHUNK])
+    return out
+```
+
+Slicing along the batch dimension keeps channels-last-3D contiguity, so no extra copies are introduced. The `load_inline` declaration updates to match the new function name and signature.
+
+**Risks.** Each chunk adds a cuDNN dgrad launch with a smaller M dimension, which can lower the conv's efficiency and adds launch overhead. The expected gain assumes the chunk's conv output stays L2-resident while the epilogue runs. This should be checked with Nsight Compute: the epilogue's L2 hit rate on conv reads should rise well above 50%, and its DRAM throughput should drop. Results should match the original within float tolerance, since the per-element math is unchanged.
+
+Prediction: epi_tiled_transpose_vec_kernel: 2.32 ms -> 1.7 ms; total 5.10 ms -> 4.5 ms; because the 1.07 GB conv output round-trips through DRAM between the cuDNN dgrad and the epilogue, and the chunked streaming lets the epilogue read it from L2.

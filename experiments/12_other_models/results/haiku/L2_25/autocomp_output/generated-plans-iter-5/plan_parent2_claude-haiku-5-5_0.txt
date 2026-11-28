@@ -1,0 +1,47 @@
+## Plan: Substitute the channels-last pipeline with a plain NCHW path (optimization 15)
+
+**Selected optimization (15, substitute operations with equivalent faster ones):** Replace the channels-last (NHWC) conv-plus-reduction pipeline with an NCHW pipeline. The current code pays for two layout round-trips that never show up in the arithmetic. The reduction kernel is rewritten to read NCHW directly with coalesced access, so no layout conversion is needed.
+
+### Why this is the largest gap
+
+The profile shows about 1.87 ms (27% of 6.92 ms) spent on layout work that does no useful math:
+- `aten::copy_` / `direct_copy` (1.00 ms, 72% DRAM): `x.contiguous(channels_last)` rewrites the input activation.
+- `cudnn::convertTensor_kernel` (0.87 ms, 79% DRAM): cuDNN-side layout conversion around the NHWC TF32 conv.
+
+Both are bandwidth-bound passes over large activations. The conv itself (3.40 ms, 59% tensor pipe) and the reduction (1.65 ms, 85% DRAM) are already reasonably efficient, so the layout passes are the cheapest thing to remove.
+
+### Changes
+
+1. **Drop the channels-last conversions in `forward`.** Call `F.conv2d(x, self.conv.weight, None)` on the NCHW input as given. Remove both `.contiguous(memory_format=torch.channels_last)` calls. Keep `cudnn.allow_tf32 = True` and `cudnn.benchmark = True`, so the conv still uses TF32 tensor-core algorithms, now NCHW.
+
+2. **Rewrite the reduction kernel for NCHW.** The conv output `y` is `[N, C, H, W]`, so channel `c` of pixel `(n, hw)` lives at `n*C*HW + c*HW + hw`. Assign threads to consecutive `hw` positions so each warp reads contiguous memory for a fixed channel. Vectorize along W with `float4`, since `HW % 4 == 0` for this shape:
+   ```cuda
+   // grid: (ceil(HW/4 / BLOCK), N); thread handles 4 consecutive hw for one n
+   int q = blockIdx.x * blockDim.x + threadIdx.x;   // float4 index along HW
+   int n = blockIdx.y;
+   if (q >= HW4) return;
+   const float4* base = y4 + (size_t)n * C * HW4 + q;
+   float4 m = make_float4(INFINITY, INFINITY, INFINITY, INFINITY);
+   #pragma unroll 4
+   for (int c = 0; c < C; ++c) {
+       float4 v = base[(size_t)c * HW4];
+       float  b = __ldg(&bias[c]);
+       m.x = fminf(m.x, v.x + b); m.y = fminf(m.y, v.y + b);
+       m.z = fminf(m.z, v.z + b); m.w = fminf(m.w, v.w + b);
+   }
+   float4 r = make_float4(tanh2(m.x), tanh2(m.y), tanh2(m.z), tanh2(m.w));
+   reinterpret_cast<float4*>(out + (size_t)n * HW)[q] = r;
+   ```
+   Here `HW4 = HW/4`, and `out` is `[N, 1, H, W]`, so `out + n*HW` is contiguous per sample. Since the bias is per channel, it is loaded once per `c` (scalar, broadcast across the warp).
+
+3. **Update the C++ checks.** Require `y.is_contiguous()` (NCHW) instead of channels-last. Keep the `float32`/CUDA checks and the `bias.numel() == C` check. Remove the `C % 4` requirement, since the vectorization is now along HW, not C.
+
+4. **Keep the rest unchanged.** The bias add, min over channels, and `tanh(tanh(.))` stay fused in one kernel. The numerics are identical because min and tanh are applied in the same order as before.
+
+### Expected effect and risk
+
+- Removed: the input `direct_copy` (1.00 ms) and the cuDNN `convertTensor` (0.87 ms), about 1.87 ms in total.
+- Unchanged: the reduction still reads the full conv output once (DRAM-bound, roughly 1.65 ms).
+- Main risk: if cuDNN's NCHW TF32 kernels are slower than the 3.40 ms NHWC cutlass kernel, or if cuDNN converts internally anyway, the gain shrinks. Verify with the profiler, and if the conv regresses, the plan's fallback is not allowed, so the conv choice must be validated in the NCHW configuration before shipping.
+
+Prediction: layout passes (`direct_copy` + `cudnn::convertTensor`): 1.87 ms -> ~0 ms; total 6.92 ms -> ~5.1 ms; because the NHWC round-trip (input transpose and cuDNN output conversion) over DRAM is eliminated, and the reduction reads NCHW directly with coalesced access.

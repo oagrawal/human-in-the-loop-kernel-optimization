@@ -1,0 +1,33 @@
+## Plan: L2-resident batch chunking of the conv-transpose output (optimization 5)
+
+**Bottleneck.** The `epi_tiled_transpose_vec_kernel` takes 2.32 ms and already runs at 88% of DRAM peak, so its access pattern is not the problem. The problem is the traffic it generates. The full conv-transpose output is 128×64×32³×4 B ≈ 1.07 GB. The current pipeline writes it to DRAM in cuDNN's dgrad and then reads it back in the epilogue, which costs about 1.07 GB of avoidable DRAM reads. The 2215 MB T_SOL assumes the intermediate never leaves the chip, and this code does not achieve that.
+
+**Change.** Keep the intermediate on-chip by processing the batch in small chunks. With `BLOCK_N = 2`, each chunk's conv output is 2 × 8.4 MB = 16.8 MB, which fits in the 40 MB A100 L2. The epilogue then reads the chunk from L2 right after cuDNN wrote it. I am using chunking rather than a `cudaAccessPolicyWindow`, because a persisting window over the 1 GB full tensor would thrash, while a small chunk buffer is naturally reused by the allocator and stays hot.
+
+**Concrete edits.**
+
+1. **C++ wrapper.** Replace `fused_bias_add_hardswish_mul_ndhwc` with `fused_..._into(conv, add, bias, out)`. It writes into a caller-provided `out` slice instead of allocating. Use `TORCH_CHECK` to require that `conv` is already channels-last-3d, since the chunk output of channels-last input is channels-last. Set `grid = (S/32, conv.size(0))`. The kernel body stays unchanged, because `blockIdx.y` indexes within the chunk and `add`/`out` are passed as chunk-offset slices.
+
+2. **Python `ModelNew.forward`.** Allocate `out` once and loop over batch chunks:
+```python
+BLOCK_N = 2
+def forward(self, x, add_input):
+    x = x.contiguous(memory_format=torch.channels_last_3d)
+    add_input = add_input.contiguous()
+    bias = self.conv_bias.contiguous()
+    out = torch.empty_like(add_input)
+    for n0 in range(0, x.size(0), BLOCK_N):
+        conv = self.conv_transpose(x[n0:n0 + BLOCK_N])   # NDHWC chunk, small and L2-resident
+        fused_ext.fused_bias_add_hardswish_mul_ndhwc_into(
+            conv, add_input[n0:n0 + BLOCK_N], bias, out[n0:n0 + BLOCK_N])
+    return out
+```
+Slices along the batch dimension of contiguous tensors remain contiguous, so the pointer and alignment checks still pass. Keep the 16-byte alignment checks.
+
+3. **Unchanged.** The kernel math, float4 vectorization, shared-memory transpose, and launch configuration are all kept. Only the host-side loop and the grid's z-extent change.
+
+**Expected effect.** The epilogue's DRAM reads drop from about 2.14 GB (conv plus add) to about 1.07 GB (add only). It should run near the 2.14 GB-write-plus-read floor of about 1.6 ms, instead of 2.32 ms. The dgrad kernel should be roughly unchanged, though it now runs 64 times on batch-2 chunks, so its wave occupancy must be checked in Nsight Compute. Each launch adds CPU overhead, which is a risk if the chunks are too small. Tune `BLOCK_N` between 1 and 4 and keep the value whose per-chunk conv output stays under about 30 MB.
+
+**Verification.** Compare against the reference output within float tolerance. Re-profile to confirm that `epi_tiled_transpose_vec_kernel` shows L2 hit rate rising from 50% and DRAM throughput falling, and that the dgrad kernel's time stays flat.
+
+Prediction: epi_tiled_transpose_vec_kernel: 2.32 ms -> ~1.6 ms; total 5.10 ms -> ~4.4 ms; because the full 1.07 GB conv intermediate round-trips through DRAM between cuDNN dgrad and the epilogue, and chunking keeps each chunk's intermediate resident in L2.

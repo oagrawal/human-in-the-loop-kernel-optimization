@@ -1,0 +1,30 @@
+## Diagnosis
+
+The only PyTorch op left in the forward pass is the convolution, and the current code already runs it inline in CUDA. The remaining gap comes from how the kernel does the math:
+
+1. **Scalar FP32 FMAs on CUDA cores.** The 152 GFLOP of conv work runs at FP32 rate (18 TFLOP/s). Even at peak that is about 8.5 ms, so the kernel cannot approach the 0.6 ms SOL without tensor cores.
+2. **Occupancy is capped by shared memory.** The staged input is 16×34×34×4 B ≈ 74 KB per block. An A100 SM has 164 KB usable, so only 2 blocks (16 warps, 25%) fit. This matches the measured 25% occupancy.
+3. **Shared-memory and weight traffic per FMA is high.** For every output channel `k`, each thread reloads its 16-channel 4×4 input windows from shared memory and reloads 144 weights. The input window is identical for every `k`, so it is re-read 64 times, and the loads are close to one per FMA.
+
+## The one optimization: inline CUDA with a tensor-core implicit GEMM
+
+Rewrite the inner computation as an inline CUDA kernel that uses `mma.sync.aligned.m16n8k8.row.col.f32.tf32` through inline PTX, keeping the fused bias, channel-min, and double-tanh epilogue. Treat the conv as an implicit GEMM:
+
+- **M** = output pixels (16 per warp-tile), **N** = 64 output channels (8 n-tiles of 8), **K** = 16·3·3 = 144 (18 k-steps of 8).
+
+**Changes to the kernel:**
+
+- **Weights in shared memory, once per block.** Load the 144×64 weights as TF32 (36 KB) into shared memory in fragment-ordered layout, so each lane fetches its B registers with one conflict-free `LDS.128`. Convert with `cvt.rna.tf32.f32`. The B fragment is reused across all pixels the block processes.
+- **Input halo staged per row group.** Each block handles a group of output rows and a 64-column strip (4 warps × 16 pixels). The input for one output row is 3 input rows × 66 columns × 16 channels ≈ 12.7 KB. Keep the staged input small so that total shared memory (about 50 KB) allows 3–4 blocks per SM.
+- **A-fragment addressing.** For k-step `(c, ky, kx)`, pixel `m` (lane group `g = lane>>2`, `t = lane&3`) reads `s_in[c][oy+ky][ox+m+kx]`. Each lane computes its own addresses for `a0..a3` and loads them from shared memory. A-fragments are reused across the 8 n-tiles.
+- **Bias as accumulator init.** Each lane initializes its C registers with `bias[n]` for its columns `2t, 2t+1` of each n-tile, so the bias needs no separate add.
+- **Min over channels in registers.** Each lane holds rows `g` and `g+8` for columns `2t, 2t+1` across 8 n-tiles, so it takes a local min over 16 values per row. Then reduce across the 4 lanes of a quad with `__shfl_xor_sync` (offsets 1 and 2). No shared-memory round trip is needed.
+- **Epilogue.** Apply `tanhf(tanhf(min))` and store only in-bounds pixels (guard the column tail, since 254 is not a multiple of 64).
+
+**Host side:** keep the same `load_inline` wrapper and the same `ModelNew` interface. Keep the `cudaFuncSetAttribute` call because the shared-memory footprint exceeds 48 KB.
+
+## Expected effect and checks
+
+- The inner loop moves from 576 scalar FMAs per thread per `k` to `mma` instructions with 8 MMAs per k-step. The bound becomes TF32 tensor throughput (129 TFLOP/s), so a realistic target is about 2.5–4 ms, a 3–5× gain over the current 14.4 ms.
+- **Numerics:** TF32 has a 10-bit mantissa, so results differ from FP32 by roughly 1e-3 relative. PyTorch's cuDNN convolution already uses TF32 by default (`torch.backends.cudnn.allow_tf32` is True), so this matches the reference behavior within a small tolerance.
+- **Validation:** compare against `nn.Conv2d` → `min(dim=1, keepdim=True)` → `tanh` → `tanh` on random inputs, including non-multiple-of-64 widths and the batch of 128 at 256×256.

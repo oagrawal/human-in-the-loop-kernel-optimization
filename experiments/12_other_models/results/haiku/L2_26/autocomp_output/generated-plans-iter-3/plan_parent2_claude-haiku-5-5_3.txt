@@ -1,0 +1,39 @@
+## Plan: Memory coalescing via a channels-last epilogue (fuse the layout transpose into the epilogue)
+
+### Diagnosis
+
+The profile shows two memory-bound passes that do not need to exist:
+
+- **`epi_bias_vec4_kernel`: 2.29 ms.** This kernel is already at 88% of DRAM peak, so it is not inefficient in its access pattern. It is only expensive because it is a separate full pass over 1.07 GB tensors.
+- **`nhwcToNchwKernel`: 1.54 ms (22%).** cuDNN's dgrad runs internally in NHWC, so it writes its output in NHWC. PyTorch then transposes the 1.07 GB result back to NCDHW in a separate kernel that reads and writes the full tensor. That is a pure layout cost, and it is the largest removable gap in the profile.
+
+The current `epi_bias_vec4_kernel` reads `conv` in NCDHW order, which is fully coalesced, so the transpose is not needed to make the epilogue coalesced. If the epilogue reads `conv` directly in the NDHWC layout cuDNN produces, the transpose kernel can be removed. The transpose then has to happen inside the epilogue through shared-memory tiling, so that both the NDHWC reads and the NCDHW writes are coalesced.
+
+### Changes
+
+1. **Feed cuDNN a channels-last input.** In `forward`, replace `x` with `x.contiguous(memory_format=torch.channels_last_3d)`. cuDNN's NHWC path then produces a `channels_last_3d` output. The `nchwToNhwc` input conversion (~0.1 ms) already happens internally today, so this does not add cost.
+
+2. **Remove `conv.contiguous()` from `forward`.** Calling it would copy the tensor back to NCDHW and bring back the 1.54 ms transpose. Pass `conv` as-is, and add a check in C++: `TORCH_CHECK(conv.is_contiguous(at::MemoryFormat::ChannelsLast3d))`. This is a precondition check, not a fallback path.
+
+3. **Replace `epi_bias_vec4_kernel` with a tiled transpose-epilogue kernel.** Each block handles 32 spatial positions × 32 channels for one sample `n`. Block shape is 32×8 threads (256 threads). Grid is `(DHW/32, C/32, N)`.
+   - **Load phase:** read `conv` from NDHWC so that consecutive `tx` threads read consecutive channels (coalesced, 128 B per warp). Write into `__shared__ float tile[32][33]`. The +1 padding avoids bank conflicts.
+   - **`__syncthreads()`**
+   - **Store phase:** for each output channel `c`, consecutive `tx` threads read `tile[tx][c]` (conflict-free thanks to the padding) and read `add` at the NCDHW offset `((n*C + c)*DHW + s)`. Compute `t = tile + bias[c] + add`, then `out = t * t * clamp(t+3, 0, 6) / 6`. Write `out` in NCDHW, coalesced along the spatial index.
+   - Keep `float` I/O. Dropping the `float4` path is acceptable because each warp still issues 128 B transactions.
+   - Allocate `out` with `torch::empty_like(add)`, which is NCDHW contiguous.
+   - Add `TORCH_CHECK(DHW % 32 == 0 && C % 32 == 0)`. Both hold for the given shapes (DHW = 32768, C = 64).
+
+4. **Leave the rest unchanged.** The `F.conv_transpose3d` call with weight, stride, padding, and output_padding stays the same. The bias is still applied in the epilogue. `add_input.contiguous()` stays NCDHW. The `bias` parameter and `ModelNew` interface are unchanged.
+
+### Expected effect
+
+- The 1.54 ms `nhwcToNchwKernel` disappears.
+- The epilogue still moves about the same bytes (read conv, read add, write out, about 3.2 GB), so it stays near DRAM bandwidth. Its time should rise only slightly from the shared-memory staging, to about 2.35 ms.
+- The dgrad kernel (2.97 ms) is not changed in this phase.
+
+### Risks
+
+- If cuDNN returns a contiguous NCDHW output for this input, the `TORCH_CHECK` will fail. Verify the output layout once before benchmarking.
+- Shared memory is only 32×33×4 B ≈ 4.2 KB per block, so occupancy is not a concern.
+
+Prediction: nhwcToNchwKernel + epi_bias_vec4_kernel: 3.83 ms -> 2.35 ms; total 6.99 ms -> 5.5 ms; because the NHWC-to-NCHW layout transpose is a separate full DRAM read-and-write pass over the 1.07 GB conv output, and folding it into a coalesced shared-memory-tiled epilogue removes that pass.

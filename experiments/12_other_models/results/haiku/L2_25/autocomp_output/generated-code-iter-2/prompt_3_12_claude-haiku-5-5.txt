@@ -1,0 +1,244 @@
+You write custom CUDA operators to replace the pytorch operators in the given architecture to get speedups.
+
+You have complete freedom to choose the set of operators you want to replace. You may make the decision to replace some operators with custom CUDA operators and leave others unchanged. You may replace multiple operators with custom implementations, consider operator fusion opportunities (combining multiple operators into a single kernel, for example, combining matmul+relu), or algorithmic changes (such as online softmax). You are only limited by your imagination.
+
+Here's an example to show you the syntax of inline embedding custom CUDA operators in PyTorch:
+
+Example:
+
+Input architecture:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, a, b):
+        return a + b
+
+
+def get_inputs():
+    # randomly generate input tensors based on the model architecture
+    a = torch.randn(1, 128).cuda()
+    b = torch.randn(1, 128).cuda()
+    return [a, b]
+
+
+def get_init_inputs():
+    # randomly generate tensors required for initialization based on the model architecture
+    return []
+
+
+Optimized with CUDA operators:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Define the custom CUDA kernel for element-wise addition
+elementwise_add_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void elementwise_add_kernel(const float* a, const float* b, float* out, int size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b) {
+    auto size = a.numel();
+    auto out = torch::zeros_like(a);
+
+    const int block_size = 256;
+    const int num_blocks = (size + block_size - 1) / block_size;
+
+    elementwise_add_kernel<<<num_blocks, block_size>>>(a.data_ptr<float>(), b.data_ptr<float>(), out.data_ptr<float>(), size);
+
+    return out;
+}
+"""
+
+elementwise_add_cpp_source = (
+    "torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b);"
+)
+
+# Compile the inline CUDA code for element-wise addition
+elementwise_add = load_inline(
+    name="elementwise_add",
+    cpp_sources=elementwise_add_cpp_source,
+    cuda_sources=elementwise_add_source,
+    functions=["elementwise_add_cuda"],
+    verbose=True,
+    extra_cflags=[""],
+    extra_ldflags=[""],
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.elementwise_add = elementwise_add
+
+    def forward(self, a, b):
+        return self.elementwise_add.elementwise_add_cuda(a, b)
+
+
+Note: The kernels should be optimized for FP32 (32-bit floating point) precision.
+
+
+The original code is as follows:
+```python
+import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, applies minimum operation, Tanh, and another Tanh.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = torch.min(x, dim=1, keepdim=True)[0] # Apply minimum operation along the channel dimension
+        x = torch.tanh(x)
+        x = torch.tanh(x)
+        return x
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]
+```
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Let's optimize the original code based on the following plan:
+## Optimization: Convert the post-convolution PyTorch ops to an inline CUDA kernel
+
+### What the profile shows
+
+- `aten::cudnn_convolution` takes 17.2 ms (74%). It is the largest cost, but it is already a library kernel. Replacing it is outside the scope of this single optimization.
+- `aten::add_` takes 3.7 ms (16%). This is the conv bias add, run as a separate full-tensor read-modify-write over the 128×64×254×254 conv output (about 1 GB).
+- `aten::min` takes 2.1 ms (9%). This is a second full pass over that tensor, reducing over the 64 channels.
+- Two `aten::tanh` calls take 0.09 ms in total. They are negligible, but they are separate kernels.
+
+The bias add, channel-min, and both tanh calls are four memory-bound ops that each traverse the large intermediate. Together they account for about 5.9 ms, and the tensor is read or written about three times. A single fused kernel can read the conv output once and write only the 8 MB result.
+
+### Plan
+
+1. **Keep the convolution in cuDNN.** Call `F.conv2d(x, self.conv.weight, None, stride, padding, dilation, groups)` with no bias. Keep `self.conv` as an `nn.Conv2d` so the parameters are created and initialized exactly as before. Pass `self.conv.bias` to the custom kernel.
+
+2. **Write one custom kernel** that does the following for each output pixel (n, h, w):
+   - Computes `m = min_c (y[n, c, h, w] + bias[c])` over the 64 channels. This folds the bias add into the min, so the separate `add_` disappears.
+   - Computes `out = tanh(tanh(m))`, which replaces the two tanh kernels.
+   - Writes a `[N, 1, H, W]` output, matching `keepdim=True`.
+
+3. **Memory access pattern.** Map one thread to one (n, h, w) position. Consecutive threads hold consecutive `w`, so each channel read is coalesced. Each thread loops over C=64 with `#pragma unroll`. Use `__restrict__` and `fminf`.
+
+4. **Launch on the current PyTorch stream** with `c10::cuda::getCurrentCUDAStream()`, so the kernel stays ordered with cuDNN. Add `TORCH_CHECK` for CUDA, contiguous, float32 inputs.
+
+5. **Build with `load_inline`.** Place the prototype in `cpp_sources` and the kernel and launcher in `cuda_sources`. Export only the launcher function, and call it from `ModelNew.forward`.
+
+### Sketch
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+cuda_src = r'''
+#include <torch/extension.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+__global__ void bias_min_tanh2_kernel(const float* __restrict__ y,
+                                      const float* __restrict__ bias,
+                                      float* __restrict__ out,
+                                      int C, int HW, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;   // index over N*H*W
+    if (idx >= total) return;
+    int n = idx / HW;
+    int p = idx - n * HW;
+    const float* base = y + (size_t)n * C * HW + p;
+    float m = INFINITY;
+    #pragma unroll 8
+    for (int c = 0; c < C; ++c) {
+        m = fminf(m, base[(size_t)c * HW] + bias[c]);
+    }
+    out[idx] = tanhf(tanhf(m));
+}
+
+torch::Tensor fused_bias_min_tanh2(torch::Tensor y, torch::Tensor bias) {
+    TORCH_CHECK(y.is_cuda() && y.is_contiguous() && y.scalar_type() == torch::kFloat32,
+                "y must be contiguous float32 CUDA tensor");
+    TORCH_CHECK(bias.is_cuda() && bias.is_contiguous() && bias.scalar_type() == torch::kFloat32,
+                "bias must be contiguous float32 CUDA tensor");
+    int N = y.size(0), C = y.size(1), H = y.size(2), W = y.size(3);
+    int HW = H * W;
+    int total = N * HW;
+    auto out = torch::empty({N, 1, H, W}, y.options());
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    bias_min_tanh2_kernel<<<blocks, threads, 0, stream>>>(
+        y.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(),
+        C, HW, total);
+    return out;
+}
+'''
+
+cpp_src = "torch::Tensor fused_bias_min_tanh2(torch::Tensor y, torch::Tensor bias);"
+
+fused_ops = load_inline(
+    name="fused_bias_min_tanh2",
+    cpp_sources=cpp_src,
+    cuda_sources=cuda_src,
+    functions=["fused_bias_min_tanh2"],
+    verbose=False,
+)
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        # Convolution without bias; bias is applied inside the fused kernel.
+        y = F.conv2d(x, self.conv.weight, None, self.conv.stride,
+                     self.conv.padding, self.conv.dilation, self.conv.groups)
+        return fused_ops.fused_bias_min_tanh2(y.contiguous(), self.conv.bias.contiguous())
+```
+
+### Expected effect
+
+The `add_`, `min`, and tanh kernels (about 5.9 ms) are replaced by one kernel that reads the conv output once. At 1381 GB/s, reading about 1.06 GB takes roughly 0.8–1.0 ms. The estimated latency drops from about 23.1 ms to about 17–18 ms. The conv (about 17 ms) remains the dominant cost, and it is the next target for a separate optimization.
+
+### Notes
+
+- The bias is added before the min, as in the original, so the result matches up to floating-point reassociation from cuDNN.
+- The `get_inputs` and `get_init_inputs` interfaces stay the same.
+- No fallback path to the original PyTorch ops is included.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Wrap the generated code with ```python at the beginning and ``` at the end.
+Optimized code:

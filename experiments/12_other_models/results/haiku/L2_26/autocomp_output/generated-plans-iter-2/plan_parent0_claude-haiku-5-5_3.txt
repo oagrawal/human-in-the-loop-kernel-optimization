@@ -1,0 +1,45 @@
+## Plan: Fuse the NHWC→NCHW layout transform and the post-conv elementwise chain into one inline CUDA kernel
+
+### Diagnosis
+
+The profile shows three separate costs:
+
+1. **Layout round-trip (1.54 ms + 0.13 ms, about 16%).** cuDNN's dgrad kernel runs in NHWC, so PyTorch launches `nhwcToNchwKernel` to convert the 1 GB output back to NCHW. The input is also converted with `nchwToNhwcKernel`. This is a pure memory-shuffle pass that moves about 2 GB of traffic for no arithmetic.
+2. **Elementwise kernel is slow (5.59 ms, 54%).** It moves about 3 GB (two reads, one write) at 69% of DRAM peak, so the bandwidth floor is about 2.2 ms. Its inner loop also computes `(i / DHW) % C` with 64-bit integer division for every element, which costs extra ALU work and limits occupancy.
+3. **The transposed convolution itself (2.96 ms, TF32 tensor cores).** This is already close to what is achievable. A hand-written FP32 direct kernel would need at least 58 GFLOP / 18 TFLOP/s ≈ 3.2 ms, which is slower, so cuDNN stays.
+
+The largest removable gap is item 1 together with the separate pass in item 2. Both are data-movement costs that one inline kernel can absorb.
+
+### Chosen optimization
+
+**Convert the PyTorch post-processing (the `.contiguous()` layout conversion plus bias/residual/HardSwish-multiply) into a single inline CUDA kernel that reads the channels-last convolution output directly.**
+
+### Concrete changes
+
+**Python side (`ModelNew.forward`):**
+- Make the conv input channels-last so cuDNN produces a channels-last output:
+  `x_cl = x.contiguous(memory_format=torch.channels_last_3d)`
+- Call `F.conv_transpose3d(x_cl, weight, None, stride, padding, output_padding)` with no bias, as before.
+- Do not call `.contiguous()` on the conv output. Instead, enforce its layout with `conv.contiguous(memory_format=torch.channels_last_3d)`. This is a no-op when cuDNN already honors the request, so it is not a fallback path.
+- Pass `conv`, `add_input.contiguous()`, and `bias.contiguous()` to the fused kernel. The `.contiguous()` on the residual is a plain NCDHW read and stays unchanged.
+
+**Kernel side (`fused_cuda_source`):**
+- Replace the grid-stride kernel with a tiled kernel. Each block handles one batch index `n`, a tile of 64 channels, and a tile of 32 spatial positions. The block has 256 threads, and the tile is staged in shared memory as `float tile[32][65]` (padded to avoid bank conflicts).
+- **Load phase:** the conv tensor is NDHWC in memory, so `c` is the fastest-varying index. Threads read 64 consecutive floats per spatial position (coalesced) and store them into `tile[s][c]`.
+- **Compute phase:** threads iterate over output positions with `s` fastest, which matches NCDHW. For each element they read `tile[s][c]`, `add_input[n,c,s]` (coalesced), and `bias[c]`. They compute `t = conv + bias[c] + add`, `out = t * t * clamp(t + 3, 0, 6) / 6`, and write `out[n,c,s]` coalesced.
+- Because the channel index is fixed per tile, the 64-bit division and modulo are removed entirely. Index arithmetic uses 32-bit offsets within a tile, with 64-bit only for the global base address.
+- Keep the same `TORCH_CHECK`s on device, dtype, and shape, and add a check that `conv` is channels-last so the indexing assumption is enforced.
+
+**Host side:** launch with `grid = (N, C/64, DHW/32)` and `block = 256`, using `at::cuda::getCurrentCUDAStream()`. Keep the `load_inline` call with `cpp_sources` and `cuda_sources` separated as required.
+
+### Expected impact
+
+- Removes the `nhwcToNchwKernel` pass (1.54 ms) and the separate `nchwToNhwc` pass on the output path.
+- The elementwise work moves from 3.03 ms (69% DRAM) to roughly 2.3 to 2.5 ms, since it reads the conv and residual once and writes the output once, and the division is gone.
+- Estimated GPU time falls from about 10.3 ms to about 5.5 to 6 ms, with the convolution (about 3 ms) becoming the dominant kernel.
+
+### Risks and checks
+
+- If cuDNN does not return a channels-last output, the `.contiguous(channels_last_3d)` call inserts a copy and the gain shrinks. Verify with the profiler that `nhwcToNchwKernel` disappears.
+- Compare the result against the reference `ConvTranspose3d` output within a small tolerance, since the operation order (`t * hs` versus the original formula) is unchanged and the results should match closely.
+- Do not hand-write the transposed convolution; that would be slower at FP32 CUDA-core rates and would violate the scope of this single optimization.

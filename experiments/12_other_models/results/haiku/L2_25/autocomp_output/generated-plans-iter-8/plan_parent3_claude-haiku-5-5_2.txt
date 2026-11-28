@@ -1,0 +1,27 @@
+## Plan: Simplify operations by removing the input layout repack
+
+**Selected optimization: #14, Simplify operations where possible.**
+
+### What is inefficient
+
+The profile shows `aten::copy_` (`elementwise_kernel<..., direct_copy_kernel>`) at 0.99 ms, about 15% of GPU time. It comes from `x = x.contiguous(memory_format=torch.channels_last)`. The input is a 128×16×256×256 fp32 tensor (537 MB), so the copy reads and writes about 1.07 GB of DRAM only to change the layout. The kernel is DRAM-bound at 71% of peak, and it runs entirely outside the convolution's useful work.
+
+The layout round-trip also adds work elsewhere. The conv is forced into NHWC so the fused kernel can read NHWC, and that forces the input repack. The `y.contiguous(channels_last)` call is a no-op only because cuDNN already returns NHWC here. The chain is: repack input → NHWC conv → NHWC reduction. Each link exists only to support the next.
+
+### Change
+
+1. **Remove the layout conversions in `forward`.** Drop `x.contiguous(channels_last)`, the weight conversion, and `y.contiguous(channels_last)`. Call `y = F.conv2d(x, self.conv.weight, None)` on the NCHW input directly. Keep the bias-free conv and the bias inside the fused kernel, as before.
+
+2. **Rewrite the fused kernel for NCHW.** Change `min_bias_tanh2` so that one thread handles one output pixel (n, h, w). The thread loops over the 64 channels and reads `y[((n*C + c)*H + h)*W + w]`. Adjacent threads have adjacent `w`, so each warp load is a contiguous 128 B transaction and stays coalesced. The loop carries a running `fminf` of `v + bias[c]`, with the 64 bias values staged once per block in shared memory (or `__constant__`).
+   - Use 256-thread blocks and a grid of `ceil(N*H*W / 256)`, with an out-of-range guard instead of an early return.
+   - Unroll the channel loop by 4 or 8 to keep several loads in flight, since each thread's loads are strided by `H*W*4` bytes.
+   - Apply `out[n,0,h,w] = tanhf(tanhf(m))` as before.
+
+3. **Keep the rest of the contract.** Preserve the `TORCH_CHECK`s, but require NCHW contiguous input in place of channels_last. The output stays `[N,1,H,W]`, so `ModelNew` returns the same tensor as before. Keep `cudnn.benchmark = True` so the algorithm is selected during warmup.
+
+### Expected effect and risk
+
+- The 0.99 ms `direct_copy` disappears. The fused kernel still reads 1.06 GB, so its time should stay near 1.5 ms.
+- The main risk is that cuDNN's NCHW path may insert its own NCHW↔NHWC transform, partly replacing the removed `convertTensor` (0.88 ms) or slowing the conv. Measure the conv and the `convertTensor` time separately after the change. If the NCHW conv is slower than the current 3.4 ms cutlass NHWC kernel, revert the conv layout while keeping the NCHW-tolerant reduction, and accept only the removal of the copy.
+
+Prediction: at::native elementwise direct_copy (input channels_last repack): 0.99 ms -> 0.0 ms; total 6.80 ms -> 5.8 ms; because the 537 MB NCHW→NHWC repack of the input is a full DRAM read and write that the convolution does not need once the pipeline is simplified to NCHW end to end.

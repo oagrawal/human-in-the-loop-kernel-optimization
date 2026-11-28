@@ -1,0 +1,75 @@
+## Diagnosis
+
+The program already applies the selected optimization: the GELU runs as one inline CUDA kernel, and the forward path makes no PyTorch elementwise calls. The remaining gap is small and sits in the kernel's memory-access pattern, not in the PyTorch-to-CUDA conversion:
+
+- **Latency vs. bound:** 0.423 ms measured vs. 0.39 ms T_SOL (about 8% headroom). The kernel is at 89% of peak DRAM bandwidth. Traffic is 268 MB read plus 268 MB written, which is fixed.
+- **Launch shape:** `n4 = 16.7M` float4s map to 65,536 blocks of 256 threads, with about one loop iteration per thread. Most of the time goes to launching and retiring a very large number of short blocks, and each thread has only one 16-byte load in flight at a time.
+- **Cache behavior:** L2 hit rate is 62% on a streaming workload where each input byte is used once. Input and output lines compete with the stream for L2 capacity.
+- **Dead path for this shape:** `n % 4 == 0`, so the tail kernel never launches here. Keep it only for generality. It is not a cost in this benchmark.
+
+## Plan (Optimization 1: convert the PyTorch op to inline CUDA)
+
+Keep the single fused kernel and rewrite its launch and memory-access strategy. The tanh formula stays the same.
+
+1. **Persistent grid-stride launch.** Size the grid to the resident capacity instead of one block per 256 float4s:
+   - Get `multiProcessorCount` from `at::cuda::getCurrentDeviceProperties()`.
+   - Get blocks per SM from `cudaOccupancyMaxActiveBlocksPerMultiprocessor` for this kernel.
+   - Launch `grid = min(ceil(n4 / threads), numSMs * blocksPerSM)`.
+   
+   This cuts block scheduling overhead and keeps the grid-stride loop busy.
+
+2. **More bytes in flight per thread.** Unroll the loop so each thread loads two float4s before computing and storing. This raises memory-level parallelism to help saturate DRAM, using the existing 29 registers with a small increase.
+
+3. **Streaming cache hints.** Use `__ldcs` for loads and `__stcs` for stores (the `float4` overloads). The data is touched once, so this keeps it from displacing reusable lines in L2 and reduces wasted cache capacity.
+
+4. **Keep `tanhf`.** SM utilization is 34%, so ALU cost is not the limit. Switching to `tanh.approx` would risk accuracy for little gain.
+
+5. **Keep the tail kernel and dispatch logic unchanged** so behavior for non-multiple-of-4 sizes stays the same.
+
+### Sketch of the changed kernel and launch
+
+```cpp
+__global__ void gelu_fused_vec4_kernel(const float4* __restrict__ in,
+                                       float4* __restrict__ out,
+                                       int64_t n4) {
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    // Two independent float4s per iteration for more loads in flight.
+    for (int64_t i = tid; i < n4; i += 2 * stride) {
+        float4 a = __ldcs(&in[i]);
+        int64_t j = i + stride;
+        bool has2 = (j < n4);
+        float4 b = has2 ? __ldcs(&in[j]) : make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 ra, rb;
+        ra.x = gelu_tanh_scalar(a.x); ra.y = gelu_tanh_scalar(a.y);
+        ra.z = gelu_tanh_scalar(a.z); ra.w = gelu_tanh_scalar(a.w);
+        __stcs(&out[i], ra);
+        if (has2) {
+            rb.x = gelu_tanh_scalar(b.x); rb.y = gelu_tanh_scalar(b.y);
+            rb.z = gelu_tanh_scalar(b.z); rb.w = gelu_tanh_scalar(b.w);
+            __stcs(&out[j], rb);
+        }
+    }
+}
+
+// Host side, replacing the fixed blocks computation:
+int device = at::cuda::current_device();
+int numSMs = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+int blocksPerSM = 0;
+cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerSM,
+    gelu_fused_vec4_kernel, threads, 0);
+int64_t need = (n4 + threads - 1) / threads;
+int64_t cap = (int64_t)numSMs * blocksPerSM;
+unsigned int grid = (unsigned int)std::min(need, cap);
+gelu_fused_vec4_kernel<<<grid, threads, 0, stream>>>(
+    reinterpret_cast<const float4*>(in_ptr),
+    reinterpret_cast<float4*>(out_ptr), n4);
+```
+
+The `2 * stride` step and the bounds check make the loop correct for any `n4`, including the case where the grid is smaller than the number of blocks needed.
+
+## Expected outcome and checks
+
+- **Expected gain:** a few percent, at most about 0.40 ms. The floor is about 0.39 ms because the traffic is fixed, so this is a modest improvement, not a large one.
+- **Correctness:** results should be bit-identical to the current kernel, since the per-element math is unchanged. Verify against `0.5*x*(1+tanh(sqrt(2/pi)*(x+0.044715x^3)))` with `torch.allclose`, using shapes both divisible and not divisible by 4 (for example, numel = 1,000,003) to exercise the tail path.
+- **Measurement:** compare `torch.profiler` GPU time and Nsight Compute DRAM throughput against the current 89%. If DRAM throughput does not rise, the streaming hints or unroll factor did not help, and the original launch should be kept.

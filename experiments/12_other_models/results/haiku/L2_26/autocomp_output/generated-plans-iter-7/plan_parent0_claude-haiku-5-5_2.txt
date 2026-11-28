@@ -1,0 +1,32 @@
+## Bottleneck
+
+The epilogue kernel already runs at 89% of DRAM peak (2.34 ms), so tuning it further gains little. The real inefficiency is the round trip through DRAM between the two kernels:
+
+- cuDNN dgrad writes the 1.07 GB NDHWC conv intermediate, and the epilogue reads it back. That is about 2.1 GB of avoidable traffic.
+- The problem's 2215 MB minimum assumes the transposed conv and the epilogue are fused, so the intermediate never touches DRAM. The current pipeline moves roughly 3.2 GB.
+
+The optimization is **3. Minimize global memory accesses**: fuse the transposed convolution with the bias, add, and hardswish epilogue into one custom kernel that writes the final NCDHW result directly.
+
+## Plan
+
+1. **Replace the cuDNN call and the epilogue kernel with one `__global__` kernel** in `cuda_sources`. Delete `nhwc_to_nchw_epi_v4_kernel` and the `F.conv_transpose3d` call. `ModelNew.forward` launches only the new kernel, passing `x` (NCDHW), the reshaped weight, `bias`, and `add`.
+
+2. **Use stride-2 phase decomposition to avoid wasted taps.** With kernel 3, stride 2, pad 1, output index `o` receives contributions from:
+   - even `o = 2m`: only tap `k=1`, input `i=m`
+   - odd `o = 2m+1`: taps `k=0` (input `m+1`) and `k=2` (input `m`)
+
+   Each dimension therefore has 1 or 2 taps per output parity, giving 27 taps in total. The 58 GFLOP of work is exact, with no multiplications by zero.
+
+3. **Tile the output into 4×4×4 voxel blocks per sample.** Each block needs input voxels `i ∈ [a, a+2]` per dimension, which is 27 voxels × 32 input channels × 4 B ≈ 3.5 KB of shared memory. Stage this input tile once. Iterate over the 27 taps, loading each tap's 32×64 weight slice (8 KB) from global memory through `__ldg`. The grid is `(8×8×8 tiles, N=128)` with 128 threads per block.
+
+4. **Compute with TF32 `mma` (m16n8k8).** Treat the problem as a GEMM with M = output voxels in the tile, N = 64 output channels, and K = 32 input channels per tap, accumulating over the taps of each output parity in registers. FP32 FMA would take about 3.2 ms at 18 TFLOP/s, which is slower than the current pipeline. TF32 at 129 TFLOP/s keeps the kernel memory-bound. It matches the precision cuDNN already uses (`allow_tf32` is on by default), so numerical agreement is preserved.
+
+5. **Fuse the epilogue in registers.** Add `bias[c]`, then compute `t·clamp(t+3, 0, 6)/6`. Stage the accumulators through a shared-memory tile laid out as `[channel][spatial]`. Each thread reads and writes `float4` along W, which is contiguous in NCDHW. Reads of `add` and writes of `out` are then fully coalesced with no transpose pass.
+
+6. **Keep the host-side checks** for alignment and divisibility. The weight permutation `[Cin, Cout, 3, 3, 3]` to per-tap `[27][Cin][Cout]` is done once per forward and costs about 0.2 MB, which is negligible.
+
+7. **Validate** against the original module with a relative tolerance of about 1e-3, since TF32 rounding matches cuDNN's.
+
+Expected DRAM traffic falls to about 2.2 GB (x read, add read, out write), close to the 1.6 ms speed-of-light bound.
+
+Prediction: conv dgrad + nhwc_to_nchw_epi_v4_kernel (NCU: 1.64 + 2.34 ms): 3.97 ms -> 2.0 ms; total 4.34 ms -> 2.3 ms; because the 1.07 GB NDHWC intermediate is written by dgrad and re-read by the epilogue, which adds about 2.1 GB of DRAM traffic on top of the 2.2 GB minimum.

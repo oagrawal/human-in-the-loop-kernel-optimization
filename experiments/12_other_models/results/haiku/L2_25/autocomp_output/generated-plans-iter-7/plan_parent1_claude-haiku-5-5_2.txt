@@ -1,0 +1,35 @@
+## Diagnosis
+
+The profile shows that the cost is dominated by moving data through DRAM, not by arithmetic:
+
+- **The conv output is materialized in fp32.** `y` is 128 × 64 × 254 × 254 × 4 B ≈ **2.11 GB**. cuDNN writes it (inside the 3.40 ms cutlass kernel), and `min_bias_tanh2_coalesced_kernel` reads it back (1.53 ms at 91% of DRAM peak). That is about 4.2 GB of traffic for a 33 MB result.
+- **Layout conversions.** The input is NCHW `torch.rand`, so `x.contiguous(channels_last)` copies 537 MB (`aten::copy_`, 0.99 ms). cuDNN then runs `convertTensor_kernel` (0.88 ms) on top of that.
+- **Only the tensor pipe is partly used.** The cutlass TF32 kernel runs at 26% tensor-pipe utilization with 12% occupancy, so the conv is also not close to compute-bound.
+
+Of the 6.80 ms, about 3.6 ms (min kernel + the y round trip) and 1.9 ms (copy + convertTensor) are pure memory overhead caused by the unfused pipeline.
+
+## Selected optimization: #1, Minimize global memory accesses
+
+Fuse the convolution, the bias add, the channel-wise min, and the double tanh into one kernel. The 2.11 GB `y` tensor never reaches DRAM, and the NCHW input is read directly, so the channels_last copies disappear. Only the 537 MB input is read and the 33 MB output is written. The conv is computed with TF32 tensor cores (`wmma`) inside this kernel. That is the compute mechanism for the fused kernel, not a separate optimization.
+
+## Plan
+
+1. **Remove the PyTorch conv path.** `ModelNew.forward` calls only the new kernel with `x` (NCHW, fp32, contiguous), `self.conv.weight`, and `self.conv.bias`. Drop the `contiguous(channels_last)` calls, `F.conv2d`, and the cuDNN benchmark/TF32 flags. Keep `self.conv` only as the parameter container. Use compile-time constants `CIN=16`, `COUT=64`, `K=3`, and return an output of shape `[N,1,H-2,W-2]`.
+
+2. **Tile.** Each block (256 threads = 8 warps) computes an 8-row × 32-column output tile for all 64 output channels, which is 256 pixels. The grid is N × ceil(254/32) × ceil(254/8) = 128 × 8 × 32 blocks, with bounds predicates on the edges.
+
+3. **Stage the input halo in shared memory.** Load a 10 × 34 × 16 patch (≈22 KB) per block with coalesced reads along W from the NCHW global tensor. Store it as `[row][col][c]` so that the 16 consecutive pixels of a row are contiguous with stride 16.
+
+4. **Stage the weights in shared memory.** Repack the weights as `[tap][c][oc]` (9 × 16 × 64 × 4 B = 36 KB), once per block.
+
+5. **Implicit GEMM with TF32 `wmma` (m16n16k8).** Treat the conv as 9 taps × 2 k-steps of 8 channels, for 18 MMA steps in total. For each tap, the A fragment is a 16-pixel run of one row of the halo tile at offset (kh, kw) with `ldm = 16`. The B fragment is the weight slice for that tap with `ldm = 64`. Each warp owns 8 accumulator fragments (2 M-tiles × 4 N-tiles). That is 64 registers for accumulators, which fits.
+
+6. **Epilogue in shared memory.** Store each warp's 16 × 64 accumulator tile to a per-warp scratch buffer of 4 KB, reusing the weight buffer (8 × 4 KB = 32 KB). Then each lane computes `min over c of (acc[c] + bias[c])` for its pixels, applies `tanhf` twice, and writes `out[n,0,h,w]`. The min must be taken over channels in the staged layout, because the fragment layout does not expose a per-pixel row.
+
+7. **Numerics.** Inputs are rounded to TF32 and accumulated in fp32. This matches the existing `allow_tf32` behavior, and the result stays within a small tolerance. Do not add an fp32 fallback path, since at 18 TFLOPS it would be far too slow.
+
+8. **Expected effect.** Conv output writes (~1.5 ms of DRAM time at peak), the min kernel (1.53 ms), the NCHW→NHWC copy (0.99 ms), and the cuDNN convertTensor (0.88 ms) are all removed. The fused kernel is bounded by the 152 GFLOP of TF32 math. At roughly 50 TFLOPS achieved (about 40% of the 129 TFLOPS peak), that is about 3 ms. Input reads (~537 MB, mostly L2-shared across neighboring blocks) overlap with compute.
+
+**Risks:** a hand-written `wmma` pipeline may reach a lower fraction of peak than cutlass. Keep the tile small enough (≤ ~100 KB of shared memory) to allow 2 blocks per SM. Verify the output against `F.conv2d` followed by the reference epilogue on a small batch first.
+
+Prediction: fused conv+min pipeline (cutlass conv 3.40 ms + min_bias_tanh2 1.53 ms): 4.93 ms -> 3.0 ms; total 6.80 ms -> 3.0 ms; because the 2.11 GB fp32 intermediate `y` is written and re-read through DRAM, and the NCHW→NHWC copies plus cuDNN convertTensor (1.87 ms) are eliminated by reading the input directly.

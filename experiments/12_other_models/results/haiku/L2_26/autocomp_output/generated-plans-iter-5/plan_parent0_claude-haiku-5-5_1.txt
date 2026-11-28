@@ -1,0 +1,28 @@
+## Plan: pipeline the conv and the epilogue across batch chunks on two CUDA streams
+
+**Bottleneck.** The forward pass runs in strict sequence: cuDNN dgrad writes the full NDHWC conv output (about 1.07 GB), then `nhwc_to_nchw_epi_v4_kernel` reads it back along with `add` and writes `out`. The two kernels are serialized, so they never overlap:
+
+- The dgrad conv (2.31 ms) is mostly compute-latency bound: 227 registers per thread, 13% occupancy, 23% tensor pipe, and 63% DRAM.
+- The epilogue (2.29 ms) is DRAM-bound at 89% of peak. Its traffic (about 3.2 GB) is almost exactly what 1381 GB/s allows.
+
+Because the two kernels occupy different resources, they can run concurrently. The epilogue uses only 20 registers per thread and reaches 95% occupancy, and it can co-reside with the conv blocks. Overlapping them hides the conv's latency under the epilogue's bandwidth. The DRAM-busy floor is roughly 1.45 ms (conv) + 2.04 ms (epilogue) ≈ 3.5 ms, so the target is well below the current 4.4 ms.
+
+**Change (only pipelining; the kernel math is unchanged).**
+
+1. **Split the batch into K = 4 chunks** of 32 samples. Because NDHWC and NCDHW are both batch-major, `x_cl[sl]`, `add[sl]`, and `out[sl]` are contiguous views with 16-byte-aligned offsets, so the existing float4 paths work unchanged.
+
+2. **Write into a preallocated output instead of concatenating.** Change the wrapper signature to `fused_nhwc_epi_v5_cuda(conv, add, bias, out)` and skip the `torch::empty` inside it. The caller allocates `out = torch.empty_like(add)` once and passes `out[sl]`. A `torch.cat` at the end would add about 2 GB of extra traffic and cancel the gain.
+
+3. **Two streams with events.** Create `conv_stream` and `epi_stream` in `__init__`. In `forward`:
+   - `out` is allocated and both streams wait on the current stream.
+   - For each chunk `i`, on `conv_stream`, run `F.conv_transpose3d` on `x_cl[sl]`, make it channels-last, and record an event.
+   - On `epi_stream`, call `wait_event(ev)`, call `conv_i.record_stream(epi_stream)` so the caching allocator does not reuse the conv buffer early, and launch the fused kernel under `with torch.cuda.stream(self.epi_stream)`. The C++ wrapper picks up the current stream automatically.
+   - At the end, the current stream waits on both side streams before returning `out`.
+
+4. **Keep everything else**: the bias handling, the `conv_transpose.bias` argument, and the per-element math (`t*t*clamp(t+3,0,6)/6`) are identical, so results match the original within floating-point tolerance.
+
+**Why this is the right single optimization.** It does not reduce bytes moved (that would require fusing the conv itself, which is out of scope for this phase). It removes the serialization between the latency-bound conv and the bandwidth-bound epilogue, so the GPU keeps both busy.
+
+**Risks to check.** Four chunks of 32 keep cuDNN grids large enough. If the conv slows noticeably per chunk, reduce K to 2. Verify with the profiler that the epilogue kernels and the dgrad kernels actually overlap on the timeline.
+
+Prediction: nhwc_to_nchw_epi_v4_kernel: 2.29 ms -> ~2.3 ms (now hidden under the conv, so its kernel time is roughly unchanged but no longer on the critical path); total 4.4 ms -> 3.6 ms; because the conv and epilogue run back-to-back and never overlap, leaving SM and DRAM capacity idle during each.

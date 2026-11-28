@@ -1,0 +1,41 @@
+## Diagnosis
+
+The profile shows that the cuDNN transposed convolution is not the main problem. The main problem is the layout round trip around it:
+
+- `nhwcToNchwKernel` takes **1.54 ms (22%)**. It converts cuDNN's NHWC result back to the NCDHW tensor the model expects. It reads and writes the full 1.07 GB output, which is pure layout overhead.
+- `nchwToNhwcKernel` takes 0.13 ms. It converts the input `x` into NHWC for cuDNN.
+- `epi_bias_vec4_kernel` takes 2.29 ms and is already at 88% of DRAM peak. It is near its memory roofline, so it cannot improve much without fusing or changing the data it reads.
+- The dgrad GEMM runs at 12% occupancy with 227 registers per thread. This is a secondary issue.
+
+The largest gap that does not need a new algorithm is the 1.54 ms conversion. Optimization 17 (channels_last_3d layout) removes it.
+
+## Plan (optimization 17: change the memory layout to channels_last_3d)
+
+**1. Put the convolution in NDHWC.** In `ModelNew.forward`, convert the inputs before the transposed convolution:
+- `x.contiguous(memory_format=torch.channels_last_3d)`
+- `weight.contiguous(memory_format=torch.channels_last_3d)`
+
+cuDNN then runs its NHWC dgrad kernel directly and writes an NDHWC output, so `nhwcToNchwKernel` disappears. The `nchwToNhwcKernel` for `x` (0.13 ms) stays, since it is needed for the NHWC input. The weight is tiny, so its conversion is negligible.
+
+**2. Keep `add_input` in NCDHW, and do not convert it.** Converting it to channels_last would add a full 1.07 GB read and write, which would cancel the gain. Instead, the epilogue kernel reads it in its original layout.
+
+**3. Rewrite the epilogue kernel for mixed layouts.** The kernel reads `conv` in NDHWC and `add` in NCDHW, and writes `out` in NDHWC. A naive mapping would make one of the reads strided, so it needs a shared-memory transpose:
+- Block tile: all 64 channels × 32 consecutive spatial voxels (S = D·H·W). Grid = N × (S/32) = 16384 blocks, 256 threads each.
+- Load phase: for each channel `c`, read `add[n, c, s0 : s0+32]`. These are contiguous in NCDHW, so the reads coalesce. Store them into `__shared__ float tile[64][33]`. The +1 padding avoids bank conflicts.
+- Compute phase: thread `t` handles channel `c = t % 64` and spatial row `s = t / 64` (plus 4 strided passes). It reads `conv[(n·S + s)·64 + c]` (contiguous across threads), reads `tile[c][s]` from shared memory, adds `bias[c]` (loaded once per thread, since `c` is fixed per thread), applies `t·hardswish(t)`, and writes `out[(n·S + s)·64 + c]` (also contiguous).
+- Remove the `DHW % 4` restriction and the float4 indexing that depended on NCDHW. The channel index is now the innermost index, so `ch = idx % C_out`, with no division by `DHW`.
+
+**4. Allocate the output in channels_last_3d.** Use `torch::empty(conv.sizes(), conv.options().memory_format(torch::MemoryFormat::ChannelsLast3d))`. Add TORCH_CHECKs that `conv` and `out` are NDHWC-contiguous, so the kernel's indexing matches the actual strides. Do not add a fallback path.
+
+**5. Return the result in channels_last_3d.** Values match the original exactly. Only the strides differ. Mention this in the final notes, since downstream code that needs NCDHW strides would have to call `.contiguous()`.
+
+## Expected effect
+
+- `nhwcToNchwKernel` (1.54 ms) is eliminated.
+- The epilogue stays near its DRAM roofline (about 2.3 ms). It reads the same bytes, now with a shared-memory transpose for `add`.
+- The dgrad kernel should run without layout transforms, so its own time should stay about the same or improve.
+- Total GPU time per forward drops by about 1.5 ms. The remaining overhead is the 0.13 ms input conversion.
+
+Risks: cuDNN might choose a different dgrad algorithm for NDHWC. If so, the algorithm change, not the layout, sets the final time.
+
+Prediction: nhwcToNchwKernel (cuDNN NHWC→NCDHW output conversion): 1.54 ms -> 0 ms; total 6.99 ms -> 5.45 ms; because the NHWC-to-NCHW round trip forces an extra full read and write of the 1.07 GB output that is removed when the convolution and epilogue both work in channels_last_3d.

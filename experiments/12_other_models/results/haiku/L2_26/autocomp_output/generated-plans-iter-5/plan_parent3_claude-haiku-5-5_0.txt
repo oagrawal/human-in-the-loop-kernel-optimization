@@ -1,0 +1,48 @@
+## Plan: Use registers efficiently (two spatial tiles per thread)
+
+### Bottleneck
+
+`epi_transpose_v4_kernel` takes 2.28 ms and is already near the DRAM roofline (89% of peak). Its launch shape is the problem:
+
+- Each block moves one 32×32 tile, so the grid has about 262k blocks of 256 threads.
+- Each thread holds only one `float4` of conv and one of add in flight, and every block pays for a `__syncthreads`, index setup, and a redundant `bias[c]` load.
+- Register use is only 22/thread, so the SM's register file is underused and per-block overhead dominates.
+
+### Change
+
+Keep the 32-channel tile width, but widen the spatial tile to 64. Each thread then handles two `float4` chunks in each phase, which uses more registers for loads that are in flight at once.
+
+1. **Tile and grid.** Use `__shared__ float tile[64][TILE+1]` (64 spatial rows × 32 channels, padded). Set `grid = (S/64, C/32, N)` and keep `block = 256`. Add the check `S % 64 == 0`. S = 32768, so this holds for the given shapes.
+
+2. **Load phase (2 conv loads per thread).** The 64×32 conv tile is 512 `float4`s, so each thread loads two:
+   ```cpp
+   float4 v0 = reinterpret_cast<const float4*>(cbase + (s0 + sr)      * C + c0)[tx4];
+   float4 v1 = reinterpret_cast<const float4*>(cbase + (s0 + sr + 32) * C + c0)[tx4];
+   ```
+   Here `sr = tid >> 3` (0..31) and `tx4 = tid & 7`. Write both into `tile` as four scalars each.
+
+3. **Prefetch before the barrier (2 add loads and 1 bias load per thread).** Issue these before `__syncthreads()` so they overlap the conv loads:
+   ```cpp
+   float4 a0 = reinterpret_cast<const float4*>(abase + c * S + s0)[sx];
+   float4 a1 = reinterpret_cast<const float4*>(abase + c * S + s0)[sx + 8];
+   float  b  = bias[c];
+   ```
+   Here `sx = tid & 7`, `cl = tid >> 3`, and `c = c0 + cl`.
+
+4. **Store phase (2 output `float4`s per thread).** Read the transposed tile, for both halves of the 64-wide spatial range:
+   ```cpp
+   // half 0: spatial rows 4*sx .. 4*sx+3; half 1: rows 32 + 4*sx .. 32 + 4*sx+3
+   ```
+   Apply `epi_act` to each of the eight values, then write two `float4`s to `obase + c*S + s0` at indices `sx` and `sx + 8`.
+
+5. **Register budget.** Per thread this is about 16 registers for in-flight loads, 8 for the transposed values, and 8 for outputs, roughly 40 total. At 256 threads that allows about 6 blocks per SM, or 75% occupancy, which is enough to keep DRAM saturated. Check with `-Xptxas -v` that there is no spill.
+
+6. **Bank conflicts.** With the padded row length 33, the transposed read `tile[4*sx+k][cl]` maps to banks `(4*sx + cl) mod 32`, which is conflict-free across the warp. The writes are also conflict-free.
+
+7. **Unchanged.** Keep the Python wrapper, the `ModelNew` structure, the cuDNN `conv_transpose` call, and the channels-last contract. The output stays bit-identical, since the arithmetic per element is the same.
+
+### Expected effect
+
+Halving the block count and doubling the bytes in flight per thread should reduce per-block overhead and push DRAM utilization toward its ceiling. The 3.2 GB of traffic cannot shrink, so the gain is limited to roughly 10%. The cuDNN dgrad kernel (2.85 ms) is outside this phase's scope.
+
+Prediction: epi_transpose_v4_kernel: 2.28 ms -> 2.05 ms; total 5.55 ms -> 5.32 ms; because per-block overhead (262k small blocks with barriers and redundant bias loads) and limited bytes in flight keep the kernel below its DRAM roofline.

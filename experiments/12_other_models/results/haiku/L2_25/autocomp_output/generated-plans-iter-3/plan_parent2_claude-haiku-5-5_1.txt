@@ -1,0 +1,35 @@
+## Phase 3 plan: Convert the convolution to a Tensor Core GEMM (optimization 12)
+
+### What the profile shows
+
+The cuDNN convolution takes 21.61 ms of the 23.14 ms total (93%). Its kernel is `implicit_convolve_sgemm`, an FP32 SIMT kernel. It runs at 80% SM utilization but only 1% tensor pipe utilization, with 37% occupancy and 80 registers per thread. The A100 has 129 TF/s of TF32 tensor-core throughput, yet the convolution runs on FP32 CUDA cores at 18 TF/s peak. The fused bias/min/tanh kernel (1.53 ms) is already near DRAM bandwidth, so it is not the target.
+
+Setting `torch.backends.cudnn.allow_tf32 = True` (the default) does not help here, because cuDNN still selects the FP32 implicit SGEMM kernel for this shape. The fix is to run the convolution as an explicit tensor-core GEMM in a custom kernel.
+
+### Changes
+
+1. **Reformulate the convolution as a GEMM.** Let `M = Cout`, `N = Ho*Wo` (per sample, batched over N), and `K = Cin*kh*kw`. Store the weights as a `[Cout, K_pad]` row-major matrix, with `K_pad` a multiple of 8 and zero-padded. Then `C[co, p] = sum_k W[co, k] * patch[k, p]`. Because `C` is row-major with pixels contiguous, writing it out already produces the NCHW layout `y[n, co, ho, wo]` that the existing reduction kernel expects. No transpose is needed.
+
+2. **Write a custom `__global__` kernel with WMMA TF32 fragments.** Use `nvcuda::wmma` with `wmma::precision::tf32` inputs, 16×16×8 fragments, and FP32 accumulators (`wmma::fragment<accumulator, 16,16,8,float>`).
+   - Block tile: 64 pixels × 16–32 output channels, 4 warps, each warp owning one 16×16 accumulator sub-tile per step.
+   - K-loop step of 32: stage a weight tile `W[co0:co0+BM, k0:k0+32]` and an implicit-im2col patch tile into shared memory. The patch element for `(ci, dh, dw)` at pixel `(n, ho, wo)` is `x[n, ci, ho+dh, wo+dw]`. Gathers run along `wo`, so they are mostly contiguous.
+   - Add `+4` float padding to the shared-memory row strides to avoid bank conflicts.
+   - Load from global memory with `float4` where alignment allows. Do one `__syncthreads()` per K-step with double buffering if registers allow.
+   - Epilogue: `store_matrix_sync` each accumulator into shared memory, then write coalesced along pixels to `y[n, co, ho, wo]`.
+
+3. **Pre-pad weights on the host side.** Reshape `self.conv.weight` to `[Cout, K]`, zero-pad K to a multiple of 8, and make it contiguous. This happens in `forward` (or is cached), so the kernel never handles ragged K.
+
+4. **Keep the existing fused bias/min/tanh kernel unchanged.** It still reads `y`, adds the bias, takes the min over channels, and applies tanh twice. This keeps the change limited to the convolution. The bias is still applied in the reduction kernel, so the conv output has no bias term, matching the current code.
+
+5. **Compile with `extra_cuda_cflags=['-O3', '-arch=sm_80']`** (A100 target). Keep the `C10_CUDA_KERNEL_LAUNCH_CHECK()` pattern for the new launch.
+
+### Numerical and scope notes
+
+- TF32 keeps a 10-bit mantissa for the multiplicands but accumulates in FP32. The outputs are bounded by tanh, so the error should stay within a typical tolerance such as atol ≈ 1e-2. Verify this against the FP32 reference before benchmarking.
+- Only the convolution changes. The reduction kernel, the output shape, and the parameter layout all stay the same, so `ModelNew` still exposes `self.conv` with identical weights.
+
+### Expected effect
+
+Moving the convolution from FP32 SIMT (about 18 TF/s peak) to TF32 tensor cores should cut the convolution roughly 8× in practice, since achieved TF32 efficiency on a kernel like this is limited by data movement and the im2col gather. The reduction kernel remains at about 1.5 ms, near DRAM-bound.
+
+Prediction: implicit_convolve_sgemm (cuDNN conv, FP32 SIMT): 21.61 ms -> ~2.5 ms; total 23.14 ms -> ~4.0 ms; because the FP32 SIMT convolution uses only 1% of the tensor pipe, and TF32 WMMA tensor-core GEMM replaces it.

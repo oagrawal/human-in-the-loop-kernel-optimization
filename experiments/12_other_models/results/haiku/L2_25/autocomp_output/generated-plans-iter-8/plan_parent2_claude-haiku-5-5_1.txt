@@ -1,0 +1,38 @@
+## Plan: Move the convolution to FP16 tensor cores (torch.amp-style mixed precision)
+
+### Bottleneck
+
+The profile shows that the convolution is the largest cost, and the current TF32 path leaves most of the tensor-core headroom unused:
+
+- **cuDNN TF32 fprop, 3.85 ms (53%)**: The kernel runs at 59% tensor-pipe utilization. TF32 peak is 129 TFLOP/s, while FP16 peak is 256 TFLOP/s. The 152 GFLOP of conv work is therefore bounded at about 1.2 ms on TF32 but about 0.6 ms on FP16.
+- **`min_bias_tanh2_nhwc_kernel`, 1.61 ms**: This kernel is DRAM-bound (87% of peak). At 1381 GB/s, 1.61 ms corresponds to about 2.2 GB, which is the full FP32 `y` tensor (128×64×254×254×4 B ≈ 2.1 GB). Storing `y` in FP16 halves that traffic.
+- **`direct_copy`, 0.99 ms**: This is `x.contiguous(channels_last)` on the 536 MB FP32 input. It reads FP32 and writes FP32.
+
+The optimization is to run the conv in FP16 with FP32 accumulation, which doubles the tensor-core peak and halves the bytes of `y`. Both changes come from the same precision switch.
+
+### Changes
+
+1. **Cast inputs and weights to FP16 in a single pass.** In `forward`, replace the separate layout copy with one fused cast plus layout conversion:
+   ```python
+   x16 = x.to(torch.float16, memory_format=torch.channels_last)  # one copy kernel: cast + NHWC
+   w16 = self.conv.weight.to(torch.float16, memory_format=torch.channels_last)
+   y = F.conv2d(x16, w16, None)   # FP16 tensor-core NHWC fprop, FP32 accumulate, FP16 output
+   ```
+   The output `y` is now FP16 and is still channels_last, so `y.permute(0,2,3,1)` remains contiguous with no extra copy. The input copy now writes 268 MB instead of 536 MB, so it should drop from about 0.99 ms to about 0.6 ms.
+
+2. **Make the fused kernel read FP16 `y` and keep the FP32 bias and output.** Change the kernel signature to `const __half*` (or `uint4*` for 16-byte loads, eight halves per load). Each pixel has C=64 channels, which is 8 `uint4` loads. Convert each pair with `__half22float2`, add the FP32 bias from shared memory, and take the minimum in FP32. Apply `tanhf(tanhf(m))` and write FP32 output as before, so the output dtype and shape match the original. Add a host check `y.scalar_type() == torch::kFloat16`.
+
+3. **Remove the now-unused TF32 setting.** `torch.backends.cudnn.allow_tf32` no longer affects the FP16 conv path. Keep `cudnn.benchmark = True` so cuDNN still autotunes the FP16 NHWC algorithm.
+
+**Numerical check:** FP16 rounding of inputs, weights, and `y` gives roughly 1e-3 absolute error after the final double tanh, since tanh compresses the range to (-1, 1). This should fit a standard FP32-reference tolerance of about 1e-2. Do not add a fallback to the FP32 path.
+
+### Expected effect
+
+- Convolution: 3.85 ms → about 2.0 ms (about 2× tensor-core peak, with tensor-pipe utilization similar to the current kernel).
+- Min/bias/tanh kernel: 1.61 ms → about 0.9 ms (half the DRAM bytes for `y`).
+- Input cast/layout copy: 0.99 ms → about 0.6 ms (one pass writing half the bytes).
+- `convertTensor` (cuDNN internal layout work, 0.88 ms) may shrink with the FP16 path, but this is uncertain and is not counted below.
+
+Expected total is about 7.3 ms → about 4.4 ms, which is roughly 7.3× T_SOL. The remaining gap is mostly the conv, which stays above its FP16 SOL of about 0.6 ms.
+
+Prediction: cudnn conv (cutlass_tensorop_s1688fprop_tf32_nhwc, 3.85 ms) -> FP16 tensor-core fprop (about 2.0 ms); total 7.29 ms -> about 4.4 ms; because the conv runs at TF32 rate and `y` is stored as FP32 (2.1 GB), which doubles the conv cost and the DRAM traffic of the min kernel.

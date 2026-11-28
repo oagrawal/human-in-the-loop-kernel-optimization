@@ -1,0 +1,44 @@
+## Plan: coalesced NCHW access, removing the input layout repack (Optimization 6)
+
+**Bottleneck.** The profile shows that about 27% of GPU time is layout shuffling, not math or required memory traffic:
+- `aten::copy_` (`direct_copy_kernel`, 0.99 ms) comes from `x.contiguous(memory_format=torch.channels_last)`. The input is 128×16×256×256 fp32 (537 MB), so this repack reads and writes about 1.07 GB of DRAM for data the convolution could consume directly.
+- `cudnn::convertTensor_kernel` (0.88 ms) is cuDNN repacking tensors to match the channels_last request, which the NCHW-to-NHWC mismatch triggers.
+
+The intermediate conv output and the min kernel also add traffic, but the layout round-trip is the largest avoidable cost.
+
+**Change 1: feed NCHW directly to cuDNN.**
+- Delete `x.contiguous(memory_format=torch.channels_last)`, the weight channels_last conversion, and the `y.contiguous(channels_last)` call.
+- Call `F.conv2d(x, self.conv.weight, None)` on the NCHW input. The output `y` is then NCHW contiguous, which is what the fused kernel will read.
+- Keep `torch.backends.cudnn.allow_tf32 = True` and `cudnn.benchmark = True`. Autotuning selects an NCHW TF32 algorithm during warmup.
+
+**Change 2: rewrite the fused kernel for NCHW.** The NHWC kernel relied on 16 float4 lanes per pixel. In NCHW, a channel reduction for one pixel is strided by H·W, so the right mapping is one thread per output pixel. Adjacent threads then take adjacent `w`, so each channel load is a fully coalesced 128-byte transaction.
+
+```cuda
+#define C_IN 64
+__global__ void min_bias_tanh2_nchw_kernel(const float* __restrict__ y,
+                                           const float* __restrict__ bias,
+                                           float* __restrict__ out,
+                                           int HW, int total) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;   // index over N*H*W
+    if (p >= total) return;                          // no shuffles, early exit is safe
+    int n = p / HW;
+    int s = p - n * HW;
+    const float* base = y + (size_t)n * C_IN * HW + s;
+    float m = INFINITY;
+    #pragma unroll 8                                 // 8 independent loads in flight, low register use
+    for (int c = 0; c < C_IN; ++c)
+        m = fminf(m, base[c * HW] + __ldg(bias + c));
+    out[p] = tanhf(tanhf(m));
+}
+```
+
+- Launch with `block = 256` and `grid = ceil(total / 256)`, where `total = N*H*W`.
+- Keep the same host-side checks, adjusted to require `y.is_contiguous()` (NCHW) and `C == 64`.
+- Keep the output as `[N, 1, H, W]` contiguous, so the output index equals `p`.
+- The `#pragma unroll 8` batches loads for memory-level parallelism without spilling, since the kernel needs only a handful of live registers.
+
+**What this does not change.** The convolution math, bias handling (still applied in the min kernel), and the double tanh are unchanged. The result is semantically identical within fp32/TF32 tolerance.
+
+**Expected effect.** The 0.99 ms `copy_` disappears, and the NCHW min kernel should run at least as fast as the current one, since its reads are coalesced with no shuffle overhead. The `convertTensor` kernel may also disappear because cuDNN no longer has to repack, but that is not counted in the prediction below.
+
+Prediction: aten::copy_ (direct_copy_kernel, input NHWC repack): 0.99 ms -> 0 ms; total 6.80 ms -> 5.81 ms; because the explicit NCHW->NHWC repack moves about 1.07 GB of DRAM traffic on a 537 MB input that the convolution does not need repacked.

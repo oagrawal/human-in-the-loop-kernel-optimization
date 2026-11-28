@@ -1,0 +1,40 @@
+## Plan: Fuse the convolution with the channel-min so the 2.1 GB intermediate is never written
+
+**Selected optimization: #22, reduce the number of passes over global memory by restructuring the algorithm.** The conv output is consumed by a single reduction, so the reduction can run inside the conv's epilogue.
+
+### Bottleneck
+
+The output of `F.conv2d` is `[128, 64, 254, 254]` fp32, which is 528M elements or **2.11 GB**. The current pipeline moves it through DRAM twice:
+
+- cuDNN's TF32 fprop kernel writes it (part of the 3.85 ms conv time).
+- `min_bias_tanh2_nhwc_kernel` reads it back (1.65 ms, DRAM at about 85% of peak).
+
+The min kernel is therefore purely bandwidth-bound on a tensor that exists only to be reduced over 64 channels. Two layout passes add more traffic: `direct_copy` (0.99 ms) converts the NCHW input to NHWC, and `convertTensor_kernel` (0.87 ms) is cuDNN's internal layout handling. Together these account for 1.86 ms.
+
+The minimum DRAM traffic is about 570 MB (input plus the 33 MB output), which is the SOL. Eliminating the intermediate is the only way to approach it.
+
+### Change
+
+Replace `F.conv2d` plus the min kernel with one custom implicit-GEMM kernel built with `load_inline`. The `nn.Conv2d` module stays as the parameter holder so weight and bias initialization is unchanged.
+
+1. **Math mapping.** Treat each output pixel as an M row (M = 128·254·254 pixels), the 64 output channels as N, and K = 16·3·3 = 144. Each CTA's N extent is the full 64 channels, so the min over channels is entirely inside the CTA.
+
+2. **Weights in shared memory.** Stage the weights as a `[144][64]` tf32 tile (36 KB) and the bias as 64 floats. Load them once per CTA. Use a persistent grid (about 2 CTAs per SM) that loops over pixel tiles, so the weight load is amortized.
+
+3. **Input patch in shared memory.** For a tile of 64 consecutive output pixels in one output row, load the 3 input rows × 66 columns × 16 channels from NCHW input (about 12.7 KB). Consecutive threads read consecutive `ow`, so global loads are coalesced. Each K-step then gathers from shared memory, and the input is read from DRAM once.
+
+4. **Tensor-core compute.** Use `nvcuda::wmma` with `precision::tf32` fragments, 16×16×8 shape, FP32 accumulators. Each warp owns 16 pixels × 64 channels (four accumulator fragments) and iterates over 18 K-steps. Rounding to tf32 matches what cuDNN already does under `allow_tf32`, so numerical behavior is unchanged.
+
+5. **Fused epilogue.** Store each warp's 16×64 accumulators to a small shared-memory scratch buffer. Then for each pixel, compute `m = min_c(acc[c] + bias[c])`, apply `tanhf(tanhf(m))`, and write one float to `out[n, 0, oh, ow]`. Mask the partial last column tile (254 = 3·64 + 62).
+
+6. **Clean up Python.** `forward` becomes a single call to the new kernel on the raw NCHW `x`. Remove the `channels_last` conversions, `F.conv2d`, and the `contiguous` calls. Keep `torch.backends` settings as they are.
+
+### Validation
+
+Compare against an FP32 `F.conv2d` + min + double-tanh reference. Use a tolerance on the order of 1e-3 relative, since both paths use TF32 inputs with FP32 accumulation. Check the shape `[128, 1, 254, 254]` and the edge tiles.
+
+### Scope
+
+Only the conv-plus-min fusion changes. The TF32 flags and the bias-plus-double-tanh math stay as they are. Do not keep a fallback path to the old cuDNN code.
+
+Prediction: conv (cutlass TF32 fprop) + min_bias_tanh2_nhwc_kernel, fused into one kernel: 5.52 ms -> 2.8 ms; total 7.36 ms -> 2.8 ms; because the 2.1 GB fp32 conv intermediate is written by the conv and re-read by the min kernel (about 3.2 ms of DRAM traffic), and the 1.86 ms of NCHW/NHWC copy and cuDNN layout conversion kernels are removed as well.

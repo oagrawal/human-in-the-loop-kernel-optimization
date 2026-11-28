@@ -1,0 +1,60 @@
+## Diagnosis
+
+The program already uses the optimization category (inline CUDA C++ via `load_inline`), and the main kernel is close to the memory-bandwidth limit:
+
+- **Main kernel:** 0.38 ms at 89% of peak DRAM bandwidth. Its 537 MB of traffic (268 MB read, 268 MB write) at 1381 GB/s sets T_SOL = 0.389 ms, so the kernel is near the roofline.
+- **Remaining gap:** 0.423 ms measured vs. 0.39 ms GPU time, about 0.03 ms. Two sources are visible in the code:
+  1. **Second launch for the tail.** `gelu_fused_tail_kernel<<<1, 256>>>` runs for at most 3 elements. It costs a separate launch and a serialized kernel on the stream, plus host-side branching, for almost no work.
+  2. **Default cache policy on streaming data.** The input and output are each touched exactly once and are far larger than the 40 MB L2. The plain `float4` loads and stores allocate L2 lines that are never reused, which adds cache pressure and write-allocate overhead. The reported 62% L2 hit rate on a pure streaming kernel suggests this is happening.
+
+## Plan: move the whole op into one inline CUDA kernel launch
+
+Keep the inline CUDA conversion and make the single kernel own the complete operation: the vectorized body, the remainder, and the cache policy. Nothing else changes.
+
+1. **Merge the tail into the main kernel.** Add `base` and `n` as kernel arguments. After the grid-stride vec4 loop, block 0, thread 0 processes the up-to-3 leftover elements at `base..n`. This removes the second launch and the `rem > 0` host branch. The divergence touches only one thread and is negligible.
+
+2. **Use streaming cache hints for the vec4 traffic.** Replace `in[i]` with `__ldcs(&in[i])` and `out[i] = r` with `__stcs(&out[i], r)`. These mark the data evict-first so it does not displace useful lines, and the stores avoid unnecessary L2 allocation work. Both intrinsics support `float4`.
+
+3. **Keep the math and the grid as they are.** `gelu_tanh_scalar` stays unchanged so numerical results match the original within tolerance. The grid (about 65536 blocks of 256 threads, one vec4 per thread) is already well sized, so do not change it.
+
+4. **Keep the host wrapper minimal.** Compute `n4 = n / 4` and `base = n4 * 4` on the host, allocate `out` with `empty_like`, and make a single launch on `at::cuda::getCurrentCUDAStream()`. `ModelNew.forward` continues to call `gelu_ext.gelu_tanh_cuda(x)`.
+
+### Kernel sketch
+
+```cuda
+__global__ void gelu_fused_kernel(const float4* __restrict__ in,
+                                  float4* __restrict__ out,
+                                  const float* __restrict__ in_s,
+                                  float* __restrict__ out_s,
+                                  int64_t n4, int64_t base, int64_t n) {
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = tid; i < n4; i += stride) {
+        float4 v = __ldcs(&in[i]);
+        float4 r;
+        r.x = gelu_tanh_scalar(v.x);
+        r.y = gelu_tanh_scalar(v.y);
+        r.z = gelu_tanh_scalar(v.z);
+        r.w = gelu_tanh_scalar(v.w);
+        __stcs(&out[i], r);
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        for (int64_t j = base; j < n; ++j)
+            out_s[j] = gelu_tanh_scalar(in_s[j]);
+    }
+}
+```
+
+The host side becomes one `<<<blocks, 256, 0, stream>>>` launch with `n4` and `base` computed as above.
+
+## Expected outcome
+
+- The launch count drops from two to one, saving roughly 2–5 µs of serialized work and host overhead.
+- The streaming hints may recover some of the 11% DRAM headroom the kernel leaves, but the roofline is 0.389 ms, so the ceiling is about 0.39 ms. The realistic gain is roughly 0.01–0.03 ms (2–7%). The kernel is already at 89% of peak, so this is a refinement, not a structural change.
+
+## Constraints check
+
+- Semantics are unchanged: same formula, same `tanhf`, same output shape and dtype.
+- The op is still a custom `__global__` kernel compiled through `load_inline`, with `cpp_sources` and `cuda_sources` kept separate.
+- There is no fallback to the PyTorch implementation.
+- The scope is limited to the single kernel and its launch. The grid configuration, math, and Python interface are unchanged.

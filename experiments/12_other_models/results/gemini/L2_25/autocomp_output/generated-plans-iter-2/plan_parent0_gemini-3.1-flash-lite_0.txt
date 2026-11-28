@@ -1,0 +1,113 @@
+The performance bottleneck in the original code is primarily due to the inefficient memory access pattern in the custom CUDA kernel, which uses `NCHW` layout, and the fact that `nn.Conv2d` is executed on `NCHW` data, which is not the optimal memory layout for NVIDIA A100 GPUs (where `NHWC`/`channels_last` format is significantly faster for convolution operations).
+
+My plan is to optimize the execution by switching to `memory_format=torch.channels_last` (NHWC layout). This layout enables the convolution operation to run faster and allows the `fused_min_tanh` kernel to access channel-wise data contiguously, significantly improving DRAM bandwidth utilization. I have updated the `fused_min_tanh` kernel to operate on `NHWC` data, where the channel dimension is contiguous, allowing for efficient coalesced memory access within the kernel.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+import math
+
+# Updated CUDA kernel optimized for NHWC (channels_last) layout
+cuda_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+
+__global__ void fused_min_tanh_kernel(
+    const float* __restrict__ input,
+    const float* __restrict__ bias,
+    float* __restrict__ output,
+    int N, int C, int H, int W) {
+    
+    // Each thread processes one (n, h, w) pixel location across all channels
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_elements = N * H * W;
+    
+    if (idx >= total_elements) return;
+
+    // For NHWC layout, channels are contiguous at the end of the memory for each (n, h, w)
+    // Pointer arithmetic: the memory for a pixel is (n*H*W + h*W + w) * C + c
+    const float* input_ptr = input + (idx * C);
+
+    float min_val = 1e30f; 
+
+    // Now channels are contiguous, so this loop is coalesced
+    #pragma unroll
+    for (int c = 0; c < C; ++c) {
+        float val = input_ptr[c] + bias[c];
+        if (val < min_val) {
+            min_val = val;
+        }
+    }
+    
+    float t = tanhf(min_val);
+    output[idx] = tanhf(t);
+}
+
+torch::Tensor fused_min_tanh(torch::Tensor input, torch::Tensor bias) {
+    // Input is in NHWC (channels_last) format
+    int N = input.size(0);
+    int H = input.size(1);
+    int W = input.size(2);
+    int C = input.size(3);
+    
+    auto output = torch::empty({N, H, W}, input.options());
+    
+    int total_elements = N * H * W;
+    int block_size = 256;
+    int grid_size = (total_elements + block_size - 1) / block_size;
+    
+    fused_min_tanh_kernel<<<grid_size, block_size>>>(
+        input.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        output.data_ptr<float>(),
+        N, C, H, W
+    );
+    
+    return output.view({N, 1, H, W});
+}
+"""
+
+cpp_source = "torch::Tensor fused_min_tanh(torch::Tensor input, torch::Tensor bias);"
+
+# Compile the optimized kernel
+fused_kernel_module = load_inline(
+    name='fused_min_tanh_extension',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    functions=['fused_min_tanh'],
+    extra_cuda_cflags=['-O3'],
+    verbose=False
+)
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        # Use bias=False because we fuse the bias addition in our custom kernel
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size, bias=False)
+        self.bias = nn.Parameter(torch.zeros(out_channels))
+        
+        # Initialize bias to match default Conv2d initialization
+        fan_in = in_channels * kernel_size * kernel_size
+        bound = 1.0 / math.sqrt(fan_in)
+        nn.init.uniform_(self.bias, -bound, bound)
+
+    def forward(self, x):
+        # Convert input to channels_last to optimize both Conv2d and the fused kernel
+        x = x.to(memory_format=torch.channels_last)
+        # Convolution operation (now runs much faster in channels_last/NHWC)
+        x = self.conv(x)
+        # Custom fused kernel: Adds bias, computes Min, and Tanh+Tanh (optimized for NHWC)
+        x = fused_kernel_module.fused_min_tanh(x, self.bias)
+        return x
+
+def get_inputs():
+    # Return batch of inputs
+    return [torch.rand(128, 16, 256, 256).cuda()]
+
+def get_init_inputs():
+    # Return initialization arguments
+    return [16, 64, 3]
+```

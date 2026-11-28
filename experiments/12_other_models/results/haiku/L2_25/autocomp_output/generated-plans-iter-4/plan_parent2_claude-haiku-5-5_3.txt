@@ -1,0 +1,41 @@
+## Diagnosis
+
+The GPU time (8.37 ms) is spent on three things, and the conv output tensor makes all of them expensive:
+
+- **cuDNN TF32 fprop, 5.93 ms (71%).** The output is `[128, 64, 254, 254]` FP32, about 1.06 GB. The kernel is only 59% tensor-pipe busy with 12% occupancy, and it runs on a 244-register tile.
+- **Layout round-trips, 0.82 ms (NCHW→NHWC) plus 3.12 ms (NHWC→NCHW) in Nsight.** These are pure DRAM-bound transposes of the 1 GB intermediate, at 84–87% of peak bandwidth. They exist only because cuDNN wants NHWC internally.
+- **`min_bias_tanh2_kernel`, 1.61 ms (19%).** It re-reads the full 1 GB intermediate from DRAM just to compute a min over 64 channels, at 87% DRAM utilization.
+
+The root cause is one pass that writes the full conv output and then a second pass that reads it back. The output is only `[128, 1, 254, 254]`, a 33 MB tensor, so about 1 GB of DRAM traffic is avoidable. The current code does three passes over it (write, transpose, read) plus two more for the transposes.
+
+## Chosen optimization: #16, restructure to reduce passes over global memory
+
+Fuse the channel reduction into the convolution so the `[N, 64, H, W]` intermediate is never written to global memory. Each block computes all 64 output channels for a small tile of output pixels in registers and shared memory, and applies `+bias`, the min over channels, and `tanh(tanh(·))` in the epilogue. Only the `[N, 1, H, W]` result is written.
+
+Tensor cores are used as the compute engine for this restructured algorithm. An FP32 CUDA-core version would need about 152 GFLOP / 18 TFLOP/s ≈ 8.5 ms, which is slower than the current code, so the fused kernel must use TF32 WMMA.
+
+## Concrete changes
+
+1. **Replace the cuDNN call and the separate min kernel with one custom kernel** `fused_conv3x3_min_tanh2`, built with `load_inline`. Drop `F.conv2d`, `.contiguous()` on the conv output, and the `nn.Conv2d` forward path. Keep `self.conv` only as a parameter container for weight and bias.
+
+2. **Implicit GEMM mapping.** Treat the convolution as `M = output pixels`, `N = 64 output channels`, `K = C_in·3·3 = 144`. Use `wmma::fragment` with `m16n16k8` TF32 (`wmma::precision::tf32`, float storage). K is consumed in 18 steps of 8. The B operand (weights) is laid out as `[k][c]` with `k = ci*9 + kh*3 + kw`. Pre-permute `self.conv.weight` into this layout once per forward, or cache it at init.
+
+3. **Tile.** Each block handles 32 consecutive output pixels in one output row, across all 64 channels. Stage the input halo (3 rows × 34 columns × 16 channels, about 6.5 KB) and the full weight matrix (144 × 64 floats, 36 KB) in shared memory, for about 44 KB total, under the 48 KB static limit. Keep the block persistent with a grid-stride loop over tiles so each block loads the weights once and reuses them. This also covers boundary masking for the 254-wide output.
+
+4. **Epilogue in registers and shared memory.** Each warp owns 16 pixels × 64 channels, so its four accumulator fragments are stored to a 32 × 64 FP32 shared-memory buffer (8 KB, reusing the halo region after a barrier). Then each thread takes one pixel, computes `m = min_c(acc[p][c] + bias[c])` over the 64 channels, applies `tanhf(tanhf(m))`, and writes one float to the `[N, 1, H, W]` output. The channel reduction is never written to DRAM.
+
+5. **Preserve numerics.** The TF32 rounding matches the original cuDNN TF32 path (`allow_tf32` was already on). The min and double tanh remain in FP32, so the result stays within the same tolerance.
+
+6. **Remove the now-unused settings.** `cudnn.benchmark` and the `.contiguous()` calls on the conv output are no longer needed. Keep the input and dtype checks in the C++ wrapper.
+
+## Expected effect
+
+DRAM traffic drops from about 2.1 GB of intermediate write/transpose/read traffic plus the 537 MB input to roughly the input read (about 0.4 ms at 1381 GB/s, with halo reuse from shared memory) and a 33 MB output write. The kernel becomes compute-bound on TF32 at roughly 40–50% of 129 TFLOP/s, so about 2.5–3 ms.
+
+## Risks
+
+- Writing a WMMA conv with the epilogue is more complex than the current code. Keep it to one kernel, one tile shape, and no fallback path.
+- Shared-memory bank conflicts in the epilogue transpose. Pad the 64-float rows to 65 to avoid them.
+- Input reads are 34-float row segments, so they are only partially coalesced. Keep the 16 channel planes in separate rows to preserve coalescing.
+
+Prediction: fused conv+min kernel (replaces cuDNN fprop 5.93 ms, NCHW↔NHWC transposes 0.82 ms, and min_bias_tanh2_kernel 1.61 ms): 8.37 ms -> 3.0 ms; total 8.37 ms -> 3.0 ms; because the 1 GB conv-output intermediate is written, transposed, and re-read through DRAM, and the fused epilogue removes all of that traffic.

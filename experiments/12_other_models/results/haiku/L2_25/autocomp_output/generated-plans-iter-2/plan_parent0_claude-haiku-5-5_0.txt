@@ -1,0 +1,45 @@
+## Diagnosis
+
+The conv is already fused into one inline CUDA kernel, so the remaining gap is inside that kernel. Its main limits:
+
+1. **FP32 FMA throughput is nearly saturated.** The kernel does 152 GFLOP in 13.94 ms, about 10.9 TFLOP/s, or roughly 60% of the A100's 18 TFLOP/s FP32 peak. The 0.60 ms T_SOL assumes tensor-core rates that this kernel never uses. Even perfect FP32 tuning could gain only about 1.6x.
+2. **Occupancy is low (25%).** Each block stages 16×34×34 floats (about 74 KB) of shared memory, which limits residency to about 3 blocks per SM.
+3. **The inner loop is shared-memory and FMA bound.** Each (k, c) step performs 8 `float2` loads and 36 scalar FMAs with 2×2 register blocking, and it redoes this for all 64 output channels.
+
+Because FP32 CUDA cores cannot close the gap to the tensor-core bound, the only lever with real headroom is moving the convolution's inner product onto tensor cores. That is the selected optimization: convert the conv core to inline CUDA using tensor-core (TF32 WMMA) implicit GEMM. The min and double-tanh epilogue stays as it is.
+
+## Plan: tensor-core implicit GEMM inside the existing fused kernel
+
+**Step 1: Reformulate the conv as a GEMM.**
+- Let M = output pixels, N = 64 output channels, and K = 16 × 3 × 3 = 144, ordered as (tap = ky·3+kx, channel-half h ∈ {0,1}, 8 channels per half). That gives 18 K-steps of 8, matching `wmma` tf32 `m16n16k8`.
+- Each warp owns 16 consecutive output pixels in one output row. Its accumulators are four 16×16 fragments covering N = 64.
+
+**Step 2: Stage the input in channel-last shared memory so A fragments need no gather.**
+- Load the halo for the block (for example, 2 output rows × 64 columns, so 4 × 66 input pixels × 16 channels ≈ 17 KB) into shared memory laid out as `s[y][x][c]`.
+- For tap (ky, kx) and half h, the A fragment for a warp's 16 pixels starts at `&s[(oy+ky)][ox+kx][8h]` with row element stride `ldm = 16`. This means `load_matrix_sync` can read it directly.
+- Do the NCHW→channel-last transpose during the global-to-shared copy. Pick the thread-to-element mapping so that shared-memory writes avoid heavy bank conflicts, for example by staging through a small transposed tile. Do not add a separate PyTorch permute, since that would add about 1 GB of DRAM traffic.
+
+**Step 3: Pre-pack the weights into shared memory as B fragments.**
+- Pack `w[n][c][ky][kx]` into a layout `[tap][half][8][64]` (row-major, ldm = 64, about 36 KB). The packing can be done once per block from global memory, or once on the host with a 9K-element permute, which is negligible.
+- Each K-step loads B with `load_matrix_sync` from this array.
+
+**Step 4: Accumulate with `mma_sync` and fold the channel-min.**
+- For each of the 18 K-steps, load one A fragment and four B fragments, then issue four `mma_sync` calls into the four accumulators. Accumulators stay in FP32.
+- After the K loop, `store_matrix_sync` each accumulator into a per-warp scratch tile of 16×64 floats (4 KB per warp).
+- Each warp then computes the minimum over 64 channels per pixel. Lane pairs reduce 32 channels each and combine with a `__shfl_xor_sync`.
+
+**Step 5: Epilogue and launch.**
+- Apply `tanhf(tanhf(min))` and store to `out[n][0][oy][ox]`. Stores are contiguous along x.
+- Keep `ModelNew`, the output shape, and the Python interface unchanged. Set the dynamic shared-memory attribute once, as the current code already does.
+- Choose block and warp counts so that shared memory (about 17 KB input + 36 KB weights + 32 KB scratch, roughly 85 KB) allows at least 2 blocks per SM. That gives about 16 resident warps, up from 24 threads of work at 25% occupancy today.
+
+## Expected outcome
+
+- TF32 tensor cores peak at 129 TFLOP/s, so 152 GFLOP at 40–60% of that gives about 2–3 ms, compared with 13.9 ms now. Typical end-to-end latency would drop to about 3–4 ms, roughly 5–7x T_SOL.
+- The DRAM traffic stays at about 570 MB, so the kernel should remain compute-bound.
+
+## Risks and checks
+
+- **Numerical precision:** TF32 rounds the inputs and weights to a 10-bit mantissa, while accumulation stays in FP32. Over 144 products, the error on the conv output should be about 1e-3 relative. After the min and two tanh layers (both with derivatives below 1), the output error should be about 1e-3 absolute. Verify against the original FP32 reference with a tolerance around 1e-2. If the evaluator requires about 1e-4, this approach fails and the plan would need a more precise tensor-core scheme, such as a 3-pass TF32 split, which costs roughly 3× the tensor work.
+- **Boundary handling:** Output pixels and halo rows beyond H or W must be masked, since 254 is not a multiple of the tile size. Partial tiles need zero-filled input and guarded stores.
+- **Scope:** Only the conv core changes. The fused min/tanh/tanh epilogue, the launch configuration, and the `ModelNew` interface stay as they are.

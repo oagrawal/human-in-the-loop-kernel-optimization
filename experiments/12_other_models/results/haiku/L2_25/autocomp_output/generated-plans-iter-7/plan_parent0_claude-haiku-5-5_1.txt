@@ -1,0 +1,195 @@
+## Optimization: Chunked batch pipeline across two CUDA streams, so the conv output stays in L2
+
+### Bottleneck
+
+The forward pass materializes the full convolution output, about 2.1 GB in FP32 (128 × 64 × 254 × 254 × 4 bytes), in DRAM. That buffer is then read back by the reduction kernel, which runs at 87% of DRAM peak for 1.61 ms. The conv, the layout copy, and the cuDNN `convertTensor` kernel also stream through DRAM. The reduction kernel is memory-bound, and the convolution is tensor-bound, but they run back to back, so neither hides the other's latency.
+
+### Optimization
+
+Split the batch into chunks of 2 images. Each chunk's conv output is about 8.3 MB, so a ring of 2–3 buffers fits within the A100's 40 MB L2. Run the convolution on one stream and the fused min/bias/tanh² kernel on a second stream, and synchronize them with events.
+
+- **L2 residency:** the fused kernel reads each chunk's conv output while it is still hot in L2, instead of fetching it from DRAM after it was evicted. The permute copy and `convertTensor` on the chunk also run against L2-resident data.
+- **Overlap:** the memory-bound reduction for chunk *i* runs concurrently with the tensor-core convolution for chunk *i+1*, so the DRAM-bound and tensor-bound phases overlap instead of serializing.
+- **Lifetime safety:** `record_stream` keeps the caching allocator from reusing a conv buffer until the reduction stream has finished reading it.
+
+This differs from the listed optimizations. It uses software tiling of the batch with stream-level producer/consumer pipelining. It does not use CUDA graphs, persisting-L2 access windows, WMMA, or sync-point reduction. The custom `__global__` kernel is still used, and the math is unchanged.
+
+### Code
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Enable TF32 tensor cores for cuDNN convolutions and let cuDNN autotune.
+torch.backends.cudnn.allow_tf32 = True
+torch.backends.cudnn.benchmark = True
+
+# NHWC fused kernel: per-pixel min over channels of (y[pix, c] + bias[c]),
+# followed by tanh(tanh(.)).
+fused_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+#define MAX_C4 64
+
+__global__ void min_bias_tanh2_nhwc_kernel(const float4* __restrict__ y,
+                                           const float4* __restrict__ bias4,
+                                           float* __restrict__ out,
+                                           int C4, int npix) {
+    __shared__ float4 b_s[MAX_C4];
+    if (threadIdx.x < C4) {
+        b_s[threadIdx.x] = bias4[threadIdx.x];
+    }
+    __syncthreads();
+
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= npix) return;
+
+    const float4* row = y + (size_t)pix * C4;
+    float m0 = INFINITY, m1 = INFINITY, m2 = INFINITY, m3 = INFINITY;
+
+    #pragma unroll 4
+    for (int k = 0; k < C4; ++k) {
+        float4 v = __ldg(row + k);
+        float4 b = b_s[k];
+        m0 = fminf(m0, v.x + b.x);
+        m1 = fminf(m1, v.y + b.y);
+        m2 = fminf(m2, v.z + b.z);
+        m3 = fminf(m3, v.w + b.w);
+    }
+
+    float m = fminf(fminf(m0, m1), fminf(m2, m3));
+    out[pix] = tanhf(tanhf(m));
+}
+
+torch::Tensor fused_min_bias_tanh2_nhwc_cuda(torch::Tensor y, torch::Tensor bias) {
+    TORCH_CHECK(y.is_cuda(), "fused_min_bias_tanh2_nhwc: y must be a CUDA tensor");
+    TORCH_CHECK(bias.is_cuda(), "fused_min_bias_tanh2_nhwc: bias must be a CUDA tensor");
+    TORCH_CHECK(y.scalar_type() == torch::kFloat32, "fused_min_bias_tanh2_nhwc: y must be float32");
+    TORCH_CHECK(bias.scalar_type() == torch::kFloat32, "fused_min_bias_tanh2_nhwc: bias must be float32");
+    TORCH_CHECK(y.is_contiguous(), "fused_min_bias_tanh2_nhwc: y must be contiguous in NHWC order");
+    TORCH_CHECK(bias.is_contiguous(), "fused_min_bias_tanh2_nhwc: bias must be contiguous");
+    TORCH_CHECK(y.dim() == 4, "fused_min_bias_tanh2_nhwc: y must be 4D [N,H,W,C]");
+
+    int64_t N = y.size(0);
+    int64_t H = y.size(1);
+    int64_t W = y.size(2);
+    int64_t C = y.size(3);
+
+    TORCH_CHECK(bias.numel() == C, "fused_min_bias_tanh2_nhwc: bias size must match channels");
+    TORCH_CHECK(C % 4 == 0, "fused_min_bias_tanh2_nhwc: C must be divisible by 4");
+    TORCH_CHECK(C / 4 <= MAX_C4, "fused_min_bias_tanh2_nhwc: C too large for shared-memory bias");
+
+    int64_t npix = N * H * W;
+    auto out = torch::empty({N, 1, H, W}, y.options());
+    if (npix == 0) return out;
+
+    const int C4 = (int)(C / 4);
+    const int block = 256;
+    const int grid = (int)((npix + block - 1) / block);
+
+    // Launches on the current stream, which respects torch.cuda.stream(...) contexts.
+    auto stream = at::cuda::getCurrentCUDAStream();
+    min_bias_tanh2_nhwc_kernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<const float4*>(y.data_ptr<float>()),
+        reinterpret_cast<const float4*>(bias.data_ptr<float>()),
+        out.data_ptr<float>(),
+        C4, (int)npix);
+
+    return out;
+}
+"""
+
+fused_cpp_source = (
+    "torch::Tensor fused_min_bias_tanh2_nhwc_cuda(torch::Tensor y, torch::Tensor bias);"
+)
+
+fused_ops = load_inline(
+    name="fused_min_bias_tanh2_nhwc",
+    cpp_sources=fused_cpp_source,
+    cuda_sources=fused_source,
+    functions=["fused_min_bias_tanh2_nhwc_cuda"],
+    verbose=False,
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+)
+
+# Images per pipeline chunk. A chunk's conv output is ~8.3 MB, so a small ring
+# of chunk buffers stays resident in the A100's 40 MB L2.
+CHUNK = 2
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution (TF32 tensor cores, channels_last) followed by the fused
+    channel-wise min + bias + double tanh kernel. The batch is processed in
+    L2-sized chunks: the conv runs on one stream and the reduction on another,
+    so each chunk's intermediate is reduced while still in L2 and the
+    memory-bound reduction overlaps the tensor-bound convolution.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.fused = fused_ops
+        self.conv_stream = torch.cuda.Stream()
+        self.red_stream = torch.cuda.Stream()
+
+    def forward(self, x):
+        N, _, H, W = x.shape
+        k = self.conv.kernel_size[0]
+        Ho, Wo = H - k + 1, W - k + 1
+
+        weight = self.conv.weight.contiguous(memory_format=torch.channels_last)
+        bias = self.conv.bias.contiguous()
+        out = torch.empty((N, 1, Ho, Wo), device=x.device, dtype=x.dtype)
+
+        main = torch.cuda.current_stream()
+        self.conv_stream.wait_stream(main)
+        self.red_stream.wait_stream(main)
+
+        for i in range(0, N, CHUNK):
+            xc = x[i:i + CHUNK]
+            with torch.cuda.stream(self.conv_stream):
+                y = F.conv2d(xc.contiguous(memory_format=torch.channels_last), weight, None)
+                # channels_last [n,C,H,W] -> [n,H,W,C] is already contiguous.
+                y = y.permute(0, 2, 3, 1).contiguous()
+            # Reduction for this chunk waits only for conv work enqueued so far.
+            self.red_stream.wait_stream(self.conv_stream)
+            with torch.cuda.stream(self.red_stream):
+                o = self.fused.fused_min_bias_tanh2_nhwc_cuda(y, bias)
+                out[i:i + CHUNK].copy_(o)
+            # y was allocated on conv_stream but is read on red_stream; keep the
+            # allocator from recycling it before the reduction finishes.
+            y.record_stream(self.red_stream)
+
+        main.wait_stream(self.red_stream)
+        return out
+
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width).cuda()]
+
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]
+```
+
+### Expected effect
+
+- The convolution kernels (about 3.9 ms) stay roughly the same. Chunking may cost a little tensor-core efficiency.
+- The reduction reads its input from L2 instead of DRAM. Its DRAM traffic drops substantially, though some dirty-line write-back remains.
+- The permute copy and `convertTensor` also run on L2-resident chunks and overlap with the convolution, so they shrink or hide.
+- With `CHUNK = 2` there are 64 chunk iterations, so CPU launch overhead is a risk. If the GPU goes idle between chunks, raise `CHUNK` to 4, which still fits in L2 with a small ring.
+
+Prediction: min_bias_tanh2_nhwc_kernel: 1.61 ms -> 0.6 ms; total 7.29 ms -> 5.6 ms; because the reduction re-reads the 2.1 GB conv output from DRAM (87% of peak bandwidth), and the chunked pipeline serves those reads from L2 while overlapping the memory-bound reduction with the tensor-bound convolution.

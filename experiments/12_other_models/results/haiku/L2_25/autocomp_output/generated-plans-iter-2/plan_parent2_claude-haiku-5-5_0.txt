@@ -1,0 +1,91 @@
+## Diagnosis
+
+The 17.4 ms latency is dominated by the convolution, not the fused reduction:
+
+- **`aten::cudnn_convolution` takes 25.3 of 26.9 ms (94%).** cuDNN runs `implicit_convolve_sgemm` in plain FP32 (1% tensor-pipe use, 80 registers, 37% occupancy).
+- **The conv output is a 128×64×254×254 FP32 tensor (~2.1 GB).** The current code writes it to DRAM and then reads it back in `min_bias_tanh2_kernel` (1.6 ms). Almost all of that traffic is wasted, because only the `[N,1,H,W]` channel minimum is needed.
+- **The min kernel is already near DRAM peak (86%)**, so the remaining gain is in not materializing the intermediate at all.
+
+## Optimization: convert the convolution into a fused inline CUDA kernel
+
+Replace `F.conv2d` and the separate min kernel with one custom kernel. Each thread computes one output pixel, accumulates all 64 output channels in registers (bias included), keeps a running min, and writes only `tanh(tanh(min))`. The 2 GB intermediate is never stored or reloaded.
+
+### Kernel design
+
+- **Constants.** Hard-code IC=16, OC=64, K=3 (checked at runtime against the tensor shapes). Store the weights (36 KB) in `__constant__ float c_w[64*16*3*3]` and the bias in `__constant__ float c_b[64]`. Every thread in a warp reads the same weight at the same time, so constant-cache broadcast serves them, and the compiler can fold constant operands directly into FFMA instructions.
+- **Block and grid.** Use 16×16 threads per block, each block covering a 16×16 output tile. Launch `grid = (ceil(OW/16), ceil(OH/16), N)` with OH = H−2 and OW = W−2 (valid convolution, stride 1, no padding).
+- **Shared-memory input tile.** Each block stages a 16-channel, 18×18 input patch (`__shared__ float sx[16][18][18]`, about 20.7 KB) with a cooperative loop over 256 threads. Out-of-range loads write zero. Call `__syncthreads()` before the early return for threads outside the output bounds.
+- **Output-channel blocking.** Process the 64 output channels in four chunks of 16. For each chunk, initialize `acc[16]` to the bias, then loop over ic, ky, kx (fully unrolled). Each iteration loads one shared-memory value `v` and performs 16 FMAs, `acc[j] = fmaf(v, c_w[...], acc[j])`. This gives one shared load per 16 FMAs. After each chunk, take the min of the 16 accumulators into a running `m`.
+- **Epilogue.** `out[n,0,oy,ox] = tanhf(tanhf(m))`.
+
+```cpp
+#define IC 16
+#define OC 64
+#define KS 3
+#define TILE 16
+#define HALO (TILE + KS - 1)   // 18
+__constant__ float c_w[OC * IC * KS * KS];
+__constant__ float c_b[OC];
+
+__global__ __launch_bounds__(256)
+void conv_min_tanh2_kernel(const float* __restrict__ x, float* __restrict__ out,
+                           int H, int W, int OH, int OW) {
+    __shared__ float sx[IC][HALO][HALO];
+    const int n  = blockIdx.z;
+    const int x0 = blockIdx.x * TILE, y0 = blockIdx.y * TILE;
+    const int tid = threadIdx.y * TILE + threadIdx.x;
+    for (int i = tid; i < IC * HALO * HALO; i += 256) {
+        int c = i / (HALO * HALO), r = (i / HALO) % HALO, q = i % HALO;
+        int gy = y0 + r, gx = x0 + q;
+        sx[c][r][q] = (gy < H && gx < W)
+            ? x[((size_t)(n * IC + c) * H + gy) * W + gx] : 0.f;
+    }
+    __syncthreads();
+    const int ox = x0 + threadIdx.x, oy = y0 + threadIdx.y;
+    if (ox >= OW || oy >= OH) return;
+
+    float m = INFINITY;
+    #pragma unroll
+    for (int ob = 0; ob < OC; ob += 16) {
+        float acc[16];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) acc[j] = c_b[ob + j];
+        #pragma unroll
+        for (int ic = 0; ic < IC; ++ic)
+        #pragma unroll
+        for (int ky = 0; ky < KS; ++ky)
+        #pragma unroll
+        for (int kx = 0; kx < KS; ++kx) {
+            float v = sx[ic][threadIdx.y + ky][threadIdx.x + kx];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j)
+                acc[j] = fmaf(v, c_w[(((ob + j) * IC + ic) * KS + ky) * KS + kx], acc[j]);
+        }
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) m = fminf(m, acc[j]);
+    }
+    out[((size_t)n * OH + oy) * OW + ox] = tanhf(tanhf(m));
+}
+```
+
+### Host wrapper
+
+Add `conv_min_tanh2_cuda(x, w, b)` in the `cuda_sources` string, with TORCH_CHECKs for CUDA, float32, contiguous, 4-D, and shape `[64,16,3,3]` and `[64]`. Copy the weights and bias into the constant symbols on the current stream with `cudaMemcpyToSymbolAsync(..., cudaMemcpyDeviceToDevice, stream)`, then launch the kernel on the same stream. Return an `[N,1,H-2,W-2]` tensor. Declare the matching prototype in `cpp_sources`, and build with `load_inline`, keeping `-O3`.
+
+### ModelNew changes
+
+- Keep `self.conv = nn.Conv2d(...)` so parameters and initialization match the original.
+- Remove `min_bias_tanh2_kernel`. Its work is now inside the new kernel, so it is not a fallback path.
+- `forward` becomes:
+  `return self.fused.conv_min_tanh2_cuda(x.contiguous(), self.conv.weight.contiguous(), self.conv.bias.contiguous())`
+
+## Expected effect
+
+- Removes the cuDNN FP32 convolution (25.3 ms) and the 2 GB write plus read of the intermediate (about 3 ms of DRAM traffic), plus the separate 1.6 ms min kernel.
+- The new kernel is compute-bound. Its FP32 FMA work is 152 GFLOP, so at the 18 TFLOPS FP32 peak the floor is about 8.5 ms. At a realistic 60–70% of peak, expect roughly 12–14 ms, down from 17.4 ms.
+- Accumulation order changes, so results differ from cuDNN by FP32 rounding only, well within a small tolerance.
+
+## Verification
+
+- Compare against the original `F.conv2d` + min/bias/tanh² reference with `torch.allclose` (atol around 1e-5, rtol around 1e-4) on random inputs, including edge tiles where 254 is not a multiple of 16.
+- Re-profile to confirm `conv_min_tanh2_kernel` is the only kernel in the forward pass, and check its register count and occupancy.

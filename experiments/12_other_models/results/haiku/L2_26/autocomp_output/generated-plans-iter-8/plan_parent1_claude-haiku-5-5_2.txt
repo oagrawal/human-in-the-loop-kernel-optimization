@@ -1,0 +1,52 @@
+## Plan: Tile the work over the batch dimension for L2 reuse (optimization 2)
+
+### What is inefficient
+
+The profile shows two kernels that together account for about 93% of GPU time:
+
+- **cuDNN dgrad (2.31 ms):** The transposed convolution writes its full NDHWC output, about 1.07 GB, to DRAM.
+- **`nhwc_to_nchw_epi_v4_kernel` (2.29 ms):** The epilogue reads that same 1.07 GB back from DRAM, reads `add` (1.07 GB), and writes `out` (1.07 GB).
+
+The epilogue's memory access is already well formed. Its loads and stores are coalesced, its shared-memory tile is bank-conflict-free, and it runs at 89% of DRAM peak. The avoidable cost is the DRAM round trip of the intermediate conv output. The whole batch's conv output is produced before the epilogue starts, so every byte goes out to DRAM and comes back.
+
+### The change
+
+Process the batch in chunks of `CHUNK = 2` samples. For each chunk, run the transposed conv and then the epilogue, so the chunk's conv output (about 16.8 MB) is still resident in the A100's 40 MB L2 when the epilogue reads it. This turns about 1.07 GB of DRAM reads into L2 hits. Nothing else in the algorithm changes.
+
+Required edits:
+
+1. **Allocate `out` once in `forward`** with `torch.empty_like(add_c)`. Pass chunk slices of `add` and `out` into the kernel. Slicing along dim 0 of a contiguous tensor keeps the slice contiguous and 16-byte aligned, so the existing `float4` path and its checks still apply.
+2. **Change the kernel wrapper** so it takes `out` as an argument and processes `conv.size(0)` samples. The kernel itself needs no change: `n = blockIdx.z` indexes within the chunk, and the `add`/`out` pointers are already offset to the chunk start.
+3. **Loop over chunks in `ModelNew.forward`:**
+
+```python
+def forward(self, x, add_input):
+    x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+    add_c = add_input.contiguous()
+    bias = self.conv_transpose.bias.contiguous()
+    out = torch.empty_like(add_c)
+    w = self.conv_transpose.weight
+    for i in range(0, x_cl.size(0), CHUNK):   # CHUNK = 2
+        conv = F.conv_transpose3d(x_cl[i:i+CHUNK], w, None,
+                                  self.conv_transpose.stride,
+                                  self.conv_transpose.padding,
+                                  self.conv_transpose.output_padding)
+        conv = conv.contiguous(memory_format=torch.channels_last_3d)
+        fused_ext.fused_nhwc_epi_v4_cuda(conv, add_c[i:i+CHUNK], out[i:i+CHUNK], bias)
+    return out
+```
+
+The wrapper keeps its existing `TORCH_CHECK`s, now applied to the chunk, and it launches on the current stream. The caching allocator will reuse the same chunk-sized conv buffer on every iteration, which keeps the working set warm in L2.
+
+### Expected effect
+
+- The epilogue's DRAM traffic drops from about 3.2 GB to about 2.1 GB (add read plus out write). At 1381 GB/s, that is about 1.6 to 1.7 ms, down from 2.29 ms.
+- The dgrad kernel's time should be roughly unchanged. Its per-call batch shrinks from 128 to 2, which adds 64 launches. That overhead is a few microseconds each and should be small, but it has to be measured.
+
+### Risks and validation
+
+- Chunks that are too small can lower cuDNN dgrad efficiency. Tune `CHUNK` over {1, 2, 4}. At 4, the live footprint (conv, add, and out chunks, about 100 MB in total) may exceed L2, so expect a sweet spot near 2.
+- Verify the output against the original module with `torch.allclose`. The arithmetic per element is unchanged, so the tolerance can stay tight.
+- Confirm with Nsight Compute that the epilogue's L2 hit rate rises well above the current 50%.
+
+Prediction: nhwc_to_nchw_epi_v4_kernel: 2.29 ms -> 1.7 ms; total 4.96 ms -> 4.4 ms; because the epilogue re-reads the 1.07 GB conv output from DRAM after the dgrad kernel has written it, and chunking lets those reads hit in L2.

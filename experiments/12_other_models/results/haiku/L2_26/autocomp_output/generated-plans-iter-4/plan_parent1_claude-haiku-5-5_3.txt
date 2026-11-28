@@ -1,0 +1,81 @@
+## Plan: multi-stream batch pipelining of the conv and epilogue (Optimization 9)
+
+### Bottleneck
+
+The forward pass is a strict serial chain: one cuDNN dgrad launch over the full batch, then one epilogue launch over the full batch. The two kernels stress different resources, but they never overlap:
+
+- **cuDNN dgrad** (`sm80_xmma_dgrad...`, 2.59 ms): latency-bound. It runs at 12% occupancy with 227 registers/thread, 23% tensor pipe, and 63% DRAM.
+- **`epi_tiled_transpose_kernel`** (2.33 ms): DRAM-bound at 88% of peak. It moves about 3.2 GB (read conv, read add, write out), which matches the 1381 GB/s limit.
+
+While the epilogue runs, the tensor cores and most SM slots sit idle, and while dgrad runs, the epilogue's bandwidth demand is unmet. The fix is to split the batch so that epilogue work for one chunk runs concurrently with dgrad for the next chunk.
+
+### Why this and not another optimization
+
+- The epilogue's byte count is already near the DRAM roofline. Shared-memory tiling is needed for the NDHWC→NCDHW transpose, so the kernel itself has little left to gain.
+- Fusing into cuDNN is not practical for a transposed conv followed by add and hardswish-mul.
+- Streams attack the serialization directly and leave the kernel's arithmetic unchanged.
+
+### Changes
+
+**1. C++ extension: write into a caller-provided output, and keep the kernel unchanged.**
+
+The kernel already indexes by `blockIdx.y` as the batch index, and the NDHWC/NCDHW tensors are contiguous along the batch dimension. Each batch chunk is therefore a contiguous slice, so the kernel can run on it unchanged.
+
+- Change the entry point to `fused_bias_add_hardswish_mul_ndhwc_into(conv, add, bias, out)`.
+- Replace `torch::empty(...)` with the passed-in `out`, and check that it is contiguous with the same sizes as `add`.
+- The launch still uses `at::cuda::getCurrentCUDAStream()`. This means a `torch.cuda.stream(side)` context routes the epilogue to the side stream automatically.
+- Update `cpp_src` to match the new signature.
+
+**2. `ModelNew.__init__`: create one side stream.**
+
+```python
+self.side = torch.cuda.Stream()
+self.num_chunks = 4   # batch 128 -> 4 chunks of 32
+```
+
+**3. `ModelNew.forward`: pipeline the chunks.**
+
+```python
+def forward(self, x, add_input):
+    x = x.contiguous(memory_format=torch.channels_last_3d)
+    add = add_input.contiguous()
+    bias = self.conv_bias.contiguous()
+    main = torch.cuda.current_stream()
+    side = self.side
+
+    out = torch.empty(add.shape, dtype=add.dtype, device=add.device)  # allocated on main
+    side.wait_stream(main)  # out and inputs are ready before the side stream starts
+
+    cs = x.shape[0] // self.num_chunks
+    for i in range(self.num_chunks):
+        lo, hi = i * cs, (i + 1) * cs
+        conv = self.conv_transpose(x[lo:hi])        # dgrad, main stream, NDHWC
+        ev = torch.cuda.Event()
+        ev.record(main)
+        with torch.cuda.stream(side):
+            side.wait_event(ev)
+            conv.record_stream(side)                # allocator safety across streams
+            fused_ext.fused_bias_add_hardswish_mul_ndhwc_into(
+                conv, add[lo:hi], bias, out[lo:hi])
+    main.wait_stream(side)
+    return out
+```
+
+Notes:
+- Slicing along the batch dimension keeps the channels-last-3D strides, so `x[lo:hi]` and the conv output stay NDHWC. The `contiguous(ChannelsLast3d)` check in C++ is a no-op.
+- `add[lo:hi]` and `out[lo:hi]` are contiguous batch slices.
+- Results are bit-identical to the original, since each output element is computed by the same formula.
+- No fallback path is added. The original single-launch code is replaced.
+
+### Expected effect
+
+- The dgrad of chunk i+1 overlaps the epilogue of chunk i. The two kernels draw on different resources, which fills the idle tensor pipe and SM slots.
+- The epilogue still moves the same bytes, so its per-chunk time stays near 2.3 ms in total. DRAM contention limits the overlap, so the total cannot drop below roughly the combined DRAM demand (about 3.1 ms).
+- The last chunk's epilogue (about 0.6 ms) is exposed at the tail, which keeps the estimate above that floor.
+
+### Risks to check in the profile
+
+- Each dgrad launch is now at batch 32. cuDNN may choose a different algorithm, and grid size per launch shrinks. If this regresses, try 2 chunks.
+- Confirm in the profile that the epilogue kernels actually run concurrently with dgrad.
+
+Prediction: epi_tiled_transpose_kernel: 2.33 ms -> 2.35 ms (same bytes, now largely hidden under dgrad except the last chunk); total 4.49 ms -> 3.9 ms; because the conv→epilogue chain is fully serialized, leaving the latency-bound dgrad (12% occupancy, 23% tensor pipe) and the DRAM-bound epilogue never running concurrently.

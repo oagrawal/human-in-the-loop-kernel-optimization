@@ -1,0 +1,84 @@
+## Plan: Replace `F.conv2d` with a fused inline CUDA convolution + channel-min + double-tanh kernel
+
+### What is slow
+
+The profile shows that the convolution is the bottleneck, not the reduction:
+
+- `implicit_convolve_sgemm` (cuDNN, FP32 CUDA-core path) takes **25.3 ms (94%)**. Its tensor pipe is at 1%, so it runs on FP32 cores at about 80% SM utilization.
+- The 152 GFLOP of convolution at the FP32 peak of 18 TFLOP/s needs about 8.5 ms, so there is still headroom beyond cuDNN's 25 ms.
+- The current design writes the full conv output `y` of shape `[128, 64, 254, 254]` (about 2.1 GB in FP32) to DRAM, then reads it back in `min_bias_tanh2_kernel` (1.6 ms, DRAM-bound). That round trip is pure overhead: the intermediate exists only to be reduced over channels.
+
+### What to change
+
+Replace `F.conv2d` and the separate reduction kernel with a single custom kernel. Each thread computes one output pixel `(n, oh, ow)`. It accumulates all 64 output-channel values in registers, applies the bias and the channel-min, then applies `tanh(tanh(.))` and writes one float. The conv output never reaches DRAM.
+
+**Per-thread work**
+- Keep `float acc[64]` in registers, zero-initialized.
+- Loop over input channel `c` (16), `kh`, `kw` (3×3). For each position, load the input scalar `v = x[n, c, oh+kh, ow+kw]` once, then do 64 FMAs `acc[k] += v * w[k, c, kh, kw]`.
+- Each position reads its 64 weights as 16 `float4` loads from a host-prepermuted weight tensor `wp` of shape `[C*KS*KS, K]`. All threads in a warp read the same weight address, so these are broadcast loads from L1/L2.
+- After the loop, compute `m = min_k(acc[k] + bias[k])` and write `tanhf(tanhf(m))` to `out[n, 0, oh, ow]`.
+
+**Mapping and memory access**
+- Use `total = N*OH*OW` threads, 256 per block, with `idx → (n, oh, ow)` so that adjacent threads are adjacent `ow`. Input loads are then mostly coalesced, and the 3×3 neighborhood reuse is served by L1/L2.
+- Mark `x` and `wp` as `__restrict__`, and use `__ldg` for read-only loads.
+- Use `#pragma unroll` on the 64-wide `k` loops so that `acc[]` is indexed with compile-time constants and stays in registers. Keep the outer `c`/`kh`/`kw` loops rolled to limit code size.
+
+### Code sketch
+
+```cpp
+template<int KOUT>
+__global__ void conv_min_tanh2_kernel(const float* __restrict__ x,
+                                      const float4* __restrict__ wp,   // [C*KS*KS][KOUT]
+                                      const float* __restrict__ bias,
+                                      float* __restrict__ out,
+                                      int N, int C, int H, int W, int KS,
+                                      int OH, int OW) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = N * OH * OW;
+    if (idx >= total) return;
+    int n  = idx / (OH * OW);
+    int r  = idx - n * OH * OW;
+    int oh = r / OW, ow = r - oh * OW;
+
+    float acc[KOUT];
+    #pragma unroll
+    for (int k = 0; k < KOUT; ++k) acc[k] = 0.f;
+
+    const float* xb = x + (size_t)n * C * H * W + oh * W + ow;
+    for (int c = 0; c < C; ++c)
+        for (int kh = 0; kh < KS; ++kh)
+            for (int kw = 0; kw < KS; ++kw) {
+                float v = __ldg(xb + c * H * W + kh * W + kw);
+                const float4* w = wp + ((c * KS + kh) * KS + kw) * (KOUT / 4);
+                #pragma unroll
+                for (int k4 = 0; k4 < KOUT / 4; ++k4) {
+                    float4 q = __ldg(w + k4);
+                    acc[4*k4+0] += v * q.x;
+                    acc[4*k4+1] += v * q.y;
+                    acc[4*k4+2] += v * q.z;
+                    acc[4*k4+3] += v * q.w;
+                }
+            }
+
+    float m = INFINITY;
+    #pragma unroll
+    for (int k = 0; k < KOUT; ++k) m = fminf(m, acc[k] + __ldg(bias + k));
+    out[idx] = tanhf(tanhf(m));
+}
+```
+
+The host wrapper allocates `out` as `[N,1,OH,OW]`, with `OH = H-KS+1` and `OW = W-KS+1`, computes the grid as `ceil(total/256)`, and launches on the current stream. It checks dtype, contiguity, and device, as the current wrapper does.
+
+In `ModelNew.forward`, keep `self.conv` only as the parameter holder. Build the permuted weight with `wp = self.conv.weight.permute(1,2,3,0).contiguous().view(-1, K)` and pass `wp`, `self.conv.bias`, and the shapes to the kernel. Remove `F.conv2d` and the separate `min_bias_tanh2` launch. Optionally cache `wp` after the first call, but the permute is only about 37 KB, so recomputing it is negligible.
+
+### Expected effect
+
+- Removes the cuDNN call (25.3 ms) and the 2.1 GB intermediate write and read (about 1.6 ms of the reduction kernel).
+- The new kernel does the same 76 G FMAs. At a realistic 60–75% of the FP32 peak, it should run in roughly 11–14 ms, which is a clear improvement over 17.4 ms and moves the implementation closer to the T_SOL bound.
+- Accumulation order changes relative to cuDNN, so results differ only by FP32 rounding, well within tolerance.
+
+### Scope and risks
+
+- This plan changes only the conv-plus-reduction path. It does not enable TF32 or FP16 tensor cores, which would be a different optimization.
+- Register pressure is about 64 accumulators plus loads, so occupancy should stay reasonable. Check `-Xptxas -v` for spills. If there are spills, reduce the per-thread output count rather than changing the algorithm.
+- Keep the original shapes and the `get_inputs`/`get_init_inputs` interface unchanged, and keep `ModelNew` as the only exported class.

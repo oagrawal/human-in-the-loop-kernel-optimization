@@ -1,0 +1,43 @@
+## Plan: Minimize global memory accesses by staying in NCHW end-to-end
+
+**Optimization applied: #2, Minimize global memory accesses.**
+
+### What the profile shows
+
+The forward pass makes three full-tensor passes that add no arithmetic:
+
+- `aten::copy_` (1.00 ms): `x.contiguous(memory_format=torch.channels_last)` copies the whole input once to NHWC.
+- `cudnn::convertTensor_kernel` (0.87 ms): a cuDNN-internal layout/format conversion, most likely triggered by the NHWC path.
+- The NHWC fused reduction (1.65 ms) also reads the conv output in a poorly coalesced pattern. Each thread walks its own pixel's C-vector, so consecutive threads in a warp touch addresses that are C×4 bytes apart.
+
+Together the two conversion kernels account for about 1.9 ms of the 6.92 ms GPU time. The conv itself (3.40 ms) is already on tensor cores and is not the first target.
+
+### Changes
+
+1. **Remove the NHWC round trip in `forward`.** Pass the input as-is (NCHW, contiguous) to `F.conv2d`. cuDNN then returns a contiguous NCHW output, so the `.contiguous(channels_last)` calls on both the input and the output are deleted. Keep `self.conv.weight` and `self.conv.bias` as they are, with the bias made contiguous once in `__init__`.
+
+2. **Rewrite the custom reduction kernel for NCHW.** Keep one thread per output pixel, with `p = n*H*W + hw`. Each thread loops over channels with stride `H*W`:
+   ```
+   base = n*C*HW + hw
+   for c in 0..C-1:  m = fminf(m, y[base + c*HW] + bias[c])
+   out[p] = tanh(tanh(m))
+   ```
+   Adjacent threads now read adjacent `hw` addresses, so each warp issues fully coalesced 128-byte loads. Bias values are the same for every thread in a warp, so they can be read through `__ldg` or staged in shared memory.
+
+3. **Update the launch checks.** Replace the channels-last `TORCH_CHECK` with a contiguous NCHW check, and drop the `C % 4` requirement, since the kernel is now scalar.
+
+Semantics are unchanged. The min over channels of `conv + bias`, followed by the double tanh, is computed the same way. The only difference is the memory order of the loads.
+
+### Expected effect
+
+- The `copy_` and `convertTensor` passes disappear, removing about 1.9 ms of pure memory traffic.
+- The reduction kernel's bytes are unchanged, but its loads become coalesced, so it should stay close to its current DRAM-bound time.
+- The conv kernel is expected to change little. If cuDNN picks a slower NCHW TF32 algorithm, `cudnn.benchmark = True` should compensate. This needs to be checked in the profile.
+
+### Verification
+
+- Confirm with the profiler that `aten::copy_` and `convertTensor_kernel` are gone from the forward pass.
+- Compare the output against the reference (`torch.min` over channels of `conv + bias`, then double tanh) within a small tolerance.
+- If the NCHW conv is slower than the NHWC cutlass kernel by more than the saved 1.9 ms, revert this phase. Do not keep a fallback path in the code.
+
+Prediction: aten::copy_ + convertTensor_kernel (NHWC layout conversions): 1.87 ms -> 0 ms; total 6.92 ms -> ~5.1 ms; because the input copy and cuDNN format conversion are full-tensor memory passes that NCHW end-to-end execution removes.

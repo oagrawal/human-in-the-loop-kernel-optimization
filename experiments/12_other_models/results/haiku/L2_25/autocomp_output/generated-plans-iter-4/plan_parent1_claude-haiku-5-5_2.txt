@@ -1,0 +1,52 @@
+## Plan: Keep activations in NHWC end-to-end (optimization 14, fewer global-memory passes)
+
+**Bottleneck.** The profile shows about 3.9 ms of pure layout conversion out of 8.84 ms. cuDNN's TF32 fprop kernel is NHWC-native, so PyTorch wraps it in transposes. The 3.12 ms `nhwcToNchwKernel` converts the large conv output y back to NCHW, and then the reduction kernel reads it again. That is an extra full read and write of the largest tensor, done only to feed a kernel that doesn't need NCHW. The `.contiguous()` call in `forward` forces this conversion explicitly.
+
+**Change 1: Run the conv on channels_last tensors.**
+In `forward`, convert the input and weight to `torch.channels_last`, and keep the output in that layout:
+```python
+x_cl = x.contiguous(memory_format=torch.channels_last)          # 0.82 ms input transpose remains
+w_cl = self.conv.weight.contiguous(memory_format=torch.channels_last)
+y = F.conv2d(x_cl, w_cl, None)                                  # output stays NHWC, no nhwcToNchw
+return _fused_ext.fused_bias_min_tanh(y, self.conv.bias.contiguous())
+```
+Remove the `y.contiguous()` call. On a channels_last tensor it would silently copy back to NCHW and reintroduce the 3.12 ms transpose. Keep `cudnn.benchmark = True` so the NHWC algorithm is autotuned on the first call.
+
+**Change 2: Rewrite the reduction kernel for NHWC.**
+In NHWC, the C values for one pixel are contiguous in memory. Use one warp per pixel, with lanes mapping to channels, so every load is coalesced:
+```cuda
+__global__ void fused_bias_min_tanh_nhwc_kernel(const float* __restrict__ y,
+                                                const float* __restrict__ bias,
+                                                float* __restrict__ out,
+                                                int C, int npix) {
+    extern __shared__ float sbias[];
+    for (int i = threadIdx.x; i < C; i += blockDim.x) sbias[i] = bias[i];
+    __syncthreads();
+
+    int pix  = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;   // warp id = pixel id
+    int lane = threadIdx.x & 31;
+    if (pix >= npix) return;
+
+    const float* row = y + (size_t)pix * C;                    // C contiguous floats
+    float m = INFINITY;
+    for (int c = lane; c < C; c += 32)
+        m = fminf(m, row[c] + sbias[c]);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+        m = fminf(m, __shfl_xor_sync(0xffffffff, m, o));
+
+    if (lane == 0) {
+        float t = tanhf(tanhf(m));
+        out[pix] = t;                                          // out is [N,1,H,W], pix = n*HW + p
+    }
+}
+```
+- Launch with `npix = N*H*W`, 256 threads per block (8 warps), and `smem = C*sizeof(float)`.
+- Replace the `is_contiguous()` check with `y.is_contiguous(memory_format=torch.channels_last)`. The physical index of (n, c, h, w) is `((n*H + h)*W + w)*C + c`, so the pixel index `n*HW + h*W + w` addresses row `pix` directly.
+- The float4 vec4 and scalar variants are no longer needed. The single warp-per-pixel kernel covers all H*W cases, which removes the `HW % 4` branch.
+
+**Scope.** Only the activation layout and the reduction kernel that reads it change. The conv algorithm, bias handling, and tanh math are unchanged, so the result is numerically identical up to reduction order. The input transpose stays, since the caller supplies NCHW.
+
+**Expected result.** The conv (cutlass TF32 NHWC, about 3.39 ms) and the fused reduction (about 1.5 ms, still DRAM-bound at about 92% of peak) remain. The 3.12 ms output transpose is gone, and the input transpose (0.82 ms) is the only layout cost left. Total is about 3.39 + 0.82 + 1.51 ≈ 5.7 ms.
+
+Prediction: cudnn nhwcToNchwKernel (output transpose): 3.12 ms -> 0 ms; total 8.84 ms -> ~5.7 ms; because the NHWC conv output is transposed back to NCHW, a full extra read and write of the largest tensor, only to be re-read by the reduction kernel.

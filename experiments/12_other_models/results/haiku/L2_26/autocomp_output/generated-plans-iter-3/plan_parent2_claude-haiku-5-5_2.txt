@@ -1,0 +1,55 @@
+## Plan: coalesced, shared-memory-tiled fused epilogue that absorbs the NHWC→NCHW transpose
+
+**Selected optimization: #1, Coalesce global memory accesses** (implemented with a shared-memory tile transpose inside the epilogue kernel, and a channels-last conv output so cuDNN no longer emits a separate transpose).
+
+### Bottleneck
+
+The profile shows the output tensor (128×64×32³ floats ≈ 1.07 GB) crossing DRAM in two separate passes:
+
+- **`nhwcToNchwKernel`, 1.54 ms.** cuDNN's dgrad (`sm80_xmma_dgrad_implicit_gemm..nhwckrsc_nhwc`) computes in NHWC, so the result is written as NHWC. PyTorch then runs a full read+write transpose back to NCHW. This pass is pure layout overhead: it reads 1.07 GB and writes 1.07 GB.
+- **`epi_bias_vec4_kernel`, 2.29 ms.** This is already DRAM-bound (88% of peak). It reads conv and add and writes out, which is about 3.2 GB of traffic.
+
+The transpose is the removable part. Its total of 3.83 ms (epilogue plus transpose) is roughly 2.4 times the cost of one ideal sweep. The fix is to let the epilogue read the NHWC conv output directly and write the NCHW result in one pass.
+
+### Why a naive version would fail
+
+Reading the NHWC conv in NCHW order would make each warp access elements strided by C=64 floats, so the loads would be uncoalesced and far slower than the transpose they replace. The fix is to stage tiles through shared memory so that both global sides are coalesced.
+
+### Changes
+
+**1. Python `ModelNew.forward`**
+
+- Request a channels-last-3D input so cuDNN produces an NDHWC output natively:
+  ```python
+  x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+  conv = F.conv_transpose3d(x_cl, self.conv_transpose.weight, None,
+                            self.conv_transpose.stride, self.conv_transpose.padding,
+                            self.conv_transpose.output_padding)
+  ```
+- Pass `conv` (NDHWC) and `add_input.contiguous()` (NCDHW) to the extension. The bias is unchanged.
+
+**2. CUDA kernel: replace `epi_bias_vec4_kernel` with a tiled kernel**
+
+- Assume `S = D·H·W` and `C = C_out` are multiples of 32, and check this in C++ with `TORCH_CHECK`.
+- Check the layout with `TORCH_CHECK(conv.is_contiguous(at::MemoryFormat::ChannelsLast3d))`. This fails loudly if cuDNN does not return NDHWC, rather than silently inserting a copy.
+- Launch `grid(S/32, C/32, N)` with 256 threads per block. Each block handles a 32 spatial × 32 channel tile.
+- Load phase: thread `t` takes channel `cl = t % 32` and spatial row `sl = t / 32 + 8k` for `k` in 0..3. Each warp reads 32 consecutive channels (128 B) from NDHWC conv at `(n*S + s0 + sl)*C + c0 + cl`. Store into `__shared__ float tile[32][33]`.
+- Compute phase: thread `t` takes spatial `sl = t % 32` and channel `cl = t / 32 + 8k` for `k` in 0..3. Read `tile[sl][cl]` (the padded stride of 33 avoids bank conflicts). Read `add` and write `out` at the NCDHW index `(n*C + c0 + cl)*S + s0 + sl`. Each warp covers 32 consecutive spatial positions (128 B), so both accesses are coalesced.
+- Apply the same epilogue as before: `t = conv + bias[c] + add`, then `t * hardswish(t)`. Load the bias with `__ldg`.
+- Declare the pointers `__restrict__` and keep the tile in shared memory so the transpose stays on-chip.
+
+**3. Output**
+
+- `out = torch::empty_like(add)` is NCDHW contiguous, so the result matches the original semantics.
+
+**4. Unchanged**
+
+- The input-side `nchwToNhwc` conversion (about 0.1 ms) and the dgrad kernel itself are unchanged. The `nhwcToNchwKernel` should disappear from the profile.
+
+### Expected effect
+
+- The fused kernel moves about 3.2 GB (conv read, add read, out write), the same as the old epilogue alone. At roughly 90% of 1381 GB/s it should take about 2.4 ms.
+- The 1.54 ms transpose pass is removed.
+- GPU total goes from about 6.99 ms to about 5.6 ms.
+
+Prediction: fused epilogue (epi_bias_vec4_kernel + nhwcToNchwKernel): 3.83 ms -> 2.4 ms; total 6.99 ms -> 5.6 ms; because the NHWC→NCHW layout round trip adds a second full DRAM sweep over the 1.07 GB output, and uncoalesced access would be the cost of removing it.

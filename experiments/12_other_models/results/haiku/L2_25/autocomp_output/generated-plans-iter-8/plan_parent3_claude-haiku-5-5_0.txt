@@ -1,0 +1,53 @@
+## Plan: Minimize data movement by fusing convolution, channel-min, bias, and double tanh into one custom TF32 kernel
+
+### Where the time goes
+
+The profile shows four kernels that together move far more data than the problem requires:
+
+| Kernel | Time | Cause |
+|---|---|---|
+| cuDNN cutlass TF32 conv | 3.40 ms | Writes the 1.04 GB fp32 intermediate `y` |
+| `min_bias_tanh2_coalesced_kernel` | 1.53 ms | Re-reads all of `y` (1.04 GB) |
+| `direct_copy` (`x.contiguous(channels_last)`) | 0.99 ms | Copies the 536 MB input NCHW→NHWC |
+| `cudnn::convertTensor_kernel` | 0.88 ms | Internal layout conversion inside cuDNN |
+
+The problem's minimum DRAM traffic is about 570 MB (536 MB input plus a 33 MB output), but the current code moves roughly 4 GB. The 1.04 GB intermediate is written once and read once, and the input is transposed by a separate copy and then converted again inside cuDNN.
+
+The fix is to never materialize `y` and to read the original NCHW input directly.
+
+### Change
+
+Replace `F.conv2d`, the channels_last conversions, and the separate min kernel with one custom `__global__` kernel built with `load_inline`. The kernel computes, for each output pixel:
+
+`out[n,0,oh,ow] = tanh(tanh(min_c(conv[n,c,oh,ow] + bias[c])))`
+
+The conv is treated as an implicit GEMM: M = output pixels, N = 64 output channels, K = 16 channels × 3 × 3 taps. Because N = 64 fits in one CTA tile, the channel-min can run in the epilogue on the accumulators, and `y` never reaches DRAM.
+
+### Kernel design
+
+- **Tile:** each CTA produces 64 consecutive output pixels in one output row (`ow0 = 0, 64, 128, 192`) for all 64 output channels. Total tiles = 128 × 254 × 4 = 130,048.
+- **Persistent grid:** launch about 2 CTAs per SM (about 216 total) with a grid-stride loop over tiles. Each CTA loads the weights into shared memory once and reuses them for all of its tiles. This avoids re-reading 36 KB of weights for every tile.
+- **Weights in smem:** `Wt[tap][c][oc]` as tf32-rounded floats, 9 × 16 × 64 × 4 B = 36 KB. Stage them from `w[oc][c][kh][kw]` with a one-time gather.
+- **Input in smem:** three kw-shifted slabs `X_kw[c][kh][p] = x[n][c][oh+kh][ow0+kw+p]`, p in 0..63, for 16 × 3 × 64 × 3 floats = 36 KB. Each slab row starts at a 256-byte-aligned address, which `wmma` requires. Read NCHW rows coalesced along `w`. Zero-fill out-of-range columns (the last tile reads up to column 257 of a 256-wide input), and mask those columns on store.
+- **MMA:** `nvcuda::wmma` with `m16n16k8`, tf32 inputs, fp32 accumulators.
+  - For tap (kh,kw) and channel step s: `A` is `matrix_a` col-major, `ptr = X_kw + 8s*192 + kh*64`, `ldm = 192`.
+  - `B` is `matrix_b` row-major, `ptr = Wt + tap*1024 + 8s*64 + ocblk*16`, `ldm = 64`.
+  - Work split: 4 pixel blocks × 4 channel blocks = 16 fragments over 8 warps, 2 per warp. Each warp runs 9 taps × 2 k-steps = 18 MMAs per fragment.
+- **Epilogue:** store accumulators to a 64×64 fp32 smem tile (aliasing the input slabs after a `__syncthreads`). Then each thread takes one pixel and 16 channels, computes `acc + bias[c]`, takes the min, reduces across the 4 threads sharing a pixel with `__shfl_xor_sync` (offsets 2 and 1), applies `tanhf` twice, and writes `out[n][0][oh][ow0+p]`. Writes are contiguous along `w`, and the epilogue is masked to `ow < 254`.
+- **Dynamic smem:** about 73 KB, so opt in with `cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...)`.
+
+### Python-side changes
+
+- `forward` does one `x.contiguous()` check (a no-op for the given NCHW input) and calls the fused op with `self.conv.weight` and `self.conv.bias`.
+- Remove the `channels_last` conversions, `F.conv2d`, and the separate `fused_min_bias_tanh2` call.
+- Keep `cpp_sources` and `cuda_sources` separated as the rules require.
+
+### Correctness
+
+Inputs are rounded to tf32 when staged in smem, which matches the original cuDNN TF32 path (`allow_tf32=True`). Accumulation is fp32, and the min/bias/tanh order matches the original. The output tolerance should match the existing version.
+
+### Expected result
+
+The conv (3.40 ms) and min kernel (1.53 ms) collapse into one kernel. Its arithmetic is about 1.2 ms at the 129 TF32 TFLOP/s peak. A hand-written `wmma` kernel should reach roughly half of peak, and its roughly 0.4 ms of memory traffic overlaps with compute. The copy (0.99 ms) and `convertTensor` (0.88 ms) disappear because the kernel reads NCHW input directly.
+
+Prediction: fused conv+min+bias+tanh2 kernel (replaces cutlass conv 3.40 ms + min_bias_tanh2 1.53 ms): 4.93 ms -> 2.4 ms; total 6.80 ms -> 2.4 ms; because the 1.04 GB fp32 intermediate is written and re-read (about 2 GB of DRAM traffic), and the NCHW→NHWC copy plus cuDNN layout conversion (1.9 ms) are eliminated by reading the original input directly.

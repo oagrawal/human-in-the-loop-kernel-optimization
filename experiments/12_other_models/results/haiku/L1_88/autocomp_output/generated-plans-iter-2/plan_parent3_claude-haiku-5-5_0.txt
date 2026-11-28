@@ -1,0 +1,48 @@
+## Plan: Inline CUDA C++ kernel, refined for streaming memory access
+
+**Current state.** The program already uses the inline-CUDA optimization. The GELU runs as a single custom `__global__` kernel built with `load_inline`, so there is no PyTorch op chain left to convert. The remaining gap is small: the kernel reaches 89% of DRAM peak, and the 537 MB of mandatory traffic sets the floor near 0.39 ms. I'll keep the same optimization and tune the inline kernel's memory path.
+
+**Diagnosis.**
+- The kernel is memory-bound. SM utilization is 30%, and the tanh math is not the bottleneck.
+- L2 hit rate is 62%, which is wasteful for a read-once, write-once stream. Input and output lines evict useful data and take L2 capacity.
+- Each thread issues one 16-byte load and then computes, so there are limited bytes in flight per thread.
+- The grid is sized from the element count (about 65k blocks) instead of being a persistent grid-stride grid sized to the SM count.
+
+**Changes to `gelu_cuda_source`.**
+
+1. **Streaming cache hints.** Replace the plain `in[i]` load with `__ldcs(&in[i])` and the store with `__stcs(&out[i], r)`. These mark the traffic as evict-first, so it stops displacing other L2 contents. This is the main lever for pushing DRAM utilization higher.
+
+2. **More memory-level parallelism per thread.** Unroll the float4 loop so each thread handles 4 float4 vectors (64 bytes). Issue all four `__ldcs` loads first, then compute the four GELUs and issue the four stores. This keeps more requests in flight and helps hide DRAM latency.
+
+3. **Persistent grid sized to the device.** Query `multiProcessorCount` from `at::cuda::getCurrentDeviceProperties()`, and launch about `SMs × 8` blocks of 256 threads (or a grid capped at the number needed). Each block grid-strides over the vectorized elements, with a stride of `gridDim.x * blockDim.x * 4`. The scalar tail kernel stays as is for unaligned or non-multiple-of-4 sizes.
+
+4. **Keep the rest unchanged.** Keep the float4 vectorization, the 16-byte alignment check, the tail handling, the input checks, and the `--use_fast_math` flag. The numerics are unchanged, so results stay within the same tolerance.
+
+**Sketch of the vector kernel body.**
+```cuda
+__global__ void gelu_fused_kernel(const float4* __restrict__ in,
+                                  float4* __restrict__ out, int64_t n4) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+         i < n4; i += stride * 4) {
+        float4 v[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) v[u] = __ldcs(&in[j]);
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) {
+                float4 r;
+                r.x = gelu_f(v[u].x); r.y = gelu_f(v[u].y);
+                r.z = gelu_f(v[u].z); r.w = gelu_f(v[u].w);
+                __stcs(&out[j], r);
+            }
+        }
+    }
+}
+```
+
+**Expected effect.** Evict-first hints and deeper memory-level parallelism should raise DRAM utilization from about 89% toward 93–95% of peak. That implies a kernel time of roughly 0.36–0.37 ms, down from 0.37–0.39 ms. The remaining headroom is only a few percent, because the floor is set by bandwidth. Measurement should confirm whether the extra ~0.06 ms between the 0.453 ms latency and the kernel time comes from host dispatch or allocation, which this kernel change does not address.

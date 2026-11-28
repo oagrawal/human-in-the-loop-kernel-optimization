@@ -1,0 +1,50 @@
+## Plan: Tile the batch so the intermediate conv output stays in L2 (optimization 7)
+
+**Inefficiency.** The shapes implied by the profile (152.2 GFLOP, 570 MB minimum DRAM traffic) are N=128, C_in=64, C_out=128, 3×3 kernel, 128×128 input. That makes the conv output `y` about 1.04 GB of fp32. The current code:
+
+- Writes all of `y` to DRAM in the cuDNN conv.
+- Reads all of `y` back from DRAM in `fused_bias_min_tanh_cl_kernel`, which runs at 85% of peak DRAM bandwidth for 1.65 ms.
+- Runs the whole-batch `x.contiguous(channels_last)` copy as a separate 537 MB read plus 537 MB write.
+
+The `y` round trip alone accounts for about 2 GB of DRAM traffic that the 570 MB minimum does not need. The A100 has a 40 MB L2, and one batch tile's `y` is far smaller than that, so tiling over the batch lets the fused kernel read `y` from L2.
+
+**Change 1: C++ wrapper writes into a caller-provided output.** Remove the internal `torch::empty` allocation so each tile writes directly into a slice of one preallocated `out`. The CUDA kernel itself is unchanged.
+
+```cpp
+void fused_bias_min_tanh_cl(torch::Tensor y, torch::Tensor bias, torch::Tensor out) {
+    // same CUDA_CHECKs as before, plus:
+    TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.scalar_type() == torch::kFloat32,
+                "out must be a contiguous CUDA float32 tensor");
+    TORCH_CHECK(out.numel() == (int64_t)N * H * W, "out has wrong size for this tile");
+    // launch exactly as before, using out.data_ptr<float>()
+}
+```
+
+The matching declaration in `cpp_src` becomes `void fused_bias_min_tanh_cl(torch::Tensor y, torch::Tensor bias, torch::Tensor out);`.
+
+**Change 2: tile the batch in `ModelNew.forward`.** Add a tile size of 2 images (about 8 MB of NHWC input and 16 MB of conv output per tile). Each tile runs the layout copy, the conv, and the fused reduction back to back, so the input and output tiles are still L2-resident when consumed.
+
+```python
+def __init__(...):
+    ...
+    self.tile_n = 2
+    self.bias = None  # set lazily or cached once
+
+def forward(self, x):
+    N, _, H, W = x.shape
+    out = torch.empty((N, 1, H, W), device=x.device, dtype=torch.float32)
+    bias = self.conv.bias.contiguous()
+    for n0 in range(0, N, self.tile_n):
+        n1 = min(n0 + self.tile_n, N)
+        xt = x[n0:n1].contiguous(memory_format=torch.channels_last)
+        yt = F.conv2d(xt, self.conv.weight, None)
+        yt = yt.contiguous(memory_format=torch.channels_last)
+        _fused_ext.fused_bias_min_tanh_cl(yt, bias, out[n0:n1])
+    return out
+```
+
+**Why it stays correct.** Convolution and the per-pixel min/tanh are independent across batch elements, so tiling over N does not change the math. The only numerical difference is that cuDNN may choose a different TF32 algorithm for the 2-image shape, which is within tolerance. `cudnn.benchmark` caches one selection per tile shape, so the shape must stay fixed; N=128 divides evenly by 2, and the `min` handles any remainder.
+
+**Trade-offs.** Launches go from 3 to 3·N/2 = 192 per forward, so host launch overhead becomes a risk. Tile sizes of 1, 2, and 4 should be measured, keeping the largest one whose working set still fits in L2. No fallback path is added; the tiled loop is the only forward path.
+
+Prediction: fused_bias_min_tanh_cl_kernel: 1.65 ms -> 0.65 ms; total 6.92 ms -> 5.7 ms; because the 1.04 GB conv output is written to and re-read from DRAM (the kernel is at 85% of peak DRAM bandwidth), and tiling keeps each 16 MB tile resident in the 40 MB L2.

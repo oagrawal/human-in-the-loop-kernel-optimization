@@ -1,0 +1,56 @@
+## Plan: Replace `F.conv2d` with a fused inline CUDA implicit-GEMM convolution (TF32 tensor cores) plus the bias/min/tanh epilogue
+
+### Diagnosis
+
+- **The convolution is 90% of GPU time (14.1 of 15.7 ms).** cuDNN runs `implicit_convolve_sgemm`, an FP32 SIMT kernel with no tensor-core use (tensor pipe 1%). Its achieved rate is about 152 GFLOP / 14.1 ms ≈ 10.8 TFLOP/s, against an FP32 peak of 18 TFLOP/s and a TF32 peak of 129 TFLOP/s.
+- **The intermediate is huge.** `F.conv2d` writes a `[128, 64, 254, 254]` FP32 tensor (about 2.1 GB), and the epilogue kernel reads it back. That round trip costs roughly 3 ms of DRAM traffic and is the reason the epilogue takes 1.61 ms.
+- **The conv output is never needed.** The model only keeps `min_c(conv + bias)`, so the 64-channel tensor can be reduced inside the convolution kernel before it ever reaches DRAM.
+
+### Chosen optimization
+
+Convert the PyTorch op `F.conv2d` into an inline CUDA kernel. The new kernel computes the 3×3 valid convolution as an implicit GEMM on TF32 tensor cores (WMMA), then applies bias, channel-min, and `tanh(tanh(·))` in its epilogue. It writes only the `[N,1,254,254]` result. The separate `fused_bias_min_tanh_kernel` is removed.
+
+### Problem mapping
+
+- Implicit GEMM: M = pixels (N·254·254), N = 64 output channels, K = C_in·9 = 144 (9 k-steps of 16, or 18 of 8).
+- Weights: `weight.view(64, 144)` is already contiguous with k = ci·9 + kh·3 + kw, so it can be staged directly.
+- Input: `x` is contiguous NCHW, so each input row segment is contiguous.
+
+### Kernel design
+
+**Grid and block.** One block per (n, oh, 64-pixel strip of ow). That gives 128 × 254 × 4 ≈ 130k blocks. Use 128 threads (4 warps). The last strip is partial (columns 192–253 are valid, 254–255 are masked). Use dynamic shared memory opted in via `cudaFuncSetAttribute`, since the tile needs more than 48 KB.
+
+**Shared memory.**
+1. **Weights** `s_w[64][144+pad]`, staged once per block as TF32-rounded floats (`wmma::__float_to_tf32`).
+2. **Input patch** `s_x[16][3][66]`, the rows oh..oh+2 and columns ow0..ow0+65 for all 16 channels, loaded with coalesced reads. Out-of-range columns (≥256) are zero-filled.
+3. **Im2col A tile** `s_a[64][144+pad]`, built from the patch: `s_a[p][ci·9+kh·3+kw] = s_x[ci][kh][p+kw]`. Row-major A matches `matrix_a` with pixels as rows.
+
+**Compute.** Each warp owns one 16-pixel m-tile and loops over all four 16-channel n-tiles. For each k-step it does `load_matrix_sync` for A (row-major, ldm = 148) and B (col-major, pointing at `s_w` with ldm = 148), then `mma_sync`. Accumulators are four `wmma::fragment<accumulator, 16,16,8, float>`. Store them to `s_acc[64 ch][64 px]` in shared memory.
+
+**Epilogue.** Each thread takes one pixel (64 pixels, 128 threads, so two threads per pixel split the channels and combine with a shuffle or a second smem pass). It computes `m = min_c(s_acc[c][p] + bias[c])` and writes `tanhf(tanhf(m))` to `out[n, 0, oh, ow]`, skipping ow ≥ 254. Because tanh is monotonic, min commutes with it, as in the original code.
+
+### Host side
+
+- Keep the `load_inline` pattern: declaration in `cpp_sources`, kernel in `cuda_sources`, `functions=["fused_conv_min_tanh_cuda"]`, `extra_cuda_cflags=["-O3"]`. WMMA TF32 needs sm_80+, which the A100 provides, and `#include <mma.h>`.
+- Signature: `torch::Tensor fused_conv_min_tanh_cuda(x, weight, bias)`.
+- Checks: CUDA, float32, 4D, `weight` is `[64,16,3,3]`, `bias.numel()==64`, `x` contiguous after `.contiguous()`.
+- Output: `torch::empty({N, 1, H-2, W-2}, x.options())`.
+- Launch on `at::cuda::getCurrentCUDAStream()`.
+
+### ModelNew changes
+
+- Keep `self.conv = nn.Conv2d(...)` so the parameters and state dict are unchanged.
+- `forward` becomes `return fused_conv.fused_conv_min_tanh_cuda(x, self.conv.weight, self.conv.bias)`.
+- Remove the separate `F.conv2d` call and the old epilogue kernel. This is the only change in scope.
+
+### Expected impact
+
+- The 2.1 GB intermediate and the 1.6 ms epilogue pass disappear. DRAM traffic drops to about the input read (≈0.54 GB, about 0.4 ms).
+- Tensor-core TF32 raises the conv ceiling from about 8.5 ms (FP32 peak) to about 1.2 ms (TF32 peak). Reaching 40–50% of TF32 peak would give a conv time of roughly 2.5–3 ms.
+- Projected total: about 3–4 ms, against 15.7 ms now.
+
+### Validation
+
+- TF32 products keep about 10 mantissa bits with FP32 accumulation. Output is bounded in [-0.77, 0.77], so the error should be around 1e-3. This is in line with PyTorch's default `torch.backends.cudnn.allow_tf32 = True` behavior for convolutions, so the precision class matches the reference.
+- Compare against the original `ModelNew` on random inputs with a tolerance around 1e-2 (atol and rtol). If a tighter tolerance is required, the plan does not change, but the correctness check must be tightened.
+- Check the partial last strip (ow 254–255 masked) and the first/last rows and columns, since those are the boundary cases.

@@ -1,0 +1,39 @@
+## Diagnosis
+
+The profile shows three serialized memory-bound stages around one compute-bound convolution:
+
+- **Input layout copy (`direct_copy`, 0.99 ms):** `x.contiguous(channels_last)` converts the 537 MB NCHW input to NHWC. It runs on the same stream as the conv, so it sits fully on the critical path before cuDNN can start.
+- **Convolution (`cutlass_tensorop_s1688fprop_*_tf32`, 3.85 ms):** tensor pipe is only ~59% busy and DRAM is ~51%, so there is spare memory bandwidth.
+- **Fused min kernel (1.61 ms):** reads the 2.1 GB conv output and is DRAM-bound at ~87%.
+
+The copy and the min kernel both need DRAM bandwidth, and the conv has headroom. Right now nothing overlaps, so the ~1 ms input copy adds directly to latency.
+
+## Selected optimization: #3, use multiple CUDA streams to overlap computation and data movement
+
+Keep the conv algorithm, the TF32 setting, and the min kernel unchanged. Only restructure the schedule so the input layout conversion for the next batch chunk runs on a side stream while the conv and min kernel run on the current stream.
+
+## Plan
+
+1. **Split the batch into chunks.** Use `CHUNKS = 4`, so each chunk is 32 images. Chunk shape is fixed, so cuDNN benchmark caches one algorithm per chunk shape after warm-up.
+
+2. **Create a side stream once.** In `ModelNew.__init__` or lazily in `forward`, create `self.side = torch.cuda.Stream()`. Each call begins with `self.side.wait_stream(torch.cuda.current_stream())` so the side stream sees the input.
+
+3. **Stage inputs on the side stream.** Write a helper that, inside `with torch.cuda.stream(self.side):`, slices `x[i*cs:(i+1)*cs]`, calls `.contiguous(memory_format=torch.channels_last)`, and records a CUDA event on the side stream. Pre-stage chunk 0 before the loop.
+
+4. **Pipeline the loop.** For chunk `i` on the main stream:
+   - Issue staging for chunk `i+1` on the side stream.
+   - Call `cur.wait_event(ev_i)` so the main stream waits only for chunk `i`'s conversion.
+   - Run `F.conv2d(xi, weight)` with `weight` converted to channels_last once per forward.
+   - Run `permute(0,2,3,1)` (already contiguous, no copy) and then the existing fused kernel.
+
+5. **Write into a preallocated output.** Allocate `out = torch.empty(N,1,H_out,W_out)` once. Change the C++ wrapper to accept `out` as a third argument, `fused_min_bias_tanh2_nhwc_cuda(y, bias, out)`, and pass the contiguous slice `out[i*cs:(i+1)*cs]`. The kernel body is unchanged. This avoids a `torch.cat` and keeps the output in one allocation.
+
+6. **Guard the caching allocator.** Any tensor allocated on the side stream and consumed on the main stream must call `xi.record_stream(cur)` so its memory is not reused early.
+
+7. **Keep semantics.** Results are identical because each chunk computes the same per-image conv and per-pixel min. Only scheduling changes. Keep the `C % 4` and `C/4 <= MAX_C4` checks in the wrapper.
+
+## Expected effect
+
+The 0.99 ms copy is now hidden behind the conv for chunks 1 through 3. Only chunk 0's copy (~0.25 ms) stays exposed. The two DRAM-heavy streams share bandwidth, so some slowdown of the conv is expected, but the conv has spare DRAM headroom. The fused min kernel is unchanged, and the 2.1 GB conv-output round trip remains for a later phase.
+
+Prediction: direct_copy (input NCHW→channels_last): 0.99 ms -> 0.25 ms (exposed first chunk only); total 7.29 ms -> 6.4 ms; because the input layout conversion was serialized in front of the convolution on a single stream instead of overlapping with the compute-bound conv.

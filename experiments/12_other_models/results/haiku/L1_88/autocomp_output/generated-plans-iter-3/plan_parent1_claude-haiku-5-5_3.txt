@@ -1,0 +1,67 @@
+## Diagnosis
+
+- **Memory-bound and near the ceiling.** The kernel moves 537 MB (268 MB read, 268 MB written) in 0.39-0.40 ms, an effective rate of about 1.35-1.38 TB/s against a 1381 GB/s peak. Only a few percent of headroom remains.
+- **Vectorization is already done.** The kernel uses `float4` (16-byte) accesses, the widest natural load, and the tail kernel never launches because `numel % 4 == 0`.
+- **Compute is not the limit.** SM utilization is 29%, the tensor pipe is idle, and there are no spills at 29 registers.
+- **The likely remaining inefficiency is memory-level parallelism.** Each thread runs a serial loop of `load → tanhf math → store`, with one 16-byte load in flight per thread at a time. Occupancy is 93%, but the per-thread dependency chain limits how many requests the memory system sees at once. The 62% L2 hit rate on a 268 MB streaming input is also a sign of inefficient streaming traffic, but it does not change the DRAM byte count.
+
+## Optimization chosen: #7, pipeline loads ahead of compute (software batching of independent loads)
+
+Process two `float4` chunks per iteration. Issue both 16-byte loads before any math so that each thread keeps two independent memory requests in flight. Keep the existing float4 layout, the same `gelu_f` math, and the same launch structure. Two chunks per thread should stay within about 32 registers, so occupancy is preserved.
+
+### Changes
+
+1. **Add a per-vector helper** that applies `gelu_f` to the four components of a `float4`:
+   ```cuda
+   __device__ __forceinline__ float4 gelu4(float4 v) {
+       float4 r;
+       r.x = gelu_f(v.x); r.y = gelu_f(v.y);
+       r.z = gelu_f(v.z); r.w = gelu_f(v.w);
+       return r;
+   }
+   ```
+
+2. **Rewrite `gelu_fwd_kernel` to iterate over pairs of `float4` chunks.** Each thread index `p` covers chunks `2p` and `2p+1`. Both loads are issued before either result is stored:
+   ```cuda
+   __global__ void gelu_fwd_kernel(const float4* __restrict__ in,
+                                   float4* __restrict__ out,
+                                   int64_t n4) {
+       const int64_t npairs = n4 >> 1;
+       const int64_t gstride = (int64_t)gridDim.x * blockDim.x;
+       int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+       for (; p < npairs; p += gstride) {
+           float4 a = in[2 * p];       // both loads in flight
+           float4 b = in[2 * p + 1];
+           out[2 * p]     = gelu4(a);
+           out[2 * p + 1] = gelu4(b);
+       }
+       if ((n4 & 1) && blockIdx.x == 0 && threadIdx.x == 0) {
+           out[n4 - 1] = gelu4(in[n4 - 1]);   // odd leftover chunk
+       }
+   }
+   ```
+
+3. **Update the host launch.** Size the grid from pairs instead of single chunks, and keep the 4096-block cap:
+   ```cpp
+   if (n4 > 0) {
+       int64_t npairs = n4 >> 1;
+       int64_t blocks = (npairs + threads - 1) / threads;
+       if (blocks < 1) blocks = 1;
+       if (blocks > 4096) blocks = 4096;
+       gelu_fwd_kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+           reinterpret_cast<const float4*>(x.data_ptr<float>()),
+           reinterpret_cast<float4*>(out.data_ptr<float>()),
+           n4);
+   }
+   ```
+   The scalar tail kernel, `ModelNew`, and the `load_inline` setup stay unchanged.
+
+### Validation
+- Compare against `torch.nn.functional.gelu(x, approximate='tanh')` with `atol=1e-6`.
+- Check the register count with `ptxas -v` or Nsight Compute. It should stay near 32, with no spills.
+- Confirm that DRAM throughput stays at or above the current 87%.
+
+### Expected effect
+The change only adds memory-level parallelism. It does not reduce bytes moved, so the gain is small. The kernel already runs near the bandwidth ceiling, and the speed-of-light bound of 0.39 ms leaves little room.
+
+Prediction: gelu_fwd_kernel: 0.39 ms -> 0.38 ms; total 0.40 ms -> 0.39 ms; because each thread previously kept only one 16-byte load in flight, which left DRAM request-queue depth underused, and paired loads raise the in-flight bytes per SM so the kernel approaches the 1381 GB/s ceiling.

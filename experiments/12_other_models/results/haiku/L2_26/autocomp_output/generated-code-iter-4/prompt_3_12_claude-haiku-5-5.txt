@@ -1,0 +1,292 @@
+You write custom CUDA operators to replace the pytorch operators in the given architecture to get speedups.
+
+You have complete freedom to choose the set of operators you want to replace. You may make the decision to replace some operators with custom CUDA operators and leave others unchanged. You may replace multiple operators with custom implementations, consider operator fusion opportunities (combining multiple operators into a single kernel, for example, combining matmul+relu), or algorithmic changes (such as online softmax). You are only limited by your imagination.
+
+Here's an example to show you the syntax of inline embedding custom CUDA operators in PyTorch:
+
+Example:
+
+Input architecture:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, a, b):
+        return a + b
+
+
+def get_inputs():
+    # randomly generate input tensors based on the model architecture
+    a = torch.randn(1, 128).cuda()
+    b = torch.randn(1, 128).cuda()
+    return [a, b]
+
+
+def get_init_inputs():
+    # randomly generate tensors required for initialization based on the model architecture
+    return []
+
+
+Optimized with CUDA operators:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Define the custom CUDA kernel for element-wise addition
+elementwise_add_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void elementwise_add_kernel(const float* a, const float* b, float* out, int size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b) {
+    auto size = a.numel();
+    auto out = torch::zeros_like(a);
+
+    const int block_size = 256;
+    const int num_blocks = (size + block_size - 1) / block_size;
+
+    elementwise_add_kernel<<<num_blocks, block_size>>>(a.data_ptr<float>(), b.data_ptr<float>(), out.data_ptr<float>(), size);
+
+    return out;
+}
+"""
+
+elementwise_add_cpp_source = (
+    "torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b);"
+)
+
+# Compile the inline CUDA code for element-wise addition
+elementwise_add = load_inline(
+    name="elementwise_add",
+    cpp_sources=elementwise_add_cpp_source,
+    cuda_sources=elementwise_add_source,
+    functions=["elementwise_add_cuda"],
+    verbose=True,
+    extra_cflags=[""],
+    extra_ldflags=[""],
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.elementwise_add = elementwise_add
+
+    def forward(self, a, b):
+        return self.elementwise_add.elementwise_add_cuda(a, b)
+
+
+Note: The kernels should be optimized for FP32 (32-bit floating point) precision.
+
+
+The original code is as follows:
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# Fused epilogue with folded layout conversion:
+#   conv : NDHWC (channels_last_3d) physical layout, read coalesced over channels
+#   add  : NCDHW, read coalesced over spatial
+#   out  : NCDHW, written coalesced over spatial
+#   t = conv + bias[c] + add ; out = t * hardswish(t) = t^2 * clamp(t+3,0,6) / 6
+# A 32(channel) x 32(spatial) shared-memory tile transposes the conv tile.
+cuda_src = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+
+#define TILE 32
+
+__device__ __forceinline__ float epi_act(float c, float b, float a) {
+    float t = (c + b) + a;
+    float r = fminf(fmaxf(t + 3.0f, 0.0f), 6.0f);
+    return t * t * r * (1.0f / 6.0f);
+}
+
+// grid = (S/32, C/32, N), block = (32, 8)
+__global__ void __launch_bounds__(256)
+epi_transpose_kernel(const float* __restrict__ conv,   // NDHWC: [n][s][c]
+                     const float* __restrict__ add,    // NCDHW: [n][c][s]
+                     const float* __restrict__ bias,   // [C]
+                     float* __restrict__ out,          // NCDHW: [n][c][s]
+                     int64_t S, int64_t C) {
+    __shared__ float tile[TILE][TILE + 1];
+
+    const int tx = threadIdx.x;   // 0..31
+    const int ty = threadIdx.y;   // 0..7
+    const int64_t n  = blockIdx.z;
+    const int64_t c0 = (int64_t)blockIdx.y * TILE;
+    const int64_t s0 = (int64_t)blockIdx.x * TILE;
+
+    // Load phase: channel is the fast dimension of the NDHWC conv tensor -> coalesced.
+    const float* cbase = conv + n * S * C;
+    #pragma unroll
+    for (int k = 0; k < TILE / 8; ++k) {
+        int s_l = ty + 8 * k;
+        tile[s_l][tx] = cbase[(s0 + s_l) * C + c0 + tx];
+    }
+    __syncthreads();
+
+    // Store phase: spatial is the fast dimension of NCDHW -> coalesced for add read and out write.
+    const float* abase = add + n * C * S;
+    float* obase = out + n * C * S;
+    #pragma unroll
+    for (int k = 0; k < TILE / 8; ++k) {
+        int c_l = ty + 8 * k;
+        int64_t c = c0 + c_l;
+        int64_t idx = c * S + s0 + tx;
+        float cv = tile[tx][c_l];           // transposed read, conflict-free with padding
+        obase[idx] = epi_act(cv, bias[c], abase[idx]);
+    }
+}
+
+torch::Tensor fused_epilogue_cl(torch::Tensor conv, torch::Tensor add, torch::Tensor bias) {
+    TORCH_CHECK(conv.is_cuda() && add.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(conv.scalar_type() == torch::kFloat32 && add.scalar_type() == torch::kFloat32 &&
+                bias.scalar_type() == torch::kFloat32, "float32 inputs required");
+    TORCH_CHECK(conv.dim() == 5, "expected 5D NCDHW-shaped tensor");
+    TORCH_CHECK(conv.sizes() == add.sizes(), "shape mismatch");
+    TORCH_CHECK(conv.is_contiguous(at::MemoryFormat::ChannelsLast3d),
+                "conv output must be channels_last_3d contiguous");
+    TORCH_CHECK(add.is_contiguous(), "add must be contiguous (NCDHW)");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+
+    const int64_t N = conv.size(0);
+    const int64_t C = conv.size(1);
+    const int64_t S = conv.size(2) * conv.size(3) * conv.size(4);
+    TORCH_CHECK(bias.numel() == C, "bias must have C elements");
+    TORCH_CHECK(S % TILE == 0, "S = D*H*W must be a multiple of 32");
+    TORCH_CHECK(C % TILE == 0, "C must be a multiple of 32");
+
+    auto out = torch::empty(add.sizes(), add.options());   // contiguous NCDHW
+
+    dim3 grid((unsigned)(S / TILE), (unsigned)(C / TILE), (unsigned)N);
+    dim3 block(TILE, 8);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+
+    epi_transpose_kernel<<<grid, block, 0, stream>>>(
+        conv.data_ptr<float>(), add.data_ptr<float>(), bias.data_ptr<float>(),
+        out.data_ptr<float>(), S, C);
+
+    return out;
+}
+"""
+
+cpp_src = "torch::Tensor fused_epilogue_cl(torch::Tensor conv, torch::Tensor add, torch::Tensor bias);"
+
+fused_ext = load_inline(
+    name="fused_epilogue_cl_ext",
+    cpp_sources=cpp_src,
+    cuda_sources=cuda_src,
+    functions=["fused_epilogue_cl"],
+    extra_cuda_cflags=["-O3", "--use_fast_math"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    ConvTranspose3d (no bias) with channels-last output, followed by a fused
+    (conv + bias + add) -> x * hardswish(x) epilogue that also performs the
+    NDHWC -> NCDHW layout conversion in shared memory.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        self.conv_transpose = nn.ConvTranspose3d(in_channels, out_channels, kernel_size,
+                                                 stride=stride, padding=padding,
+                                                 output_padding=output_padding,
+                                                 bias=False)
+        self.conv_bias = nn.Parameter(torch.empty(out_channels))
+        bound = 1.0 / ((out_channels * kernel_size ** 3) ** 0.5)
+        nn.init.uniform_(self.conv_bias, -bound, bound)
+
+    def forward(self, x, add_input):
+        # NHWC input so cuDNN produces an NHWC (channels_last_3d) output directly.
+        x = x.contiguous(memory_format=torch.channels_last_3d)
+        y = self.conv_transpose(x)
+        # No-op when cuDNN already returned channels_last_3d; keeps the kernel's layout contract.
+        y = y.contiguous(memory_format=torch.channels_last_3d)
+        return fused_ext.fused_epilogue_cl(y, add_input.contiguous(), self.conv_bias.contiguous())
+
+
+batch_size = 128
+in_channels = 32
+out_channels = 64
+D, H, W = 16, 16, 16
+kernel_size = 3
+stride = 2
+padding = 1
+output_padding = 1
+bias_shape = (out_channels, 1, 1, 1, 1)
+
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, D, H, W),
+            torch.rand(batch_size, out_channels, D * stride, H * stride, W * stride)]
+
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape]
+
+```
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Let's optimize the original code based on the following plan:
+## Plan: Pipeline the batch across CUDA streams (optimization 7, multiple CUDA streams)
+
+### What the profile shows
+
+- **The epilogue kernel is already at its memory limit.** `epi_transpose_kernel` runs at 89% of DRAM peak with 96% occupancy. It moves about 3.2 GB (read conv, read add, write out), so its 2.27 ms is close to what this data layout allows. Tuning the kernel further gives little.
+- **The dgrad convolution underuses the GPU.** `sm80_xmma_dgrad_implicit_gemm...` has 12% occupancy, 227 registers per thread, and 23% tensor pipe utilization. It is latency-limited, not bandwidth-limited.
+- **The two kernels run back to back on one stream.** The memory-bound epilogue waits for the whole conv to finish, and the conv never overlaps with the epilogue. The GPU is busy 5.13 ms in total, but the two kernels together would fit in less time if they ran concurrently.
+
+Because the epilogue saturates DRAM and the conv saturates neither DRAM nor the tensor cores, overlapping them is the only lever here that does not change the math or the memory traffic.
+
+### Change
+
+1. **Split the batch into G = 4 chunks (32 samples each).** Conv input, conv output, and add input are all contiguous along N, so each chunk is a contiguous slice (`x[n0:n1]`, `add[n0:n1]`, and `out[n0:n1]` remain channels_last_3d or NCDHW contiguous). The kernel itself needs no indexing changes.
+
+2. **Create 4 side streams in `ModelNew.__init__`** with `torch.cuda.Stream()`. Create them once, not per forward call.
+
+3. **Change the C++ wrapper to take a preallocated output.** Replace `torch::empty` inside `fused_epilogue_cl` with an `out` argument, so the main stream can allocate the full output once and each chunk writes into `out[n0:n1]`. Keep the existing checks and the `<<<grid, block, 0, stream>>>` launch; the launch already uses the current stream, so it follows whichever `torch.cuda.stream` context is active.
+
+4. **Forward pass with stream overlap:**
+   - On the main stream: `x = x.contiguous(channels_last_3d)`, allocate `out`, and record an event after the producers are ready.
+   - For each chunk i on side stream `s_i`: `s_i.wait_event(ready)`, run `conv_transpose(x[n0:n1])`, `.contiguous(channels_last_3d)`, then `fused_ext.fused_epilogue_cl(y, add[n0:n1], bias, out[n0:n1])` inside `with torch.cuda.stream(s_i):`.
+   - On the main stream: wait for all side-stream events before returning `out`.
+
+   Chunk i's epilogue can start as soon as its own conv finishes, while chunk i+1's conv is still running. The conv and epilogue share the GPU, so the low-occupancy dgrad and the DRAM-bound epilogue overlap.
+
+5. **Keep the conv weight and bias shared.** All streams read the same weight and bias tensors, which is safe because they are read-only.
+
+Expected behavior: the summed kernel time stays roughly the same (about 4.3 ms of kernel work, since the epilogue's bytes are unchanged), but the wall-clock time drops because the conv's idle SM capacity is filled by the epilogue. The gain is bounded by DRAM contention, so this is a moderate improvement, not a full overlap.
+
+### Risks to check
+
+- cuDNN may pick a different dgrad algorithm for a 32-sample batch than for 128. Verify the chunk size with the profiler; if the per-chunk conv is much slower, try G = 2.
+- Each stream's cuDNN workspace adds memory, but this is bounded by the 40 GB card.
+- Do not add a fallback path to the original single-stream code.
+
+Prediction: epi_transpose_kernel: 2.27 ms -> 2.27 ms (unchanged per kernel, now overlapped with the dgrad conv); total 5.13 ms -> 4.3 ms; because the serialized single-stream schedule leaves the 12%-occupancy dgrad conv and the DRAM-bound epilogue running one after the other instead of concurrently.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Wrap the generated code with ```python at the beginning and ``` at the end.
+Optimized code:

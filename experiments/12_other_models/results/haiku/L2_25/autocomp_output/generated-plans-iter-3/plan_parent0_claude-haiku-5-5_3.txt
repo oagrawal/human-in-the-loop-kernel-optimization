@@ -1,0 +1,99 @@
+## Diagnosis
+
+The 19.2 ms kernel is FP32 FMA-issue-bound, and it performs about 2.25x more multiplies than necessary.
+
+- **Arithmetic volume:** Direct 3x3 convolution uses 9 FMAs per output per input channel. Over 16 input channels and 64 output channels, that is 152 GFLOP. At the 18 TFLOP/s FP32 peak, this alone costs about 8.5 ms, so the kernel is already at roughly 44% of the FP32 ceiling.
+- **Load pressure:** Each (k, c) step issues 8 `LDS.64` for the input window and 9 `__ldg` weight loads for 36 FMAs. The LSU and issue slots are shared with the FMAs, so the ratio limits throughput.
+- **Occupancy:** The 74 KB halo per block limits residency to 3 blocks per SM (24 warps, 25% achieved occupancy).
+
+## Proposed optimization: Winograd F(2×2, 3×3) transform-domain convolution
+
+Winograd F(2×2, 3×3) computes a 2×2 output patch from a 4×4 input patch with 16 multiplies instead of 36. Each output channel's min and tanh epilogue is unchanged, so the result is mathematically identical up to rounding. The FP32 error of F(2,3) is around 1e-6 relative, which is well within tolerance for a double tanh.
+
+Arithmetic after the change:
+- 127×127 Winograd tiles per image × 128 images × 64 k × 16 c × 16 transform points ≈ 3.4e10 FMAs, or 67.7 GFLOP, plus about 4 GFLOP of transforms.
+- At the same ~44% efficiency this gives about 9 ms, versus 19.2 ms now.
+
+Because 254 = 2 × 127, the tiles cover the valid output exactly. The 4×4 input patch of the last tile ends at row 255, so no halo overrun occurs.
+
+### Design
+
+1. **Weight pre-transform (tiny kernel, once per forward):** Compute U[k][c] = G·g·Gᵀ for all 64×16 filters. This is 1024 small matrix products.
+2. **Fused main kernel:** Each block covers a 16×16 output region (8×8 = 64 Winograd tiles) of one image, using 256 threads.
+   - Stage the 18×18×16 input halo in shared memory (20.7 KB).
+   - Input transform: each thread transforms 4 of the 1024 (c, tile) pairs into V[c][e][tile], stored in shared memory (64 KB). The layout is conflict-free across tiles.
+   - Thread mapping: thread = (tile t, k-group g), with 64 tiles × 4 groups. Each group handles 4 slabs of 4 output channels.
+   - Register blocking: for each slab, a thread keeps 4 k × 16 e accumulators (64 registers). For each c it loads V[c][·][t] (16 values, reused across 4 k) and U[k][c][·] as a warp-uniform broadcast from L1/L2.
+   - Ratio: about 20 loads per 64 FMAs, versus 1 load per FMA for the current loop.
+3. **Output transform and min:** For each (k, tile), Aᵀ·m·A gives a 2×2 patch. Each thread keeps a running minimum over its k values for the 4 pixels. A shared-memory reduction over the 4 groups then gives the per-pixel min over all 64 channels.
+4. **Epilogue:** Apply tanh(tanh(·)) and store with bounds guards.
+
+Shared memory is about 86 KB per block, so two blocks fit per SM. Occupancy stays near today's level, but the FMA count drops by 2.25x.
+
+### Core device helpers
+
+```cuda
+// F(2x2,3x3) transforms (Lavin & Gray). Correlation form matches nn.Conv2d.
+__device__ __forceinline__ void winograd_input_4x4(const float d[4][4], float V[4][4]) {
+    // V = Bᵀ d B, with Bᵀ rows: [1,0,-1,0],[0,1,1,0],[0,-1,1,0],[0,1,0,-1]
+    float t[4][4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {          // columns
+        t[0][j] = d[0][j] - d[2][j];
+        t[1][j] = d[1][j] + d[2][j];
+        t[2][j] = d[2][j] - d[1][j];
+        t[3][j] = d[1][j] - d[3][j];
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {          // rows, apply B on the right
+        V[i][0] = t[i][0] - t[i][2];
+        V[i][1] = t[i][1] + t[i][2];
+        V[i][2] = t[i][2] - t[i][1];
+        V[i][3] = t[i][1] - t[i][3];
+    }
+}
+
+__device__ __forceinline__ void winograd_output_4x4(const float m[4][4], float Y[2][2]) {
+    // Y = Aᵀ m A, with Aᵀ = [[1,1,1,0],[0,1,-1,-1]]
+    float t[2][4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        t[0][j] = m[0][j] + m[1][j] + m[2][j];
+        t[1][j] = m[1][j] - m[2][j] - m[3][j];
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        Y[i][0] = t[i][0] + t[i][1] + t[i][2];
+        Y[i][1] = t[i][1] - t[i][2] - t[i][3];
+    }
+}
+
+// U = G g Gᵀ, with G = [[1,0,0],[.5,.5,.5],[.5,-.5,.5],[0,0,1]]
+__device__ __forceinline__ void winograd_weight_3x3(const float g[3][3], float U[4][4]) {
+    float t[4][3];
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        t[0][j] = g[0][j];
+        t[1][j] = 0.5f * (g[0][j] + g[1][j] + g[2][j]);
+        t[2][j] = 0.5f * (g[0][j] - g[1][j] + g[2][j]);
+        t[3][j] = g[2][j];
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        U[i][0] = t[i][0];
+        U[i][1] = 0.5f * (t[i][0] + t[i][1] + t[i][2]);
+        U[i][2] = 0.5f * (t[i][0] - t[i][1] + t[i][2]);
+        U[i][3] = t[i][2];
+    }
+}
+```
+
+The main kernel follows the stages above: halo staging, V computation into shared memory, the register-blocked (4 k × 16 e) channel reduction, the per-tile min reduction, and the tanh epilogue. The weight-transform kernel runs once per forward and adds only a few microseconds of launch overhead.
+
+### Risks
+
+- The Winograd transform adds about 4 GFLOP of adds and multiplies, and some of these are memory-bound. If the V-stage write-back to shared memory is slow, the gain shrinks.
+- If the kernel's register use goes above roughly 128 per thread, occupancy drops and the gain shrinks. Checking `ptxas -v` for spills is required.
+- This phase does not use tensor cores. Mapping the 16 transform-point GEMMs onto `mma` instructions is a separate, later phase.
+
+Prediction: fused_conv_min_tanh_kernel: 19.23 ms -> 9.0 ms; total 19.24 ms -> 9.0 ms; because direct 3x3 convolution spends 36 FP32 FMAs per 2x2 output patch per channel pair, 2.25x the Winograd minimum, and the kernel runs at about 44% of the 18 TFLOP/s FP32 peak

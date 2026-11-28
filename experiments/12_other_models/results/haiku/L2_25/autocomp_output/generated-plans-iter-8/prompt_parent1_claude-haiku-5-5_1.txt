@@ -1,0 +1,199 @@
+
+The original unoptimized code was:
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Enable TF32 tensor-core convolutions and let cuDNN autotune the algorithm for the real shape.
+# Autotuning runs on the first forward call (warmup).
+torch.backends.cudnn.allow_tf32 = True
+torch.backends.cudnn.benchmark = True
+
+# Fused kernel on channels_last (NHWC) input:
+#   out[n,0,p] = tanh(tanh(min_c(y[n,p,c] + bias[c])))
+# Each block owns PIX consecutive flat pixels. The block cooperatively loads the
+# contiguous PIX*C floats of y into padded shared memory with coalesced float4 loads,
+# stages bias in shared memory, then one thread per pixel reduces its row from smem.
+fused_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+#define FMIN_PIX 64
+#define FMIN_THREADS 256
+
+__global__ void min_bias_tanh2_tiled_kernel(const float* __restrict__ y,
+                                            const float* __restrict__ bias,
+                                            float* __restrict__ out,
+                                            int C, int total) {
+    extern __shared__ __align__(16) float smem[];
+    const int PAD_C = C + 4;
+    float* tile = smem;                       // FMIN_PIX * PAD_C floats
+    float* sb = smem + FMIN_PIX * PAD_C;      // C floats (bias)
+
+    const int p0 = blockIdx.x * FMIN_PIX;
+    const int valid = min(FMIN_PIX, total - p0);
+    const int C4 = C >> 2;
+
+    // Stage bias once into shared memory.
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        sb[c] = bias[c];
+    }
+
+    // Coalesced cooperative load of the contiguous block of valid*C floats.
+    const float4* src4 = reinterpret_cast<const float4*>(y + (size_t)p0 * C);
+    const int nvec = valid * C4;
+    for (int i = threadIdx.x; i < nvec; i += blockDim.x) {
+        int lp = i / C4;
+        int ch = i - lp * C4;
+        float4 v = src4[i];
+        *reinterpret_cast<float4*>(tile + lp * PAD_C + ch * 4) = v;
+    }
+    __syncthreads();
+
+    // One thread per pixel: min over channels of (y + bias), then double tanh.
+    if (threadIdx.x < valid) {
+        const float* row = tile + threadIdx.x * PAD_C;
+        float m = INFINITY;
+        for (int c = 0; c < C; c += 4) {
+            float4 v = *reinterpret_cast<const float4*>(row + c);
+            float4 b = *reinterpret_cast<const float4*>(sb + c);
+            m = fminf(m, fminf(fminf(v.x + b.x, v.y + b.y),
+                               fminf(v.z + b.z, v.w + b.w)));
+        }
+        out[p0 + threadIdx.x] = tanhf(tanhf(m));
+    }
+}
+
+torch::Tensor fused_min_bias_tanh2_cuda(torch::Tensor y, torch::Tensor bias) {
+    TORCH_CHECK(y.is_cuda(), "fused_min_bias_tanh2: y must be a CUDA tensor");
+    TORCH_CHECK(bias.is_cuda(), "fused_min_bias_tanh2: bias must be a CUDA tensor");
+    TORCH_CHECK(y.scalar_type() == torch::kFloat32, "fused_min_bias_tanh2: y must be float32");
+    TORCH_CHECK(bias.scalar_type() == torch::kFloat32, "fused_min_bias_tanh2: bias must be float32");
+    TORCH_CHECK(y.dim() == 4, "fused_min_bias_tanh2: y must be 4D [N,C,H,W]");
+    TORCH_CHECK(y.is_contiguous(at::MemoryFormat::ChannelsLast),
+                "fused_min_bias_tanh2: y must be channels_last (NHWC) contiguous");
+    TORCH_CHECK(bias.is_contiguous(), "fused_min_bias_tanh2: bias must be contiguous");
+
+    int64_t N = y.size(0);
+    int64_t C = y.size(1);
+    int64_t H = y.size(2);
+    int64_t W = y.size(3);
+    TORCH_CHECK(C % 4 == 0, "fused_min_bias_tanh2: C must be divisible by 4");
+    TORCH_CHECK(bias.numel() == C, "fused_min_bias_tanh2: bias size must match channels");
+
+    int64_t HW = H * W;
+    int64_t total = N * HW;
+
+    auto out = torch::empty({N, 1, H, W}, y.options());
+    if (total == 0) return out;
+
+    const int grid = (int)((total + FMIN_PIX - 1) / FMIN_PIX);
+    const size_t smem_bytes = (size_t)(FMIN_PIX * (C + 4) + C) * sizeof(float);
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    min_bias_tanh2_tiled_kernel<<<grid, FMIN_THREADS, smem_bytes, stream>>>(
+        y.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        (int)C, (int)total);
+
+    return out;
+}
+"""
+
+fused_cpp_source = (
+    "torch::Tensor fused_min_bias_tanh2_cuda(torch::Tensor y, torch::Tensor bias);"
+)
+
+fused_ops = load_inline(
+    name="fused_min_bias_tanh2_tiled",
+    cpp_sources=fused_cpp_source,
+    cuda_sources=fused_source,
+    functions=["fused_min_bias_tanh2_cuda"],
+    verbose=False,
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution (TF32 tensor cores, channels_last, cuDNN autotuned) followed by a
+    fused channel-wise min with bias add and double tanh, using a shared-memory
+    tiled reduction with coalesced loads.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        self.fused = fused_ops
+
+    def forward(self, x):
+        x = x.contiguous(memory_format=torch.channels_last)
+        w = self.conv.weight.contiguous(memory_format=torch.channels_last)
+        # Bias-free conv; bias is applied inside the fused min kernel.
+        y = F.conv2d(x, w, None)
+        y = y.contiguous(memory_format=torch.channels_last)  # no-op if already NHWC
+        bias = self.conv.bias.contiguous()
+        return self.fused.fused_min_bias_tanh2_cuda(y, bias)
+
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width).cuda()]
+
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]
+
+The latency of this code was 7.26 ms (12.2x T_SOL).
+Profile of this code (torch.profiler, GPU time per forward call, total 6.82 ms):
+GPU kernels: void cutlass__5x_cudnn::Kernel<cutlass_tensorop_s1688fprop_optimized_tf32_128x128_16x4_nhwc_align4>(cutlass... 3.40 ms (50%); min_bias_tanh2_tiled_kernel(float const*, float const*, float*, int, int) 1.55 ms (23%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kern... 0.99 ms (14%); void cudnn::engines_precompiled::convertTensor_kernel<float, float, float, (cudnnKernelDataType_t)2>(float,... 0.88 ms (13%)
+PyTorch operators (self GPU time): aten::cudnn_convolution 4.28 ms (63%); aten::copy_ 0.99 ms (14%)
+Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):
+void cutlass__5x_cudnn::Kernel<cutlass_tensorop_s1688fprop_optimized_tf32_128x128_16x4_...: 3.36 ms, DRAM 51% of peak, SM 59%, occupancy 12%, tensor pipe 59%, L1 hit 33%, L2 hit 89%, 244 registers/thread
+min_bias_tanh2_tiled_kernel(const float *, const float *, float *, int, int): 1.55 ms, DRAM 90% of peak, SM 22%, occupancy 69%, tensor pipe 0%, L1 hit 1%, L2 hit 26%, 33 registers/thread
+void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::direct_copy_ker...: 0.96 ms, DRAM 71% of peak, SM 33%, occupancy 93%, tensor pipe 3%, L1 hit 60%, L2 hit 76%, 16 registers/thread
+void cudnn::convertTensor_kernel<float, float, float, 2>(T3, const T1 *, T3, T2 *, unsi...: 0.87 ms, DRAM 80% of peak, SM 14%, occupancy 95%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 16 registers/thread
+
+Hardware facts (measured on this run's GPU): NVIDIA A100-PCIE-40GB, DRAM bandwidth 1381 GB/s, dense matmul rates FP32 18 / TF32 129 / FP16 256 TFLOP/s.
+This problem: 152.2 GFLOP of matmul/convolution work and 570 MB that must cross DRAM at least once, so no kernel can be faster than T_SOL = 0.60 ms (speed of light; the problem is compute-bound at that limit). Latencies above are also given as multiples of T_SOL: aim at the largest gap.
+Please carefully review the program to identify any inefficiencies. 
+Speedup can be increased by using the following optimizations:
+<optimizations>: 
+1. Use compilation flags like -O3 and --use_fast_math when compiling CUDA code
+2. Use pointers to global memory rather than copying to shared memory
+3. Avoid bank conflicts in shared memory
+4. Minimize number of synchronization points
+5. Use L2 persisting cache window to keep frequently reused tensors resident in L2
+6. Maximize occupancy without excessive register usage
+7. Choose optimal block sizes (typically multiples of 32 threads)
+8. Loop unrolling (#pragma unroll)
+9. Use Tensor Cores (e.g. wmma APIs) for mixed precision acceleration (FP16, TF32, INT8)
+10. Arrange data access patterns to maximize memory bandwidth and minimize latency through techniques like shared memory usage, coalesced global memory access, and memory padding
+11. Merge low-level operations
+12. Use built-in CUDA primitive functions
+13. Call torch:: functions from C++ rather than from Python
+14. Use ATen at:: functions rather than PyTorch functions
+15. Any other optimizations that you think are relevant
+
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Come up with a plan to apply exactly one of the <optimizations> to address the inefficiencies of the above code and reduce its execution time. The plan should be specific to this code and explain how to change it.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Limit the scope of the plan to the selected optimization.
+
+End the plan with exactly one line of the form `Prediction: <the kernel or op that gets faster>: <X> ms -> <Y> ms; total <A> ms -> <B> ms; because <the bottleneck this removes>`, using the profile and hardware facts above for the numbers.
+Remember that this is phase 8 out of 8 optimization phases.

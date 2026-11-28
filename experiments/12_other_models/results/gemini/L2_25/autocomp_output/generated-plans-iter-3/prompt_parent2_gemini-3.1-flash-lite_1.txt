@@ -1,0 +1,162 @@
+
+The original unoptimized code was:
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# CUDA source code for fusing min, tanh, and tanh
+# This kernel performs a reduction over the channel dimension (dim=1)
+# and applies tanh twice to the minimum value, avoiding multiple passes over memory.
+cuda_source = """
+#include <torch/extension.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cmath>
+#include <limits>
+#include <algorithm>
+
+__global__ void min_tanh_tanh_kernel(const float* __restrict__ input, float* __restrict__ output, int N, int C, int H, int W) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_elements = N * H * W;
+    if (idx >= total_elements) return;
+
+    // Convert 1D thread index to (n, h, w)
+    // NCHW layout: index = n * (C * H * W) + c * (H * W) + h * W + w
+    int n = idx / (H * W);
+    int hw = idx % (H * W);
+    int h = hw / W;
+    int w = hw % W;
+
+    float min_val = std::numeric_limits<float>::max();
+    int C_stride = H * W;
+    int N_stride = C * H * W;
+    
+    // Calculate the base index for the (n, 0, h, w) coordinate
+    int base_idx = n * N_stride + h * W + w;
+
+    // Reduce over the channel dimension (dim=1)
+    // Coalesced access: threads with consecutive indices access consecutive spatial locations
+    #pragma unroll
+    for (int c = 0; c < C; ++c) {
+        float val = input[base_idx + c * C_stride];
+        if (val < min_val) {
+            min_val = val;
+        }
+    }
+    
+    // Apply tanh twice
+    float t = tanhf(min_val);
+    output[idx] = tanhf(t);
+}
+
+torch::Tensor min_tanh_tanh_cuda(torch::Tensor input) {
+    int N = input.size(0);
+    int C = input.size(1);
+    int H = input.size(2);
+    int W = input.size(3);
+    
+    // Output shape is (N, 1, H, W)
+    auto output = torch::empty({N, 1, H, W}, input.options());
+    
+    int total_elements = N * H * W;
+    int threads = 256;
+    int blocks = (total_elements + threads - 1) / threads;
+    
+    min_tanh_tanh_kernel<<<blocks, threads>>>(input.data_ptr<float>(), output.data_ptr<float>(), N, C, H, W);
+    
+    return output;
+}
+"""
+
+cpp_source = "torch::Tensor min_tanh_tanh_cuda(torch::Tensor input);"
+
+# Compile the custom CUDA kernel using load_inline
+custom_ops = load_inline(
+    name='custom_ops',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    functions=['min_tanh_tanh_cuda'],
+    extra_cuda_cflags=['-O3'],
+    verbose=False,
+)
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, then fuses the minimum reduction operation 
+    and two Tanh activations into a single optimized CUDA kernel to minimize DRAM traffic.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        # 1. Perform convolution (compute-bound)
+        x = self.conv(x)
+        
+        # 2. Call the fused custom CUDA kernel for min(dim=1) + tanh + tanh
+        # This reduces three passes over the output tensor to a single pass
+        x = custom_ops.min_tanh_tanh_cuda(x)
+        return x
+
+# Input helpers
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    # Return inputs on GPU
+    return [torch.rand(batch_size, in_channels, height, width).cuda()]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]
+
+The latency of this code was 20.6 ms (34.6x T_SOL).
+Profile of this code (torch.profiler, GPU time per forward call, total 31.28 ms):
+GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 25.30 ms (81%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 4.34 ms (14%); min_tanh_tanh_kernel(float const*, float*, int, int, int, int) 1.63 ms (5%)
+PyTorch operators (self GPU time): aten::cudnn_convolution 25.30 ms (81%); aten::add_ 4.34 ms (14%)
+Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):
+void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, 0, 0, 1>(int, in...: 13.85 ms, DRAM 15% of peak, SM 80%, occupancy 37%, tensor pipe 1%, L1 hit 77%, L2 hit 91%, 80 registers/thread
+void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 3.10 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread
+min_tanh_tanh_kernel(const float *, float *, int, int, int, int): 1.61 ms, DRAM 87% of peak, SM 12%, occupancy 98%, tensor pipe 0%, L1 hit 10%, L2 hit 32%, 24 registers/thread
+
+Hardware facts (measured on this run's GPU): NVIDIA A100-PCIE-40GB, DRAM bandwidth 1381 GB/s, dense matmul rates FP32 18 / TF32 129 / FP16 256 TFLOP/s.
+This problem: 152.2 GFLOP of matmul/convolution work and 570 MB that must cross DRAM at least once, so no kernel can be faster than T_SOL = 0.60 ms (speed of light; the problem is compute-bound at that limit). Latencies above are also given as multiples of T_SOL: aim at the largest gap.
+Please carefully review the program to identify any inefficiencies. 
+Speedup can be increased by using the following optimizations:
+<optimizations>: 
+1. Use compilation flags like -O3 and --use_fast_math when compiling CUDA code
+2. Minimize global memory accesses
+3. Cache redundantly computed data in shared memory
+4. Coalesce global memory accesses
+5. Avoid bank conflicts in shared memory
+6. Minimize divergent branches within warps
+7. Fuse kernels when possible to reduce kernel launch overhead
+8. Use multiple CUDA streams to overlap computation and data movement
+9. overlap host-to-device transfers with the CUDA-Graph replay
+10. Maximize occupancy without excessive register usage
+11. Use PyTorch's tensor core APIs (torch.eval_backends.cuda.matmul.allow_tf32, torch.eval_backends.cudnn.allow_tf32, torch.amp) to enable Tensor Cores
+12. Leverage fused operations in cuDNN (e.g. convolution + bias + ReLU)
+13. Overlap computation and data transfer using CUDA streams and asynchronous copies
+14. Use pinned (page-locked) host memory for faster host-device transfers
+15. Prune unneeded weights for sparse computation
+16. Use Tensor core GEMMs for GEMM-like operations
+17. Arrange data access patterns to maximize memory bandwidth and minimize latency through techniques like shared memory usage, coalesced global memory access, and memory padding
+18. Memory Coalescing: optimize CUDA kernel performance by ensuring threads in the same warp access contiguous memory locations
+19. Use dedicated CUDA streams
+20. Profile the code and capture CUDA graphs in the __init__ function
+21. Simplify operations where possible
+
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Come up with a plan to apply exactly one of the <optimizations> to address the inefficiencies of the above code and reduce its execution time. The plan should be specific to this code and explain how to change it.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Limit the scope of the plan to the selected optimization.
+
+End the plan with exactly one line of the form `Prediction: <the kernel or op that gets faster>: <X> ms -> <Y> ms; total <A> ms -> <B> ms; because <the bottleneck this removes>`, using the profile and hardware facts above for the numbers.
+Remember that this is phase 3 out of 8 optimization phases.

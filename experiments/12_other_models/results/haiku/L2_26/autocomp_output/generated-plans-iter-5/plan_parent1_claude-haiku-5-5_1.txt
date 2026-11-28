@@ -1,0 +1,23 @@
+## Plan: fuse the conv-output epilogue into the transposed-conv kernel (optimization 19)
+
+**Bottleneck.** The epilogue kernel is already at 88% of DRAM peak, so its own traffic is near the hardware limit. Its traffic is about 3.2 GB (read the NDHWC conv output, read `add`, write `out`), which takes about 2.3 ms at 1381 GB/s. Making that kernel faster is not possible. The waste is the intermediate: cuDNN dgrad writes the full 1.07 GB NDHWC conv output to DRAM, and the epilogue reads it back. That round trip costs about 2.1 GB, roughly 1.5 ms. The fix is to never materialize the conv output.
+
+**Change.** Replace `self.conv_transpose(x)` plus `fused_ext.*` with one custom kernel that computes the transposed convolution, adds bias and `add`, applies `t * hardswish(t)`, and writes NCDHW directly. Keep `nn.ConvTranspose3d(bias=False)` only as the weight holder, so the parameter and its shape (Cin, Cout, 3, 3, 3) and the state dict stay the same.
+
+1. **Parity decomposition.** With stride 2, padding 1, and kernel 3, each output coordinate `o` along a dimension receives a fixed set of taps:
+   - Even `o`: one tap, `kd=1`, input index `o/2`.
+   - Odd `o`: two taps, `kd=0` at `(o+1)/2` and `kd=2` at `(o-1)/2`.
+   
+   Split the 32³ output into 8 parity classes. Each class is a dense implicit GEMM with a fixed tap list (1 to 8 taps) times 32 input channels. Skip taps whose input index falls outside [0, 15], which matters at `o=31`.
+
+2. **Tensor-core main loop.** Each block takes one parity class, a chunk of output positions, and all 64 output channels. It accumulates with TF32 `wmma` (m16n16k8) over K = taps × 32. A and B tiles load from `x` (NDHWC, channels contiguous) and a weight repack `[tap][Cin][Cout]`. The repack is a small per-forward reshape of the 27×32×64 weight. This keeps the same TF32 numerics cuDNN uses today.
+
+3. **Epilogue in shared memory.** Stage the accumulator tile in shared memory, then do the transpose-to-NCDHW step already in `epi_tiled_transpose_vec_kernel`. Add bias, read `add` with float4 loads, apply `t*t*clamp(t+3,0,6)/6`, and write `out` with float4 stores. Coalescing is preserved, and the conv intermediate is never written to global memory.
+
+4. **Input layout.** Stage `x` through shared memory from NCDHW as well, so the `x.contiguous(channels_last_3d)` copy (`aten::copy_`, 0.19 ms) can be removed. This is an incidental benefit within the same pass.
+
+5. **No fallback.** Remove the cuDNN call path entirely. The kernel is the only path, and it must be correct for all shapes in this problem (N=128, C=64, D=H=W=16 input, stride 2).
+
+**Expected effect.** Traffic drops to about x (0.27 GB) + add (1.07 GB) + out (1.07 GB), roughly 2.4 GB, or about 1.8 ms at peak DRAM. The 58 GFLOP of TF32 work overlaps with that traffic. The risk is that a hand-written WMMA kernel does not match cuDNN's tensor-core efficiency, which is 23% tensor pipe today. Tile sizes, double buffering, and the parity-class scheduling will need tuning to reach that target.
+
+Prediction: fused transposed-conv + epilogue kernel (replaces sm80 dgrad 2.42 ms + epi_tiled_transpose_vec 2.32 ms): 4.74 ms -> 2.4 ms; total 5.10 ms -> 2.7 ms; because the 2.1 GB DRAM round trip of the materialized NDHWC conv output between the conv and the epilogue is eliminated.

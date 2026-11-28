@@ -1,0 +1,32 @@
+## Plan: Fuse the transposed conv and epilogue into one pass (optimization 17)
+
+**Selected optimization:** 17, restructure to reduce passes over global memory.
+
+### Diagnosis
+
+- The output is 128×64×32³ fp32, about 1.07 GB per tensor.
+- The cuDNN dgrad writes the NDHWC conv output (1.07 GB write). The epilogue then reads it back (1.07 GB read), reads `add` (1.07 GB), and writes `out` (1.07 GB).
+- The 1.07 GB write plus 1.07 GB read of the intermediate is avoidable DRAM traffic, about 2.1 GB of roughly 3.2 GB on the epilogue path.
+- The epilogue already runs at 89% of DRAM peak, so tuning it alone cannot help. The only lever is to stop materializing the intermediate.
+- The input `x.contiguous(channels_last_3d)` adds a copy pass (`copy_` 0.20 ms plus `convertTensor` 0.12 ms) that exists only to satisfy cuDNN's layout.
+
+### Change
+
+Replace `F.conv_transpose3d` plus `fused_nhwc_epi_cuda` with one custom kernel, `fused_convT_epi_kernel`. It computes the transposed conv in registers, applies `t = conv + bias + add; out = t·hardswish(t)`, and writes NCDHW directly. The input is read in its native NCDHW layout, so the channels-last copy disappears.
+
+1. **Parity decomposition.** For stride 2, padding 1, kernel 3, output_padding 1, output index `o` along a dimension receives input `i = (o + 1 - k)/2` for the kernel taps `k ∈ {0,1,2}` where `o+1-k` is even and `0 ≤ i < 16`.
+   - Even `o` gets one tap (`k=1`, `i=o/2`).
+   - Odd `o` gets two taps (`k=0` and `k=2`).
+   - So the output splits into 8 parity classes, each a small dense GEMM with K = taps × C_in, where taps ∈ {1, 2, 4, 8}. Total work is unchanged at about 58 GFLOP.
+
+2. **Tiling.** Each block handles one output row `(n, od, oh)` across 32 `ow` values and all 64 output channels. The even-`ow` and odd-`ow` halves are processed as two M=16 sub-tiles, each with its own tap set. Stage the needed input slab (2×2 input rows × 16 positions × 32 channels, about 8 KB) and the reordered per-tap weights `[ci][co]` in shared memory.
+
+3. **Tensor cores.** Use WMMA with TF32 (`m16n16k8`) to match the TF32 precision cuDNN already uses in the dgrad kernel. This keeps numerical differences within tolerance. Loop over taps and over `ci` in chunks of 8.
+
+4. **Register-level epilogue.** Store accumulators to a shared-memory tile `[32][64+pad]` with `store_matrix_sync`. Each thread then takes `(co, ow)` pairs, with `ow` contiguous so both the `add` read and the `out` write are coalesced NCDHW accesses. Apply bias and hardswish-mul here.
+
+5. **Host side.** `ModelNew.forward` calls the single extension function with `x` (contiguous NCDHW), the weight, `add_input`, and bias. The output is allocated as contiguous NCDHW. The reordering of the weight into tap-major layout is a small one-time 221 KB operation per forward.
+
+Expected DRAM traffic falls to about 2.4 GB (x read, add read, out write), roughly 1.7 ms at roofline. With tensor-core compute overlapped, the fused kernel should land near 2.4 ms.
+
+Prediction: fused_convT_epi_kernel (replaces dgrad + epilogue): 4.78 ms -> 2.4 ms; total 5.15 ms -> 2.4 ms; because the 1.07 GB NDHWC intermediate is written and re-read (about 2.1 GB of avoidable DRAM traffic) and the input channels-last copy pass is eliminated.

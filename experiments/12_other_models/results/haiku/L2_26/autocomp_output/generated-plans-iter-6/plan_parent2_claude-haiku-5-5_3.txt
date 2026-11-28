@@ -1,0 +1,28 @@
+## Plan: Fuse the transposed convolution and epilogue into one pass (optimization 13)
+
+### Bottleneck
+
+The profile has two large kernels that run back to back:
+
+- **`sm80_xmma_dgrad...` (2.42 ms)** writes the full conv output in NDHWC. That is about 1.07 GB written to DRAM.
+- **`epi_tiled_transpose_vec_kernel` (2.32 ms)** reads that 1.07 GB intermediate back, reads `add` (1.07 GB), and writes `out` (1.07 GB).
+
+The epilogue is already at 88% of DRAM peak, so tuning its loads or stores will not help much. Its traffic is close to the floor for the current structure. The real waste is the intermediate round trip: about 2.1 GB of conv output written and then read again, which costs roughly 1.5 ms of DRAM time. The `aten::copy_` (0.19 ms) that converts `x` to channels-last and the `convertTensor_kernel` (0.12 ms) exist only to support the NDHWC intermediate.
+
+### Change
+
+Replace the cuDNN dgrad plus the separate epilogue with one custom kernel that computes the transposed conv, applies bias, add, and hardswish-multiply in registers, and writes NCDHW directly.
+
+1. **Tiling.** Each CTA handles one batch index `n` and one 8×8×8 output tile. Grid = 128 × 64 = 8192 CTAs. For each tile, load the matching input region (4×4×4 plus a one-voxel halo, all 32 input channels) from NCDHW `x` into shared memory as `[voxel][channel]`. This removes the need for the channels-last copy.
+
+2. **Parity decomposition.** For stride 2 and kernel 3, each output voxel's contributing taps depend only on its parity in D, H, and W. Split the output tile into 8 parity classes. Each class is a dense GEMM: for each valid tap, `[64 outputs × 32 Cin] × [32 Cin × 64 Cout]`, accumulated over taps. No zero-multiplications are performed.
+
+3. **Tensor cores.** Use `nvcuda::wmma` with TF32 inputs and FP32 accumulation, which matches cuDNN's default TF32 path, so numerical differences stay within tolerance. Reorder the ConvTranspose3d weight once per forward into per-tap `[Cin][Cout]` tiles. The weight is only 32×64×27 floats, so the cost is negligible.
+
+4. **Epilogue in the accumulator path.** For each output element `(c, o)`, compute `t = acc + bias[c] + add[n,c,o]`, then `out = t * clamp(t+3, 0, 6) / 6`. Stage the 64-channel × 64-voxel result in shared memory, then write NCDHW with float4 stores along W so each warp writes full 128-byte segments.
+
+5. **Remove the old path.** Delete the `contiguous(channels_last_3d)` call, the `conv_transpose` call, and the old epilogue launch. `ModelNew.forward` becomes a single call to the new extension function. Keep the bias as a `Parameter` and pass it in.
+
+The intended DRAM traffic is about 2.4 GB: `x` (0.27 GB, with halo reuse in cache), `add` (1.07 GB), and `out` (1.07 GB). The DRAM floor for that is about 1.7 ms. The main risk is whether the wmma tile loop reaches a useful fraction of the 129 TF/s TF32 peak. The arithmetic is about 38 GFLOP, which is well under 0.5 ms at peak, so there is headroom.
+
+Prediction: epi_tiled_transpose_vec_kernel + sm80_xmma dgrad (2.32 ms + 2.42 ms = 4.74 ms) -> fused transposed-conv+epilogue kernel ~2.6 ms; total 5.10 ms -> ~2.9 ms; because the 1.07 GB NDHWC conv intermediate is written by dgrad and re-read by the epilogue, and the x layout copy and convertTensor pass (0.31 ms) are eliminated.

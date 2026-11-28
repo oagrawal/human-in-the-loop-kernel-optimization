@@ -1,0 +1,54 @@
+## Plan: Pipeline the cuDNN dgrad with the fused epilogue across batch chunks (Optimization 17)
+
+**Bottleneck.** The two kernels that dominate the profile are limited by different resources, but they run back to back on one stream:
+
+- `sm80_xmma_dgrad_...` (4.78 ms): tensor-pipe bound at 23%, with 227 registers/thread and 12% occupancy. Its DRAM use is 63%.
+- `nhwc_to_nchw_epi_v4_kernel` (2.33 ms): DRAM-bound at 89% of peak. It reads the 1.07 GB NDHWC conv output and the 1.07 GB `add` tensor, and writes 1.07 GB of output. That is about 3.2 GB at 1381 GB/s, which matches the measured time, so the kernel is already at its roofline.
+
+Because the epilogue waits for the whole conv to finish, the DRAM-bound epilogue never overlaps the compute-bound conv. The GPU is therefore idle on the resource each kernel doesn't use.
+
+**Change.** Split the batch dimension N=128 into 4 chunks of 32 samples. Each chunk is independent: the conv is per-sample, and a batch slice of a channels-last tensor stays contiguous. Run the conv for chunk i+1 on a side CUDA stream while the epilogue for chunk i runs on the main stream. The 227-register conv blocks leave register-file room for the 256-thread epilogue blocks (about 20 registers each), so the two kernels can co-reside on an SM.
+
+1. **Kernel wrapper.** Accept a preallocated NCDHW output and launch over `conv.size(0)` samples. The kernel already uses `blockIdx.z` as the sample index, so passing chunk-offset pointers needs no kernel changes. Chunk byte offsets are multiples of 16, so the float4 alignment checks still pass.
+
+```cpp
+torch::Tensor fused_nhwc_epi_v4_cuda(torch::Tensor conv, torch::Tensor add,
+                                     torch::Tensor bias, torch::Tensor out) {
+    // same checks as before; out is a preallocated contiguous NCDHW slice
+    const int64_t Nc = conv.size(0);
+    dim3 grid((unsigned)((S + 31) / 32), (unsigned)((C + 31) / 32), (unsigned)Nc);
+    // launch on current stream as before
+    return out;
+}
+```
+
+2. **Python forward.** Create one side stream in `__init__`. For each chunk, run the conv on the side stream, record an event, and make the main stream wait on that event before launching the epilogue on the chunk's slice. Call `record_stream` on each conv output so the caching allocator doesn't reuse memory still in flight.
+
+```python
+def forward(self, x, add_input):
+    x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+    add_c = add_input.contiguous()
+    bias = self.conv_transpose.bias.contiguous()
+    out = torch.empty(add_c.shape, device=add_c.device, dtype=torch.float32)
+    main = torch.cuda.current_stream()
+    self.side.wait_stream(main)              # x_cl was produced on main
+    chunks = 4; cs = x_cl.size(0) // chunks
+    for i in range(chunks):
+        sl = slice(i * cs, (i + 1) * cs)
+        with torch.cuda.stream(self.side):
+            conv = F.conv_transpose3d(x_cl[sl], self.conv_transpose.weight, None,
+                                      self.conv_transpose.stride, self.conv_transpose.padding,
+                                      self.conv_transpose.output_padding)
+            conv = conv.contiguous(memory_format=torch.channels_last_3d)
+            ev = torch.cuda.Event(); ev.record(self.side)
+        conv.record_stream(main)
+        main.wait_event(ev)
+        fused_ext.fused_nhwc_epi_v4_cuda(conv, add_c[sl], bias, out[sl])
+    return out
+```
+
+The fused kernel's math, its float4 vectorization, and its shared-memory transpose are unchanged. The output is still a contiguous NCDHW tensor with the same values, so the change is semantically equivalent. cuDNN benchmark mode autotunes the per-chunk shape during warmup.
+
+**Expected effect.** The conv gets no faster. The epilogue still moves the same bytes, but about half of its 2.33 ms now runs under the conv's idle tensor and SM capacity, so its exposed time drops to roughly 1.2 ms. Because DRAM is shared, the gain is capped by the epilogue's bandwidth demand, and smaller per-chunk conv batches may pick a slightly slower algorithm.
+
+Prediction: nhwc_to_nchw_epi_v4_kernel: 2.33 ms -> 1.2 ms (exposed time, overlapped with dgrad on a side stream); total 7.35 ms -> 6.2 ms; because the DRAM-bound epilogue was serialized behind the tensor-bound dgrad, leaving both resources idle in turn.

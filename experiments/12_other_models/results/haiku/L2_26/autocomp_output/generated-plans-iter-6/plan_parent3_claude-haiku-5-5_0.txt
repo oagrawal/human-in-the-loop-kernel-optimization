@@ -1,0 +1,31 @@
+## Plan: fuse the transposed convolution and epilogue into one tensor-core kernel (optimization 8)
+
+### Diagnosis
+
+- **The epilogue is already at the DRAM limit.** `nhwc_to_nchw_epi_kernel` runs at 86% of peak DRAM bandwidth. It reads the 1.07 GB conv output and the 1.07 GB `add` tensor, then writes the 1.07 GB result. That is about 3.2 GB, or roughly 2.3 ms at 1381 GB/s. Its 2.4-2.6 ms is close to that floor, so tuning the transpose cannot close the gap.
+- **The waste is the round trip.** cuDNN writes the full conv output to DRAM, and the epilogue reads it back. That costs about 2.1 GB of avoidable traffic, roughly 1.5 ms.
+- **The dgrad kernel uses the tensor cores poorly.** The TF32 cuDNN kernel reaches only 23% tensor-pipe utilization, 12% occupancy, and 227 registers per thread. The 58 GFLOP of work needs about 0.45 ms at TF32 peak.
+
+The fix is to compute the transposed convolution as a tensor-core implicit GEMM and apply bias, add, and hardswish-style math in registers and shared memory before the single write to NCDHW. The conv intermediate then never touches DRAM.
+
+### Changes
+
+1. **Parity decomposition.** For stride 2, kernel 3, padding 1, and output_padding 1, each output coordinate `o` in each dimension has a fixed parity. Even `od` uses only `kd=1`, so `id = od/2` (1 tap). Odd `od` uses `kd=0` with `id=(od+1)/2` and `kd=2` with `id=(od-1)/2` (2 taps). Split the output into 8 parity phases, each a dense GEMM with K = C_in × {1, 2, 4, or 8} taps. Out-of-range `id` values contribute zero.
+
+2. **One CUDA kernel using wmma TF32 fragments.** Each block takes a tile of 128 output spatial positions for one parity phase and all 64 output channels.
+   - Stage the needed input slab of `x` (NCDHW, spatial-contiguous) in shared memory as `[ci][spatial]`. Load A fragments with `wmma::matrix_a` from that layout, with `col_major` ordering.
+   - Pre-pack the weight per phase into `[phase][tap][ci][co]` in `forward`. The weight is about 221 KB, so repacking each call is negligible.
+   - Accumulate in FP32 `wmma` accumulators (`m16n16k8`, TF32 inputs). This matches cuDNN's default TF32 conv path, so numerical error stays within tolerance.
+
+3. **Register-level epilogue.** Store the accumulator fragments to shared memory as `[channel][spatial]`, which reuses the transpose trick from the current epilogue. Then each thread handles coalesced spatial runs:
+   - read `add[n,c,o]` coalesced along spatial,
+   - compute `t = acc + bias[c] + add`,
+   - write `out = t*t*clamp(t+3,0,6)/6` to the NCDHW output.
+
+4. **Host side.** Add a single C++ launcher through `load_inline` that takes contiguous `x`, packed weight, `bias`, and `add`, then returns the NCDHW output. In `ModelNew.forward`, remove the `channels_last_3d` conversions, the `F.conv_transpose3d` call, and the old epilogue. Keep one custom path only, with no fallback to cuDNN. Compile with `-arch=sm_80 -O3`.
+
+5. **Verification.** Compare against the PyTorch reference with a TF32-appropriate tolerance (about 1e-3 relative). Check that `forward` takes the same inputs and returns the same shape.
+
+Scope: this plan does not add cp.async, double buffering, or CUDA graphs. Those belong to later phases.
+
+Prediction: conv dgrad + nhwc_to_nchw_epi_kernel: 5.45 ms -> ~2.3 ms; total 5.87 ms -> ~2.7 ms; because the 1.07 GB conv intermediate is written and re-read through DRAM and the epilogue runs as a separate bandwidth-bound pass.

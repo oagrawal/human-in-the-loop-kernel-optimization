@@ -1,0 +1,42 @@
+## Diagnosis
+
+The profile splits the time into two kernels that are each doing a different kind of bad work:
+
+- **cuDNN dgrad (transposed conv), 2.85 ms:** It runs at 12% occupancy with 227 registers per thread and only 23% tensor-pipe utilization. Its output is the 1 GiB NDHWC intermediate `conv`.
+- **`epi_transpose_v4_kernel`, 2.28 ms:** It is already at 89% of DRAM peak. It reads `conv` (1 GiB) and `add` (1 GiB) and writes `out` (1 GiB), which is about 3.2 GB of traffic at 1381 GB/s, or roughly 2.3 ms. Making this kernel faster alone is not possible.
+
+The epilogue cannot get faster by itself. The real waste is the materialized conv intermediate: cuDNN writes 1 GiB and the epilogue reads it back. Removing that round trip, and computing the convolution on tensor cores inside the same kernel that applies the epilogue, brings DRAM traffic down to the 2.1 GB minimum (`x` + `add` + `out`), which matches the 1.60 ms T_SOL.
+
+## Optimization applied: #11, convert the convolution to a Tensor Core GEMM (epilogue fused into its output stage)
+
+**1. Sub-pixel (phase) decomposition, exact for k=3, s=2, p=1, output_padding=1.**
+For output index `o = 2j + p` (with `p ∈ {0,1}` per spatial dim, `j ∈ [0,16)`), the contributing input index is `i = j + t` with kernel tap `k = p + 1 - 2t`, where `t ∈ {0,1}`. Valid only if `0 ≤ k ≤ 2` and `0 ≤ i < 16`.
+- Even output (`p=0`): one tap (`t=0`, `k=1`).
+- Odd output (`p=1`): two taps (`t=0`, `k=2` and `t=1`, `k=0`).
+- Per dimension this gives 1 or 2 taps. Over the 8 phases the total is 27 taps, the same MAC count as the original transposed conv. Taps per phase are `2^(number of odd dims)`.
+
+**2. Weight repack (Python, once per forward, from `self.conv_transpose.weight`, which is kept as the parameter).**
+Pack `W[ci][co][kd][kh][kw]` into a contiguous `Wp[phase-tap-entry][co][ci]` float buffer. Store per-phase offsets and tap descriptors (`kd,kh,kw`, `td,th,tw`) in a small `__constant__` table.
+
+**3. New kernel `fused_convT_epi_kernel` (tensor cores via `nvcuda::wmma`, TF32).**
+- **Grid/block:** grid `(16 jh, 16 jd, N)`, block = 128 threads (4 warps). Each block handles one input row `(n, jd, jh)` and produces all 8 phases, i.e. the output rows `(2jd+pd, 2jh+ph)` for `pd, ph ∈ {0,1}`, each 32 voxels wide.
+- **GEMM shape per (phase, tap):** `D[64 co × 16 jw] += Wp[tap][co][ci] × X[ci][jw+tw]`. Warp `w` owns the 16-channel M-tile `w`, so there is one `m16n16k8` accumulator per warp, and K runs over `Cin=32` in 4 steps.
+- **B operand:** the input halo `X[2 jd-rows][2 jh-rows][17 jw][32 ci]` (about 17 KB) is staged once into shared memory with zero fill for out-of-range `i`. Each B fragment is `load_matrix_sync(col_major, ldm=32)` with base offset `((td*2+th)*17 + tw)*32`, which is conflict-free because `ci` is the contiguous dimension. Convert fragments with `__float_to_tf32`.
+- **A operand:** load `Wp` directly from global/L2 (221 KB total, L2-resident) with `row_major, ldm=32`.
+- **Staging:** write each phase's accumulator into a 32 KB shared tile `Y[64 co][4 rows][32 w]`. Each phase lands at `w = 2*jw + pw`, so use a small per-warp temp to scatter the 16×16 result into interleaved positions.
+
+**4. Epilogue, inside the same kernel.**
+After all 8 phases, each thread walks `Y` with coalesced float4 accesses. For each output `(n, c, od, oh, ow)`, read `add` in NCDHW (contiguous in `ow`), compute `t = acc + bias[c] + add`, write `out = t * hardswish(t)` in NCDHW with float4 stores. The `epi_act` math and the `(1/6)` scaling are unchanged. This removes the separate transpose kernel and the NDHWC-to-NCDHW smem transpose.
+
+**5. `ModelNew.forward`.**
+- Keep `x.contiguous(memory_format=torch.channels_last_3d)`, since the kernel reads `x` as `[n][d][h][w][ci]`.
+- Remove the `conv_transpose` call and the `y.contiguous` call. Pass the packed weight, `add_input.contiguous()`, and `conv_bias` to `fused_ext.fused_convT_epi`.
+- Keep `load_inline` with `cpp_sources` for the declaration and `cuda_sources` for the kernel, and keep `-O3 --use_fast_math`.
+- Use `sm_80` wmma. TF32 matches the precision cuDNN was already using (`allow_tf32` for conv), so the numerical tolerance is unchanged.
+- Remove the old epilogue kernel and the cuDNN dgrad path entirely, with no fallback.
+
+**What stays out of scope for this phase:** the input layout copy (`aten::copy_`, 0.23 ms) remains, and the cuDNN `convertTensor` kernel (0.13 ms) disappears together with cuDNN dgrad.
+
+**Expected result:** The fused kernel moves about 2.1 GB of DRAM traffic and performs 58 GFLOP of TF32 MMA work (0.45 ms at peak, so memory-bound). Its target is roughly 2.0 ms, against 5.13 ms for the two kernels it replaces.
+
+Prediction: conv dgrad + epi_transpose_v4_kernel (2.85 + 2.28 ms) -> fused TF32 wmma convT+epilogue kernel (2.0 ms): 5.13 ms -> 2.0 ms; total 5.55 ms -> 2.25 ms; because the 1 GiB NDHWC conv intermediate is written by cuDNN and re-read by the epilogue (about 2 GiB of extra DRAM traffic), and the cuDNN dgrad kernel runs at 12% occupancy with only 23% tensor-pipe utilization.

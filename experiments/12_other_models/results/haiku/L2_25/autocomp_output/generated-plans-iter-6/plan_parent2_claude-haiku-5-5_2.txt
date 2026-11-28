@@ -1,0 +1,48 @@
+## Plan: Minimize data movement (optimization 13)
+
+### Inefficiency
+
+The profile shows about 1.9 ms of layout-conversion traffic that does no useful arithmetic:
+
+- **`aten::copy_` / `direct_copy_kernel`, 0.99 ms (14%).** `x.contiguous(memory_format=torch.channels_last)` rewrites the 537 MB NCHW input into NHWC on every call. That is roughly 1.07 GB of DRAM traffic (read plus write) for a pure layout change.
+- **`cudnn::convertTensor_kernel`, 0.87 ms (12%).** This is cuDNN-side layout conversion, which the NHWC forcing makes necessary.
+
+The rest of the pipeline is already near its memory limit. `min_bias_tanh2_nhwc_kernel` runs at 85% of DRAM peak, which is expected because it streams the 1.58 GB conv output once. The conv kernel is bounded by writing that output, so it is not the target of this phase.
+
+### Change
+
+Stop forcing channels_last anywhere. Run the convolution in the default NCHW layout that the input already has, and rewrite the fused min kernel to read NCHW directly. With NCHW, consecutive threads (consecutive pixels `p`) read consecutive addresses for each channel, so the reads remain fully coalesced without the `float4` vectorization.
+
+1. **`forward`:** remove the `channels_last` calls on `x`, `w`, and `y`. Keep the plain `F.conv2d(x, self.conv.weight, None)`, which returns a contiguous NCHW tensor.
+2. **Kernel:** replace `min_bias_tanh2_nhwc_kernel` with an NCHW version:
+
+```cpp
+__global__ void min_bias_tanh2_nchw_kernel(const float* __restrict__ y,
+                                           const float* __restrict__ bias,
+                                           float* __restrict__ out,
+                                           int C, int HW, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int n = idx / HW;
+    int p = idx - n * HW;
+    const float* base = y + (size_t)n * C * HW + p;   // channel c at base[c*HW]
+    float m = INFINITY;
+    #pragma unroll 8
+    for (int c = 0; c < C; ++c)
+        m = fminf(m, base[(size_t)c * HW] + __ldg(bias + c));
+    out[idx] = tanhf(tanhf(m));
+}
+```
+
+3. **C++ wrapper:** drop the `is_contiguous(ChannelsLast)` and `C % 4` checks. Keep the dtype, CUDA, and bias-size checks, and require `y.is_contiguous()` (NCHW). The output is still `[N,1,H,W]`.
+4. **Settings:** keep `allow_tf32 = True` and `cudnn.benchmark = True`. Autotuning now runs on the NCHW shape during warmup.
+
+The arithmetic is unchanged, so the result is numerically identical up to the same fp32 ordering.
+
+### Expected effect and risks
+
+- The 0.99 ms input copy disappears entirely, and the NHWC `convertTensor` pass should go with it because cuDNN no longer needs an NHWC/NCHW round trip.
+- The fused min kernel should stay near its current DRAM-bound time of about 1.65 ms, since its traffic is unchanged.
+- Main risk: cuDNN's NCHW TF32 kernels may be slower than the current NHWC cutlass kernel. Benchmark mode should pick the best algorithm, but if the conv regresses, the saving shrinks.
+
+Prediction: aten::copy_ (direct_copy_kernel, NHWC conversion of the 537 MB input): 0.99 ms -> 0.00 ms; total 7.36 ms -> 6.37 ms; because the forward pass pays a full DRAM read and write of the input purely to change its layout to NHWC.

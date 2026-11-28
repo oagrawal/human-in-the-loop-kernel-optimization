@@ -1,0 +1,128 @@
+To improve the execution time of the `ModelNew` forward pass, we will perform the following optimizations:
+
+1.  **Fuse the Bias Addition into the CUDA Kernel:** Instead of relying on the implicit bias addition within `nn.ConvTranspose3d` (which involves an `aten::add_` operation) and potentially adding an explicit bias addition, we will set `bias=False` in `ConvTranspose3d` and fold the bias addition directly into our custom CUDA kernel. This removes one kernel launch and memory traversal.
+2.  **Use `channels_last_3d` Memory Layout:** The profile showed significant time spent in `cudnn::nhwcToNchwKernel` (layout conversion). By converting the inputs to `torch.channels_last_3d` and maintaining this layout throughout, we can avoid this conversion overhead.
+3.  **Optimize the Fused CUDA Kernel:** We will update the `fused_add_hardswish_kernel` to accept the bias tensor and an additional parameter `C` (channels). Using the `channels_last_3d` layout, the bias index calculation `idx % C` is efficient (as `C` is a power of 2 in standard models), allowing for high-performance vectorized bias addition alongside the existing operations.
+
+Here is the complete, optimized code:
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# Updated CUDA kernel to include bias addition
+cuda_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <vector_types.h>
+
+__device__ __forceinline__ float compute_fused_val(float val) {
+    float relu6 = fminf(fmaxf(val + 3.0f, 0.0f), 6.0f);
+    return val * val * relu6 * (1.0f / 6.0f);
+}
+
+__global__ void fused_add_hardswish_bias_kernel(
+    const float* __restrict__ conv_out,
+    const float* __restrict__ bias,
+    const float* __restrict__ add_input,
+    float* __restrict__ output,
+    int N,
+    int C) {
+
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+
+    if (idx + 3 < N) {
+        float4 conv_val = reinterpret_cast<const float4*>(conv_out + idx)[0];
+        float4 add_val = reinterpret_cast<const float4*>(add_input + idx)[0];
+        
+        // For channels_last_3d, idx % C gives the channel offset for the 4 elements
+        int c = idx % C;
+        float4 bias4 = reinterpret_cast<const float4*>(bias + c)[0];
+        
+        float4 out_val;
+        
+        out_val.x = compute_fused_val(conv_val.x + bias4.x + add_val.x);
+        out_val.y = compute_fused_val(conv_val.y + bias4.y + add_val.y);
+        out_val.z = compute_fused_val(conv_val.z + bias4.z + add_val.z);
+        out_val.w = compute_fused_val(conv_val.w + bias4.w + add_val.w);
+        
+        reinterpret_cast<float4*>(output + idx)[0] = out_val;
+    } else {
+        for (int i = idx; i < N; ++i) {
+            int c = i % C;
+            float val = conv_out[i] + bias[c] + add_input[i];
+            output[i] = compute_fused_val(val);
+        }
+    }
+}
+
+torch::Tensor fused_add_hardswish_bias_cuda(torch::Tensor conv_out, torch::Tensor add_input, torch::Tensor bias, int C) {
+    auto output = torch::empty_like(conv_out);
+    int N = conv_out.numel();
+    
+    const int threads = 256;
+    const int blocks = (N / 4 + threads - 1) / threads;
+    
+    fused_add_hardswish_bias_kernel<<<blocks, threads>>>(
+        conv_out.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        add_input.data_ptr<float>(),
+        output.data_ptr<float>(),
+        N,
+        C);
+        
+    return output;
+}
+"""
+
+cpp_source = "torch::Tensor fused_add_hardswish_bias_cuda(torch::Tensor conv_out, torch::Tensor add_input, torch::Tensor bias, int C);"
+
+fused_ops = load_inline(
+    name='fused_ops',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    functions=['fused_add_hardswish_bias_cuda'],
+    with_cuda=True,
+    extra_cuda_cflags=['-O3', '-use_fast_math'],
+)
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        self.out_channels = out_channels
+        # Disable internal bias to handle it in our fused kernel
+        self.conv_transpose = nn.ConvTranspose3d(in_channels, out_channels, kernel_size, stride=stride, padding=padding, output_padding=output_padding, bias=False)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+
+    def forward(self, x, add_input):
+        # Ensure inputs are in channels_last_3d to avoid layout conversion and enable efficient bias indexing
+        x = x.to(memory_format=torch.channels_last_3d)
+        x = self.conv_transpose(x)
+        
+        # Use contiguous(memory_format=...) to preserve channels_last_3d layout
+        x_cont = x.contiguous(memory_format=torch.channels_last_3d)
+        add_cont = add_input.to(memory_format=torch.channels_last_3d).contiguous(memory_format=torch.channels_last_3d)
+        
+        # Call the fused kernel including bias addition
+        return fused_ops.fused_add_hardswish_bias_cuda(x_cont, add_cont, self.bias.view(-1), self.out_channels)
+
+def get_inputs():
+    batch_size = 128
+    in_channels = 32
+    out_channels = 64
+    D, H, W = 16, 16, 16
+    stride = 2
+    return [torch.rand(batch_size, in_channels, D, H, W).cuda(), 
+            torch.rand(batch_size, out_channels, D*stride, H*stride, W*stride).cuda()]
+
+def get_init_inputs():
+    in_channels = 32
+    out_channels = 64
+    kernel_size = 3
+    stride = 2
+    padding = 1
+    output_padding = 1
+    bias_shape = (out_channels, 1, 1, 1, 1)
+    return [in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape]
+```

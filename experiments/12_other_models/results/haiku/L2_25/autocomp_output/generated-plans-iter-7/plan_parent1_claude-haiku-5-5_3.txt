@@ -1,0 +1,63 @@
+## Plan: Minimize global memory accesses by removing the layout round trips on the input
+
+**Selected optimization: #2, Minimize global memory accesses.**
+
+### What the profile shows
+
+- The conv kernel (3.40 ms) is not the first target. Two kernels, `aten::copy_` (0.99 ms) and `cudnn::convertTensor_kernel` (0.88 ms), together cost 1.87 ms. Both are pure layout conversions, not math.
+- The copy comes from `x.contiguous(memory_format=torch.channels_last)`. The input is 128×16×256×256 fp32, about 537 MB. The copy reads and writes that tensor, so about 1.07 GB of DRAM traffic goes to restructuring data that the conv then consumes.
+- The `convertTensor` kernel is cuDNN reformatting data around the NHWC TF32 cutlass kernel. It runs at 79% of DRAM peak, so it is memory-bound and is also wasted traffic.
+- The min kernel is already at 91% of DRAM peak and is bound by reading the 2.1 GB conv output. Its access pattern is not the problem, so I leave it alone in this phase.
+
+### The change
+
+1. **Drop the channels_last conversions.** Remove `x.contiguous(memory_format=torch.channels_last)`, the `channels_last` conversion of the weight, and `y.contiguous(channels_last)`. Call `F.conv2d(x, weight, None)` directly on the NCHW input. `torch.backends.cudnn.allow_tf32` and `benchmark` stay enabled so cuDNN still uses TF32 and autotunes. The conv output `y` is then NCHW contiguous.
+
+2. **Rewrite the fused reduction for NCHW.** In NCHW, one channel's pixels are contiguous, so a warp can read 32 consecutive pixels of one channel with fully coalesced accesses. This makes the warp-shuffle reduction unnecessary. Each thread owns 4 consecutive pixels (one `float4`) and loops over all 64 channels in registers:
+
+```cuda
+#define C_OUT 64
+
+__global__ void min_bias_tanh2_nchw_kernel(const float* __restrict__ y,
+                                           const float* __restrict__ bias,
+                                           float* __restrict__ out,
+                                           int N, int HW4) {        // HW4 = H*W/4
+    __shared__ float sb[C_OUT];
+    if (threadIdx.x < C_OUT) sb[threadIdx.x] = bias[threadIdx.x];
+    __syncthreads();
+
+    int n  = blockIdx.y;
+    int p4 = blockIdx.x * blockDim.x + threadIdx.x;   // float4 index within the image plane
+    if (p4 >= HW4) return;   // safe: no shuffles or __syncthreads after this point
+
+    const float4* y4 = reinterpret_cast<const float4*>(y) + (size_t)n * C_OUT * HW4 + p4;
+    float4 m = make_float4(INFINITY, INFINITY, INFINITY, INFINITY);
+    #pragma unroll 8
+    for (int c = 0; c < C_OUT; ++c) {
+        float4 v = y4[(size_t)c * HW4];                // 32 lanes -> 512 contiguous bytes
+        float b = sb[c];
+        m.x = fminf(m.x, v.x + b);
+        m.y = fminf(m.y, v.y + b);
+        m.z = fminf(m.z, v.z + b);
+        m.w = fminf(m.w, v.w + b);
+    }
+    float4 r;
+    r.x = tanhf(tanhf(m.x));
+    r.y = tanhf(tanhf(m.y));
+    r.z = tanhf(tanhf(m.z));
+    r.w = tanhf(tanhf(m.w));
+    reinterpret_cast<float4*>(out)[(size_t)n * HW4 + p4] = r;
+}
+```
+
+   The host wrapper launches `grid = (ceil(HW4/256), N)` and `block = 256`. It checks that H·W is divisible by 4 (254·254 = 64516 is) and that `y` is contiguous NCHW. Each image plane starts at a multiple of 16 bytes, so the `float4` loads are aligned.
+
+3. **Keep the same numerics.** The fp32 min over `(y + bias)` and the double `tanhf` are unchanged. Only the indexing differs, so the result matches the original within tolerance.
+
+4. **Scope.** Keep the single `load_inline` module, `ModelNew`, and the `F.conv2d` call. Only the layout handling and the reduction indexing change. Warp shuffles and the channels_last assumption are removed.
+
+### Expected effect
+
+The conv's DRAM traffic on the input drops by about 1 GB, and the cuDNN NHWC repack goes away. The reduction still reads the 2.1 GB conv output at close to peak bandwidth, so it stays near 1.5 ms. The conv itself may change slightly because cuDNN picks a different NCHW TF32 algorithm, so the estimate carries uncertainty.
+
+Prediction: layout copy kernels (`aten::copy_` 0.99 ms + `convertTensor` 0.88 ms): 1.87 ms -> 0 ms; total 6.80 ms -> 4.9 ms; because redundant NCHW↔NHWC round trips move about 1 GB of input-sized data through DRAM for no arithmetic benefit.

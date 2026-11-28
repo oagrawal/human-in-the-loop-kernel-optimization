@@ -1,0 +1,69 @@
+## Plan: Use FP16 Tensor Cores (optimization 9) for the conv path, with an FP16 intermediate
+
+**Selected optimization: #9, Use Tensor Cores for mixed precision (FP16).** The change is limited to the conv-to-epilogue data path. Output, add input, bias, and the epilogue math stay FP32.
+
+### Diagnosis
+
+- **Epilogue (`epi_transpose_kernel`, 2.27 ms, DRAM 89%):** It is memory-bound. Its traffic is about 3.2 GB: it reads the 1 GB conv output, reads the 1 GB add input, and writes the 1 GB result. The 1 GB conv read-back is the largest avoidable term, since the conv output is only an intermediate.
+- **Conv (`sm80_xmma_dgrad...tf32`, 2.49 ms, tensor pipe 23%, occupancy 12%):** It runs in TF32 and writes a 1 GB FP32 intermediate. Its inputs and output are both 4-byte.
+- **Input layout copy (`direct_copy`, 0.20 ms):** It copies the 67 MB FP32 input into channels-last FP32.
+
+FP16 has the same 10-bit mantissa as TF32, so rounding the conv inputs to FP16 adds about the same error the current TF32 path already has. Accumulation stays in FP32 inside the tensor cores. The only new rounding is storing the conv output in FP16, about 5e-4 relative. The epilogue output is `t²·clamp(t+3)/6` with `t ≈ O(0.1–1)`, so this error stays well inside a typical 1e-2 tolerance.
+
+### Changes
+
+**1. Forward: run the conv in FP16 and cast the input during the layout copy.**
+
+```python
+# __init__: store the conv hyperparameters
+self.stride, self.padding, self.output_padding = stride, padding, output_padding
+
+def forward(self, x, add_input):
+    # One pass: FP32->FP16 cast and NCDHW->NDHWC layout change.
+    x16 = x.to(dtype=torch.float16, memory_format=torch.channels_last_3d)
+    w16 = self.conv_transpose.weight.to(torch.float16)   # ~0.2 MB, negligible
+    y = F.conv_transpose3d(x16, w16, None, stride=self.stride,
+                           padding=self.padding, output_padding=self.output_padding)
+    y = y.contiguous(memory_format=torch.channels_last_3d)  # expected no-op
+    return fused_ext.fused_epilogue_cl(y, add_input.contiguous(), self.conv_bias.contiguous())
+```
+
+Keep `self.conv_transpose` as the parameter owner so the weight and init are unchanged. Import `torch.nn.functional as F`.
+
+**2. Epilogue kernel: read the conv tile as `__half` and convert to float in shared memory.**
+
+```cpp
+#include <cuda_fp16.h>
+...
+__global__ void __launch_bounds__(256)
+epi_transpose_kernel(const __half* __restrict__ conv,   // NDHWC FP16: [n][s][c]
+                     const float* __restrict__ add, const float* __restrict__ bias,
+                     float* __restrict__ out, int64_t S, int64_t C) {
+    __shared__ float tile[TILE][TILE + 1];               // unchanged: smem stays FP32
+    ...
+    tile[s_l][tx] = __half2float(cbase[(s0 + s_l) * C + c0 + tx]);
+    ...
+}
+```
+
+In the host function:
+- `TORCH_CHECK(conv.scalar_type() == torch::kFloat16, ...)`
+- Keep the `add` and `bias` FP32 checks.
+- Pass `reinterpret_cast<const __half*>(conv.data_ptr<at::Half>())`.
+- Keep `out` as `torch::empty(add.sizes(), add.options())`, so the output is still FP32 NCDHW.
+
+The tile geometry, the transpose logic, and the store phase are unchanged. Each warp's half loads are 64 B contiguous, which is still full-sector coalesced.
+
+### Expected effect
+
+- **Epilogue traffic:** conv read drops from 1 GB to 0.5 GB, so total traffic goes from about 3.2 GB to about 2.5 GB. At the observed bandwidth this takes the kernel from 2.27 ms to about 1.8 ms.
+- **Conv:** the FP16 tensor-core path has twice the TF32 peak, and the output write halves. Expect about 2.49 ms to about 1.6 ms, but this is less certain because the kernel is partly memory-bound.
+- **Input copy:** 0.20 ms becomes about 0.10 ms, since the write is now half-width.
+
+### Risks and checks
+
+- Validate against the FP32 reference with a tolerance of about 1e-2 relative, and confirm the output dtype is still FP32.
+- Confirm cuDNN selects an FP16 NHWC kernel and that `y` comes back as `channels_last_3d`. The `TORCH_CHECK` will fail loudly if it does not.
+- Leave the FP32 `add` and `bias` paths untouched so the change stays within this one optimization.
+
+Prediction: epi_transpose_kernel: 2.27 ms -> 1.8 ms; total 5.13 ms -> 3.7 ms; because the FP32 conv intermediate round-trip (1 GB write plus 1 GB read) dominates DRAM traffic, and FP16 halves the intermediate's bytes.

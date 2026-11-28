@@ -1,0 +1,102 @@
+To optimize the performance of the `ModelNew` class, we will apply **Optimization 13: Memory Coalescing**. The current implementation uses the default `NCDHW` (channel-first) memory layout, which causes PyTorch's `ConvTranspose3d` to implicitly perform expensive data layout conversions (`nhwcToNchwKernel` and `nchwToNhwcKernel`), accounting for ~1.67 ms of the total latency. 
+
+By switching to `torch.channels_last_3d` (NDHWC layout), we align the tensor memory with the channel-wise operations (bias addition and hardswish). This eliminates the layout conversion kernels entirely. Furthermore, in the `NDHWC` layout, the channel dimension is the innermost, meaning the `c` index calculation in our kernel (`idx % C`) becomes significantly faster, and the memory access pattern is perfectly coalesced for all threads within a warp. This combined approach removes redundant operations and optimizes memory throughput.
+
+The rewritten code is as follows:
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# Updated CUDA kernel to use NDHWC layout (channels_last_3d)
+# This eliminates the need for spatial_dim calculations and uses faster indexing.
+cuda_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <cmath>
+
+__global__ void fuse_bias_add_hardswish_kernel(const float* __restrict__ conv_out,
+                                              const float* __restrict__ bias,
+                                              const float* __restrict__ add_input,
+                                              float* __restrict__ output,
+                                              int num_elements,
+                                              int C) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < num_elements) {
+        // In NDHWC layout, the channel is the last dimension.
+        int c = idx % C;
+        
+        // Compute input: (conv_out + bias + add_input)
+        float val = conv_out[idx] + bias[c] + add_input[idx];
+        
+        // Hardswish definition: x * ReLU6(x + 3) / 6
+        float relu6 = fminf(fmaxf(val + 3.0f, 0.0f), 6.0f);
+        
+        // Final fused output
+        output[idx] = val * val * (relu6 / 6.0f);
+    }
+}
+
+void fuse_bias_add_hardswish_cuda(torch::Tensor conv_out, torch::Tensor bias, torch::Tensor add_input, torch::Tensor output) {
+    int num_elements = conv_out.numel();
+    int C = conv_out.size(4); // NDHWC layout, C is the last dimension (index 4)
+    
+    const int threads = 256;
+    const int blocks = (num_elements + threads - 1) / threads;
+    
+    fuse_bias_add_hardswish_kernel<<<blocks, threads>>>(
+        conv_out.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        add_input.data_ptr<float>(),
+        output.data_ptr<float>(),
+        num_elements,
+        C
+    );
+}
+"""
+
+cpp_source = "void fuse_bias_add_hardswish_cuda(torch::Tensor conv_out, torch::Tensor bias, torch::Tensor add_input, torch::Tensor output);"
+
+# JIT compile the optimized CUDA code
+fuse_module = load_inline(
+    name='fuse_bias_ops',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    functions=['fuse_bias_add_hardswish_cuda'],
+    with_cuda=True,
+    extra_cuda_cflags=['-O3', '--use_fast_math']
+)
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels, out_channels, kernel_size, 
+            stride=stride, padding=padding, output_padding=output_padding,
+            bias=True 
+        )
+        # Manually manage bias
+        self.bias = nn.Parameter(self.conv_transpose.bias.data)
+        self.conv_transpose.bias = None
+        # Enable channels_last_3d for the convolution weights
+        self.conv_transpose.to(memory_format=torch.channels_last_3d)
+
+    def forward(self, x, add_input):
+        # Convert inputs to channels_last_3d (Memory Coalescing / Layout Optimization)
+        x = x.to(memory_format=torch.channels_last_3d)
+        add_input = add_input.to(memory_format=torch.channels_last_3d)
+        
+        # Apply convolution (now runs without layout conversion)
+        x = self.conv_transpose(x)
+        
+        # Allocate output tensor
+        output = torch.empty_like(x)
+        
+        # Apply fused CUDA kernel (channels_last_3d layout allows simplified indexing)
+        fuse_module.fuse_bias_add_hardswish_cuda(x, self.bias, add_input, output)
+        
+        return output
+```
+
+Prediction: fuse_bias_add_hardswish_kernel and layout conversion ops: 4.69 ms -> 2.5 ms; total 7.72 ms -> 5.53 ms; because switching to channels_last_3d (NDHWC) layout eliminates expensive cudnn layout conversion kernels and simplifies the kernel indexing from `(idx/spatial_dim)%C` to `idx%C`, significantly improving memory coalescing and bandwidth utilization.

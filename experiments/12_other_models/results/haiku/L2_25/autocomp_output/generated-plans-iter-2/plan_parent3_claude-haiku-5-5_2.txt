@@ -1,0 +1,108 @@
+## Plan: Fuse bias-add, channel-min, and both tanh ops into one inline CUDA kernel
+
+### Diagnosis
+
+- **`implicit_convolve_sgemm` (17.2 ms, 74%)** is cuDNN's convolution. It is the largest cost, but replacing it with a hand-written conv is unlikely to beat cuDNN, so this plan leaves it alone.
+- **The post-conv chain costs about 5.9 ms (25%)**: `aten::add_` (3.72 ms, the per-channel bias add), `aten::min` (2.07 ms), and two `tanh` calls (0.09 ms).
+- The conv output is `[128, 64, 254, 254]` fp32, about 2.1 GB. Each of the four separate ops streams that tensor through DRAM again. The add reads and writes it (about 4.2 GB of traffic), and the min reads it again. At 1381 GB/s that is roughly 4–6 ms of pure memory traffic, which matches the profile.
+- The `min` output is only `[128, 1, 254, 254]`, about 33 MB. The 64-channel reduction should therefore happen in registers, with the tensor read exactly once.
+
+### Change
+
+1. **Keep the convolution on cuDNN, without its bias.** Call `F.conv2d(x, self.conv.weight, None)`. `self.conv` still owns the weight and bias, so the parameters and `state_dict` stay identical to the original.
+2. **Add one custom kernel, `fused_bias_min_tanh_kernel`.** It takes the conv output `y` (`N, C, H, W`) and `bias` (`C`), and produces `out` (`N, 1, H, W`) with:
+   - `m = min over c of (y[n,c,h,w] + bias[c])`
+   - `out = tanh(tanh(m))`
+3. **Thread mapping for coalescing.** Each thread owns one `(n, h, w)` output pixel. Adjacent threads have adjacent `w`, so every channel read is coalesced. Each thread loops over the 64 channels and keeps the running minimum in a register.
+4. **Compile with `load_inline`** at module scope so the extension builds once. Put the C++ prototype in `cpp_sources` and the kernel plus wrapper in `cuda_sources`.
+
+This removes the `aten::add_`, `aten::min`, and `aten::tanh` launches entirely. The intermediate tensor is read once (about 2.1 GB, about 1.6 ms at DRAM peak) and the 33 MB result is written once.
+
+### Expected gain
+
+- Before: about 5.9 ms for add, min, and tanh.
+- After: about 1.6–2 ms for the fused kernel, which is memory-bound.
+- Projected total: about 17.2 + 1.8 ≈ 19 ms, down from 23.1 ms (roughly 1.2×).
+
+### Code
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+cuda_src = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+// One thread per output pixel (n, h, w). Reduces min over channels with bias added,
+// then applies tanh twice. Adjacent threads read adjacent w, so loads are coalesced.
+__global__ void fused_bias_min_tanh_kernel(const float* __restrict__ y,
+                                           const float* __restrict__ bias,
+                                           float* __restrict__ out,
+                                           int C, int HW, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int n = idx / HW;
+    int p = idx - n * HW;                       // h * W + w
+    const float* base = y + (size_t)n * C * HW + p;
+    float m = INFINITY;
+    #pragma unroll 8
+    for (int c = 0; c < C; ++c) {
+        float v = base[(size_t)c * HW] + bias[c];
+        m = fminf(m, v);
+    }
+    out[idx] = tanhf(tanhf(m));
+}
+
+torch::Tensor fused_bias_min_tanh(torch::Tensor y, torch::Tensor bias) {
+    TORCH_CHECK(y.is_cuda() && y.is_contiguous() && y.scalar_type() == torch::kFloat32,
+                "y must be contiguous CUDA float32");
+    TORCH_CHECK(bias.is_cuda() && bias.is_contiguous() && bias.scalar_type() == torch::kFloat32,
+                "bias must be contiguous CUDA float32");
+    int N = y.size(0), C = y.size(1), H = y.size(2), W = y.size(3);
+    int HW = H * W;
+    int total = N * HW;
+    auto out = torch::empty({N, 1, H, W}, y.options());
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    fused_bias_min_tanh_kernel<<<blocks, threads>>>(
+        y.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(),
+        C, HW, total);
+    return out;
+}
+"""
+
+cpp_src = "torch::Tensor fused_bias_min_tanh(torch::Tensor y, torch::Tensor bias);"
+
+_fused_ext = load_inline(
+    name="fused_bias_min_tanh_ext",
+    cpp_sources=cpp_src,
+    cuda_sources=cuda_src,
+    functions=["fused_bias_min_tanh"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by a fused (bias add + channel min + tanh + tanh) CUDA kernel.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        # Convolution without bias on cuDNN; bias is applied inside the fused kernel.
+        y = F.conv2d(x, self.conv.weight, None)
+        return _fused_ext.fused_bias_min_tanh(y.contiguous(), self.conv.bias.contiguous())
+```
+
+### Why this is safe
+
+- Bias is added per channel before the min, exactly as `conv` followed by `add_` did, so the result matches the original.
+- `tanh(tanh(m))` is computed in fp32, as in the original.
+- The module signature, parameters, and output shape `[N, 1, H, W]` are unchanged.
+- No fallback path to the original ops is included, and the convolution stays on cuDNN, which is outside this plan's scope.

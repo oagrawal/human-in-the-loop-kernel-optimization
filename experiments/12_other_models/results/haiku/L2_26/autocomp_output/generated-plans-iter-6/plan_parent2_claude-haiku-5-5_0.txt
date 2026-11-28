@@ -1,0 +1,35 @@
+## Plan: Minimize global memory accesses by chunking the batch so the conv intermediate stays in L2
+
+### What the profile shows
+
+- **The epilogue is already bandwidth-bound.** `epi_tiled_transpose_vec_kernel` takes 2.32 ms at 88% of DRAM peak. It moves about 3.2 GB: it reads the conv output (1.07 GB), reads `add_input` (1.07 GB), and writes `out` (1.07 GB). At 1381 GB/s that is roughly 2.3 ms, so its own access pattern is already near the limit. Tuning the kernel's loops or vector width will not help much.
+- **The avoidable traffic is the conv intermediate.** The cuDNN dgrad writes the full 1.07 GB NDHWC conv output to DRAM, and the epilogue then reads it back from DRAM. The epilogue's L2 hit rate is only 50%, so roughly half of that read goes to DRAM.
+- **Input layout copy.** `x.contiguous(channels_last_3d)` plus the `convertTensor` kernel add about 0.3 ms of extra traffic. This is smaller and is not the target of this phase.
+
+### The change
+
+Process the batch in chunks of `Nc = 2` samples. The conv output for one chunk is 2 × 64 × 32³ × 4 B ≈ 16.8 MB, which fits in the A100's L2 partition capacity, so the epilogue reads it while it is still resident in L2. Each chunk's dgrad is followed immediately by its epilogue.
+
+1. **Keep the epilogue kernel unchanged.** It already uses `n = blockIdx.y` with indices relative to its base pointer. If you pass pointers offset to chunk `i`, the kernel works on a chunk with no code changes. Its grid becomes `(S/32, Nc)`.
+
+2. **Make the input contiguous once.** Convert `x` to channels-last-3D a single time. Because batch is the outermost dimension, `x.narrow(0, n0, Nc)` is still contiguous NDHWC, so each chunk can be passed to the conv directly.
+
+3. **Run the chunk loop in C++.** Add a host function that loops over `n0 = 0, Nc, 2, ...`:
+   - `conv_c = at::conv_transpose3d(x_nd.narrow(0, n0, Nc), weight, {}, stride, padding, output_padding)`. The conv output chunk is NDHWC-contiguous.
+   - Launch the epilogue on `conv_c.data_ptr<float>()`, `add + n0*C*S`, `bias`, and `out + n0*C*S`, with grid `(S/32, Nc)`.
+   - Use the current stream for both launches, so no extra synchronization is needed.
+
+   Doing the loop in C++ avoids roughly 64 Python-side iterations of launch overhead.
+
+4. **Keep the module interface.** `ModelNew` still owns `self.conv_transpose` (for its weight) and `self.conv_bias`. `forward` calls the new C++ function with `self.conv_transpose.weight`. Because bias is `False` in `ConvTranspose3d`, no bias handling changes.
+
+Expected effect: the epilogue's conv-output reads (about 1.07 GB) are served mostly from L2 instead of DRAM. The conv writes still reach DRAM eventually, and the add read and out write are unchanged. The epilogue's floor is therefore about 2.15 GB / 1.381 TB/s ≈ 1.6 ms, down from 2.32 ms. The dgrad work is unchanged in FLOPs, though a batch-2 conv may pick a different cuDNN algorithm, so its time must be re-measured.
+
+Numerical behavior is unchanged: the same convolution and the same elementwise formula are applied, only batched differently.
+
+### Risks
+
+- Writes from cuDNN may still hit DRAM when dirty lines are evicted, which limits the saving to the read side.
+- Smaller batch chunks can reduce cuDNN dgrad efficiency. Verify with the profiler that dgrad time does not grow by more than the epilogue saving.
+
+Prediction: epi_tiled_transpose_vec_kernel: 2.32 ms -> ~1.6 ms; total 5.10 ms -> ~4.35 ms; because the epilogue re-reads the 1.07 GB conv intermediate from DRAM (only 50% L2 hits), which chunking the batch so each chunk stays L2-resident removes.

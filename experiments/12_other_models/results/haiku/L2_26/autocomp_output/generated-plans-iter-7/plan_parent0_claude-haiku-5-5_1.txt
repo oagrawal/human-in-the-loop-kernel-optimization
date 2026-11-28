@@ -1,0 +1,41 @@
+## Plan: Replace the stride-2 transposed conv with a sub-pixel (phase-decomposed) stride-1 forward conv
+
+**Optimization applied: #7, choose a better convolution algorithm.** This is the only optimization in the plan.
+
+### Diagnosis
+
+- The cuDNN dgrad kernel (`sm80_xmma_dgrad_implicit_gemm_tf32...`) takes 4.78 ms, or 65% of GPU time. It runs at about 12 TFLOP/s effective against a 129 TF32 peak, with 227 registers per thread and 12% occupancy. The dgrad path for a stride-2 transposed conv is a poor fit for this shape.
+- The epilogue kernel is already at 89% of DRAM peak. It is memory-bound and only partly fixable, so the algorithm is the largest remaining gap.
+
+### Idea
+
+For `k=3, s=2, p=1, op=1`, each output parity along each axis receives either one tap (even output) or two taps (odd output). The 27 taps split into 8 output phases (2×2×2 parity classes) with 1, 2, 4, or 8 taps each. Together they form one stride-1 forward conv with a uniform 2×2×2 kernel and 8×64 = 512 output channels. Taps a phase does not use are filled with zero weights. That gives 8×8 = 64 tap slots instead of 27, so FLOPs rise 2.37× to about 137 GFLOP. The conv becomes a standard forward implicit GEMM (K = 32·8 = 256, N = 512, M = N·16³), which cuDNN tiles far more efficiently than the dgrad kernel.
+
+### Changes
+
+1. **Input.** Pad x by one zero at the end of each spatial dim: `x_pad = F.pad(x_cl, (0,1,0,1,0,1))`. Output voxel `2j+r` needs input `x[j+1]` for the odd phase, and `x[16]` is zero.
+
+2. **Weights.** Build the phase kernel `W_big[(rd,rh,rw,co), ci, a, b, c]` each forward. Use a precomputed 2-entry tap map per parity, `tapmap[0] = [1, sentinel]` and `tapmap[1] = [2, 0]`, and gather from `W` with a zero slice at the sentinel index. The weight is only 64×32×27 elements, so this is one tiny gather kernel.
+
+3. **Conv.** Call `F.conv3d(x_pad_cl, W_big, None)` with channels-last-3d layout. The output is NDHWC with 512 channels, channel index `((rd*2+rh)*2+rw)*64 + c`. Keep `cudnn.benchmark = True` so cuDNN picks the forward algorithm.
+
+4. **Epilogue kernel.** Keep `nhwc_to_nchw_epi_v4_kernel` and its math (`t = conv + bias[c] + add`, `out = t·hardswish(t)`). Change only the index mapping:
+   - Each output voxel `(od, oh, ow)` reads input cell `(od>>1, oh>>1, ow>>1)` and channel `phase*64 + c`, where `phase` comes from the parity bits of `(od, oh, ow)`.
+   - Each block covers one output row segment of 32 contiguous `ow` values, which spans 16 input cells and two `rw` phases. It loads the needed float4 channel slabs into shared memory, then writes `out` contiguously along `w`. This keeps the stores coalesced despite the phase interleave.
+   - The bias index stays `c = phase-invariant channel % 64`.
+
+5. **Keep the existing shape guards** (C % 4, S % 4, 16-byte alignment). Make sure the new conv output tensor is 16-byte aligned.
+
+### Expected effects
+
+- Zero taps add exact zeros, so the result matches the original within TF32 tolerance.
+- The dgrad kernel is replaced by one fprop implicit GEMM, which should reach a much higher tensor-pipe utilization.
+- The epilogue still moves about the same bytes (conv_big has 512 channels × 16³ = the same 1.07 GB as the old conv output), so it stays near 2.3 ms. The stride-2 gather may cost a little extra.
+- The separate `copy_` and `convertTensor` kernels (about 0.24 ms) may disappear if the layout stays channels-last throughout.
+
+### Risks to check
+
+- The 2.37× FLOP inflation only pays off if the new conv reaches more than about 1.5× the dgrad efficiency. Profile the new conv and compare its achieved TFLOP/s with the old 12 TFLOP/s.
+- Verify that cuDNN selects an NDHWC fprop kernel. If it does not, the layout conversion will eat the gain.
+
+Prediction: sm80_xmma_dgrad_implicit_gemm (transposed conv, cuDNN) → fprop phase-decomposed conv: 4.78 ms -> 1.8 ms; total 7.35 ms -> 4.4 ms; because the stride-2 transposed conv runs as a low-occupancy, 227-register dgrad kernel at about 12 TFLOP/s, and the phase-decomposed stride-1 forward conv replaces it with a well-tiled implicit GEMM.

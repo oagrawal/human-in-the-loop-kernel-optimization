@@ -1,0 +1,39 @@
+## Plan: warp-cooperative min-reduction in the fused bias/min/tanh kernel (optimization 3)
+
+**Selected optimization:** Use CUDA warp-level primitives (`__shfl_xor_sync`) so that the lanes of a warp read one contiguous memory region and reduce cooperatively.
+
+### Bottleneck
+
+The fused kernel takes 1.65 ms, but its ideal time is about 0.4 ms, since it only needs to read the conv output `y` once. Its Nsight numbers show DRAM at 85% of peak while doing far less useful work. That means the kernel moves several times more bytes than `y` contains.
+
+The cause is the thread-per-pixel mapping. Thread `p` walks its own C-float row with `row[c4]`, so the 32 lanes of a warp read 32 rows that are C×4 bytes apart. Each load instruction touches 32 scattered 16-byte pieces. The other halves of those 32-byte sectors are only picked up on later iterations, and by then L1 (53% hit rate) has often evicted them. The result is sector re-fetches from DRAM.
+
+### Change
+
+1. **Lane mapping.** Let `G = C/4` (the number of float4 chunks per pixel). Require `G` to be a power of two no greater than 32, and add a `TORCH_CHECK` for this. Assign `G` consecutive lanes to one pixel:
+   - `pix = (blockIdx.x * blockDim.x + threadIdx.x) / G`
+   - `c4 = threadIdx.x % G`
+   - Each warp then covers `32/G` consecutive pixels. In channels-last layout those pixels are contiguous in memory, so a warp's float4 load is one fully coalesced 512-byte access.
+
+2. **One load per lane.** Each lane issues a single `float4` load `y4[pix*G + c4]` and adds its bias chunk. Load the bias chunk once per lane with `__ldg(&bias4[c4])`; it is constant across pixels.
+
+3. **Warp-shuffle min reduction.** Reduce the four components to a scalar `r = min(x,y,z,w)`. Then combine across the `G` lanes of each pixel group:
+   ```cpp
+   for (int off = G / 2; off > 0; off >>= 1)
+       r = fminf(r, __shfl_xor_sync(0xffffffffu, r, off));
+   ```
+   Because `G` is a power of two and the offsets are below `G`, every shuffle stays inside the pixel's lane group.
+
+4. **Keep all lanes active through the shuffles.** Out-of-range pixels (`pix >= total_pixels`) must not return early, or the full-warp shuffle deadlocks. Set `r = INFINITY` for them instead and skip only the store. The `c4 == 0` lane writes `out[pix] = tanh2(r)`.
+
+5. **Launch configuration.** Keep 256 threads per block and set `blocks = ceil(total_pixels * G / 256)`. Keep the same `load_inline` interface, the channels-last check, and the `C % 4` check. The conv call and the Python-side code stay unchanged.
+
+### Why it is semantically equivalent
+
+`min` is exact and order-independent, so the lane-wise reduction gives bit-identical results to the sequential per-pixel loop. `tanh(tanh(·))` is still applied once per pixel after the minimum, as in the original code.
+
+### Expected effect
+
+Each `y` element is read from DRAM once and every sector is fully used, so L1 and L2 pressure drops and the Nsight DRAM-traffic overhead goes away. The kernel should move toward the bandwidth limit of about 0.4 ms for reading `y`. The convolution, the input layout copy, and the cuDNN conversion kernel are not touched.
+
+Prediction: fused_bias_min_tanh_cl_kernel: 1.65 ms -> 0.45 ms; total 6.92 ms -> 5.72 ms; because the thread-per-pixel strided float4 access re-fetches sectors from DRAM (about 85% of peak for several times the necessary bytes), and the warp-cooperative coalesced read with shuffle reduction makes it a single pass.

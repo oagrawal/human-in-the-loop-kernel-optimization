@@ -1,0 +1,39 @@
+## Diagnosis
+
+The profile shows two large costs, and they are linked:
+
+1. **cuDNN dgrad, 2.50 ms (49%).** The transposed convolution runs at about 23 TFLOP/s effective (58 GFLOP in 2.5 ms), against roughly 129 TFLOP/s TF32 peak. The kernel has 12% occupancy, 227 registers per thread, and a 23% tensor-pipe share. It also writes its full NDHWC output (about 1.07 GB) to DRAM.
+2. **bias_hardswish_mul_tiled_kernel, 2.27 ms (44%).** It is already at 89% of DRAM peak. It exists only because the conv output must be written out and read back. Its traffic is about 3.2 GB (read conv, read add_input, write out), so it cannot get much faster as a standalone kernel.
+
+The intermediate NDHWC tensor is the root cause. It costs one full write and one full read, about 2.1 GB of DRAM traffic, roughly 1.5 ms at 1381 GB/s. The layout-conversion copies (0.20 ms and 0.12 ms) exist only to feed cuDNN.
+
+## Chosen optimization
+
+**Optimization 10: Convert the convolution to Tensor-core GEMMs**, with the bias, residual, and HardSwish-multiply epilogue fused into the same kernel. The result is one custom TF32 kernel that replaces both the cuDNN dgrad and the elementwise kernel.
+
+## Plan
+
+**Step 1: Exploit the stride-2 structure.** For ConvTranspose3d with k=3, s=2, p=1, output_padding=1, the output along each spatial dimension splits by parity:
+- Even output o uses one tap (kd=1), reading input i = o/2.
+- Odd output o uses two taps (kd=0 reads i=(o+1)/2, kd=2 reads i=(o-1)/2).
+
+This gives 8 output-parity phases, each a small GEMM with K = 32·taps, where taps is 1, 2, 4, or 8. The total work is still 58 GFLOP, with no wasted multiplications by zero.
+
+**Step 2: Pre-permute weights once.** In `__init__` or on first forward, reorder the weights into `[phase][tap][ci][co]` contiguous floats (about 220 KB). Keep the `conv_transpose.bias` source for `bias[c]`, as in the current code.
+
+**Step 3: Write the kernel with WMMA.** Use `nvcuda::wmma` with TF32 fragments (m16n16k8, fp32 accumulate) in a `load_inline` CUDA kernel.
+- Block tile: a 2×2×16 input-voxel tile for all 8 phases, with 64 output channels. That yields M = 64 rows per phase and N = 64.
+- Stage the input halo (3×3×17 voxels × 32 channels, about 22 KB) into shared memory as `[voxel][ci]`. Read it coalesced along W from NCDHW, so the NDHWC copy is no longer needed.
+- Stage each tap's weight slice (8 KB) into shared memory.
+- Loop over phases and taps, issuing `mma_sync` over K in chunks of 8.
+- Grid: N × 512 blocks, 128 threads each. This is about 65k blocks, enough to hide latency.
+
+**Step 4: Fuse the epilogue.** Store accumulators to shared memory, then per element compute `t = acc + bias[co] + add_in[n,co,od,oh,ow]`, `out = t * hardswish(t)`, and write NCDHW. Because all 8 phases are computed per block, each output row is written as 32 contiguous floats (128 B), so the stores stay coalesced.
+
+**Step 5: Remove the old path.** Delete the `channels_last_3d` conversions, the `F.conv_transpose3d` call, and the separate `bias_hardswish_mul_tiled_kernel` launch. The forward pass becomes a single launch of the new kernel. Keep the existing TORCH_CHECKs for dtype, CUDA device, and shapes.
+
+**Step 6: Validate.** Compare against the reference `F.conv_transpose3d` plus the elementwise chain. Use a tolerance of about 1e-2 relative, since the original already runs TF32 through cuDNN.
+
+**Expected floor.** The kernel must still read add_input (1.07 GB) and write out (1.07 GB), about 1.56 ms at 1381 GB/s. The compute of about 0.9 ms at roughly 50% of TF32 peak overlaps with that traffic, so the target is about 1.9 ms for the fused kernel.
+
+Prediction: phase-decomposed TF32 tensor-core kernel (replaces cuDNN dgrad + bias_hardswish_mul_tiled_kernel): 4.77 ms -> 1.9 ms; total 5.14 ms -> 2.0 ms; because the 2.1 GB NDHWC intermediate write+read and the low-occupancy, 23%-tensor-pipe cuDNN dgrad are both removed.

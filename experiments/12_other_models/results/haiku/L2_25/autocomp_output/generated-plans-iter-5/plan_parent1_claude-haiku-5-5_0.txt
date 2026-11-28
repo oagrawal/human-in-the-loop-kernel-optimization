@@ -1,0 +1,42 @@
+## Plan: Tensor Cores with FP16 (optimization 7)
+
+**Bottleneck.** The conv output `y` is `[128, 64, 254, 254]` fp32, about 2.1 GB. Two kernels touch it at full size:
+
+- `min_bias_tanh2_nhwc_kernel` (1.65 ms) runs at 85% of DRAM peak, so it is bandwidth-bound by the fp32 intermediate, not by compute.
+- The cuDNN TF32 conv (3.85 ms) runs at roughly 40% of TF32 peak. FP16 tensor cores have twice the TF32 peak (256 vs 129 TFLOP/s), and the conv is the largest single cost.
+
+Running the conv in FP16 with FP32 accumulation halves the bytes written and read for the intermediate and doubles the tensor-core peak. The min/bias/tanh math stays in FP32, so the change is limited to the intermediate's precision.
+
+**Changes to `ModelNew.forward`:**
+
+1. Cast the input to FP16 and channels_last in a single copy: `x.to(torch.float16, memory_format=torch.channels_last)`. This replaces the separate `contiguous(channels_last)` copy and writes half as many bytes.
+2. Cast the weight the same way: `self.conv.weight.detach().to(torch.float16, memory_format=torch.channels_last)`. It is about 36 KB, so the cost is negligible.
+3. Call `F.conv2d(x16, w16, None)`. cuDNN then selects an FP16 NHWC tensor-core kernel with FP32 accumulation, and the output `y` is FP16 NHWC.
+4. Keep the bias in FP32 and pass it to the fused kernel unchanged.
+5. Keep `torch.backends.cudnn.benchmark = True` so cuDNN autotunes the FP16 algorithm during warmup.
+
+**Changes to the CUDA kernel (`min_bias_tanh2_nhwc_kernel`):**
+
+- Change the input pointer to `const __half*` and the `TORCH_CHECK` to `y.scalar_type() == torch::kHalf`.
+- Keep `C % 8 == 0` as the check, so each pixel's channel vector is a whole number of 16-byte loads.
+- Load 8 channels per iteration as a `uint4` (8 halves), convert with `__half22float2`, and add the FP32 bias from two `float4` loads.
+- Keep the running min in FP32 registers, apply `tanhf(tanhf(m))`, and write the output as FP32 `[N, 1, H, W]`, so the returned dtype does not change.
+
+```cuda
+for (int c = 0; c < C; c += 8) {
+    uint4 raw = *reinterpret_cast<const uint4*>(base + c);   // 8 halves
+    const __half2* h = reinterpret_cast<const __half2*>(&raw);
+    float4 b0 = *reinterpret_cast<const float4*>(bias + c);
+    float4 b1 = *reinterpret_cast<const float4*>(bias + c + 4);
+    float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]);
+    float2 f2 = __half22float2(h[2]), f3 = __half22float2(h[3]);
+    m = fminf(m, fminf(fminf(f0.x + b0.x, f0.y + b0.y), fminf(f1.x + b0.z, f1.y + b0.w)));
+    m = fminf(m, fminf(fminf(f2.x + b1.x, f2.y + b1.y), fminf(f3.x + b1.z, f3.y + b1.w)));
+}
+```
+
+**Numerical check.** FP16 rounding of the conv output gives about 5e-4 relative error. The conv outputs have magnitude around 0.3, so the error on `y` is about 1e-4, and the bounded tanh output shrinks it further. Expect max absolute error around 1e-3 on the output. If the evaluator requires a tolerance tighter than about 1e-3, this change will not pass and the plan should be abandoned.
+
+**Scope.** Only the precision and layout of the conv input and intermediate change. The fused min/bias/tanh structure, the grid and block shape, and the output format stay the same.
+
+Prediction: min_bias_tanh2_nhwc_kernel: 1.65 ms -> 0.85 ms; total 7.36 ms -> ~3.9 ms; because the kernel is DRAM-bound reading the 2.1 GB fp32 conv intermediate, and FP16 halves those bytes while the conv gets FP16 tensor-core throughput.

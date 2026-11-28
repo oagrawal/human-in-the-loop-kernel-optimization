@@ -1,0 +1,91 @@
+## Plan: Fuse the post-convolution elementwise chain into one custom CUDA kernel
+
+**Optimization applied:** Convert PyTorch operations to inline CUDA C++ (`torch.utils.cpp_extension.load_inline`).
+
+### Inefficiency
+
+The profile shows that the transposed convolution (about 4.7 ms) is not the main problem. The bigger issue is the chain of elementwise operations after it, which costs about 8.4 ms of GPU time:
+
+- `x = x + add_input` runs as an out-of-place add (`aten::add`, 2.30 ms) plus a second add-kernel path (`aten::add_`, 2.23 ms).
+- `hardswish(x)` runs as a separate kernel (1.54 ms).
+- `x * hardswish(x)` runs as a separate multiply (`aten::mul`, 2.30 ms).
+
+Each of these kernels reads and writes the full tensor. The output has 128×64×32×32×32 ≈ 268M float32 elements, about 1 GB per tensor. Each pass is DRAM-bound at roughly 88% of peak, and the intermediate tensors make the total traffic several times larger than necessary. The minimum traffic for this stage is one read of the conv output, one read of `add_input`, and one write of the result, about 3 GB, or roughly 2.2 ms at the measured DRAM bandwidth.
+
+### Change
+
+1. **Keep `nn.ConvTranspose3d` in PyTorch.** cuDNN handles the convolution well, and rewriting it is outside the scope of this single optimization.
+
+2. **Replace the add, hardswish, and multiply with one custom kernel.** For each element, compute:
+   - `y = conv[i] + add[i]`
+   - `hs = y * clamp(y + 3, 0, 6) / 6`, which is HardSwish
+   - `out[i] = y * hs`
+
+   This reads both inputs once and writes the output once, with no intermediate tensors.
+
+3. **Kernel sketch:**
+
+```cpp
+// cuda_sources
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+
+__global__ void fused_add_hardswish_mul_kernel(const float* __restrict__ conv,
+                                               const float* __restrict__ add,
+                                               float* __restrict__ out,
+                                               int64_t n) {
+    int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float y = conv[i] + add[i];
+        float t = fminf(fmaxf(y + 3.0f, 0.0f), 6.0f);
+        out[i] = y * (y * t * (1.0f / 6.0f));
+    }
+}
+
+torch::Tensor fused_forward(torch::Tensor conv, torch::Tensor add) {
+    auto c = conv.contiguous();
+    auto a = add.contiguous();
+    TORCH_CHECK(c.sizes() == a.sizes(), "shape mismatch");
+    auto out = torch::empty_like(c);
+    int64_t n = c.numel();
+    int threads = 256;
+    int64_t blocks = std::min<int64_t>((n + threads - 1) / threads, 4096);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    fused_add_hardswish_mul_kernel<<<blocks, threads, 0, stream>>>(
+        c.data_ptr<float>(), a.data_ptr<float>(), out.data_ptr<float>(), n);
+    return out;
+}
+```
+
+```python
+# cpp_sources
+cpp_src = "torch::Tensor fused_forward(torch::Tensor conv, torch::Tensor add);"
+
+fused = load_inline(name="fused_add_hardswish_mul", cpp_sources=cpp_src,
+                    cuda_sources=cuda_src, functions=["fused_forward"],
+                    verbose=False)
+```
+
+4. **Update `ModelNew.forward`:**
+
+```python
+def forward(self, x, add_input):
+    x = self.conv_transpose(x)
+    return fused.fused_forward(x, add_input)
+```
+
+5. **Preserve the rest of the module.** Keep `self.bias` as a parameter so the state dict matches the original, even though the original `forward` never uses it. Keep the same `__init__` signature and the same `get_inputs` and `get_init_inputs` interface.
+
+### Expected effect
+
+- The elementwise stage should drop from about 8.4 ms to about 2.3–2.5 ms, since it becomes one bandwidth-bound pass over about 3 GB.
+- The total should fall from about 13 ms of GPU time to roughly 7 ms. The convolution and its NCHW↔NHWC conversion kernels (about 6.2 ms together) stay as they are.
+- Numerics match the original within float32 tolerance, because the formula is the same HardSwish expression, just evaluated in one pass.
+
+### Constraints
+
+- Inputs must be float32 CUDA tensors. Add a `TORCH_CHECK` for dtype and device if needed.
+- Use `.contiguous()` so the raw-pointer kernel reads the correct memory layout.
+- Do not add a fallback to the original PyTorch ops. The fused kernel is the only path.
+- Do not change the convolution call or its arguments in this step.

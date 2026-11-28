@@ -1,0 +1,31 @@
+## Plan: fuse the convolution with the channel-min epilogue (optimization 6)
+
+### What dominates the profile
+
+The conv output `y` is `128 x 64 x 254 x 254` in fp32, about 2.11 GB. The current pipeline writes all of it to DRAM from the cuDNN conv kernel (3.85 ms), then reads all of it back in `min_bias_tanh2_nhwc_kernel` (1.65 ms). That kernel is already at about 85% of DRAM peak, so it cannot get much faster while the 2.1 GB round trip exists. The `T_SOL` memory figure of 570 MB counts only the input and the final output, so the intermediate is pure overhead. Together the conv and min kernels cost 5.50 ms, and removing the intermediate is the largest remaining gap.
+
+### What to change
+
+Replace `F.conv2d` and the separate min kernel with one custom kernel, `conv3x3_min_bias_tanh2_kernel`, built with `load_inline`. It computes the convolution as an implicit GEMM with TF32 tensor cores (WMMA `m16n16k8`) and applies the epilogue in registers and shared memory before writing anything to global memory.
+
+1. **Tile and work decomposition.** Each output tile is one row of 64 consecutive output pixels for one image. Use 128 threads (4 warps). Each warp owns 16 pixels by 64 output channels, which is four 16x16 accumulator fragments.
+
+2. **Shared-memory staging.**
+   - Input halo: 3 rows by 66 columns by 16 channels, about 12.7 KB in fp32. Load it from the existing channels_last tensor, where each pixel's 16 channels are contiguous. Zero-fill columns past the right edge, since the last tile is partial.
+   - Weights: re-layout once per forward into `[kh*3+kw][cin][cout]` fp32, which is 36 KB. Keep them resident in shared memory.
+   - Do not materialize im2col. For a fixed (kh, kw) and an 8-channel K-slice, the A fragment is a 16-pixel by 8-channel block of the halo tile. Within a row the pixels are 16 floats apart, so `load_matrix_sync` can use `ldm = 16` with base offset `(kh*66 + kw + m0)*16 + c0`.
+   - Use 18 K-steps, covering 9 positions times 16 channels in steps of 8.
+
+3. **Precision.** Convert the operands with `wmma::precision::tf32` and accumulate in fp32. This matches the existing `allow_tf32` numerics within tolerance.
+
+4. **Epilogue, fused.** Store the accumulators to a 64x64 fp32 shared-memory buffer (16 KB). Each thread then takes one pixel, computes `m = min_c(acc[c] + bias[c])` over the 64 channels, applies `tanhf(tanhf(m))`, and writes one float to `out[n,0,h,w]`. Those writes are contiguous because the output has one channel.
+
+5. **Persistent grid.** Launch about one block per SM times the occupancy limit, and loop over tiles with a grid-stride. This loads the 36 KB of weights once per block instead of once per tile, which avoids several GB of L2 traffic.
+
+6. **Scope.** Keep the `x.contiguous(channels_last)` copy unchanged. It is a separate inefficiency for a later phase. Keep the bias as a runtime argument, and keep the `C_in = 16`, `C_out = 64`, and 3x3 constants as compile-time values with TORCH_CHECKs on the shapes.
+
+### Expected effect
+
+The fused kernel is compute-bound at roughly 60% of TF32 peak on 152 GFLOP, which gives about 2.0 ms. Its memory traffic is the 0.54 GB input read plus a 33 MB write, which overlaps with compute. Estimating about 2.6 ms for the fused kernel, the total goes from 7.36 ms to about 4.5 ms. The `direct_copy` (0.99 ms) and `convertTensor` (0.87 ms) kernels are left in place in this phase.
+
+Prediction: fused conv+min kernel (replaces cutlass fprop 3.85 ms + min_bias_tanh2 1.65 ms): 5.50 ms -> 2.6 ms; total 7.36 ms -> 4.5 ms; because the 2.1 GB fp32 conv intermediate is written to DRAM and read back, and this fusion removes that round trip.

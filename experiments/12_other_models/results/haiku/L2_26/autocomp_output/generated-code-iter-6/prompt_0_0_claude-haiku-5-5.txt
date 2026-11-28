@@ -1,0 +1,312 @@
+You write custom CUDA operators to replace the pytorch operators in the given architecture to get speedups.
+
+You have complete freedom to choose the set of operators you want to replace. You may make the decision to replace some operators with custom CUDA operators and leave others unchanged. You may replace multiple operators with custom implementations, consider operator fusion opportunities (combining multiple operators into a single kernel, for example, combining matmul+relu), or algorithmic changes (such as online softmax). You are only limited by your imagination.
+
+Here's an example to show you the syntax of inline embedding custom CUDA operators in PyTorch:
+
+Example:
+
+Input architecture:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, a, b):
+        return a + b
+
+
+def get_inputs():
+    # randomly generate input tensors based on the model architecture
+    a = torch.randn(1, 128).cuda()
+    b = torch.randn(1, 128).cuda()
+    return [a, b]
+
+
+def get_init_inputs():
+    # randomly generate tensors required for initialization based on the model architecture
+    return []
+
+
+Optimized with CUDA operators:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Define the custom CUDA kernel for element-wise addition
+elementwise_add_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void elementwise_add_kernel(const float* a, const float* b, float* out, int size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b) {
+    auto size = a.numel();
+    auto out = torch::zeros_like(a);
+
+    const int block_size = 256;
+    const int num_blocks = (size + block_size - 1) / block_size;
+
+    elementwise_add_kernel<<<num_blocks, block_size>>>(a.data_ptr<float>(), b.data_ptr<float>(), out.data_ptr<float>(), size);
+
+    return out;
+}
+"""
+
+elementwise_add_cpp_source = (
+    "torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b);"
+)
+
+# Compile the inline CUDA code for element-wise addition
+elementwise_add = load_inline(
+    name="elementwise_add",
+    cpp_sources=elementwise_add_cpp_source,
+    cuda_sources=elementwise_add_source,
+    functions=["elementwise_add_cuda"],
+    verbose=True,
+    extra_cflags=[""],
+    extra_ldflags=[""],
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.elementwise_add = elementwise_add
+
+    def forward(self, a, b):
+        return self.elementwise_add.elementwise_add_cuda(a, b)
+
+
+Note: The kernels should be optimized for FP32 (32-bit floating point) precision.
+
+
+The original code is as follows:
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Fused epilogue with 128-bit vectorized global accesses.
+# Computes t = conv + bias[c] + add; out = t * hardswish(t) = t^2 * clamp(t+3,0,6) / 6
+# conv: NDHWC (channels-last) conv output, add/out: NCDHW contiguous.
+#
+# Tile: 32 spatial x 32 channels, staged through shared memory.
+# block = (8, 32) = 256 threads, grid = (ceil(S/32), ceil(C/32), N)
+#
+# Load phase (NDHWC): thread (tx, ty) loads float4 of channels c0+4*tx..+3 at spatial s0+ty.
+# Store phase (NCDHW): thread (tx, ty) handles channel c0+ty, spatial s0+4*tx..+3,
+#                      reads float4 of add, writes float4 of out.
+epi_cuda_src = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+__global__ void nhwc_to_nchw_epi_v4_kernel(const float* __restrict__ conv_nd,  // NDHWC
+                                           const float* __restrict__ bias,
+                                           const float* __restrict__ add,      // NCDHW
+                                           float* __restrict__ out,            // NCDHW
+                                           int64_t C, int64_t S) {
+    __shared__ float tile[32][33];  // [spatial][channel], padded to avoid bank conflicts
+
+    const int64_t n  = blockIdx.z;
+    const int64_t s0 = (int64_t)blockIdx.x * 32;
+    const int64_t c0 = (int64_t)blockIdx.y * 32;
+    const int tx = threadIdx.x;  // 0..7
+    const int ty = threadIdx.y;  // 0..31
+
+    // ---- Load phase: vectorized read of NDHWC conv (channels contiguous) ----
+    {
+        const int64_t s = s0 + ty;
+        const int64_t c = c0 + 4 * tx;
+        if (s < S && c < C) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(
+                                   conv_nd + (n * S + s) * C + c));
+            tile[ty][4 * tx + 0] = v.x;
+            tile[ty][4 * tx + 1] = v.y;
+            tile[ty][4 * tx + 2] = v.z;
+            tile[ty][4 * tx + 3] = v.w;
+        }
+    }
+    __syncthreads();
+
+    // ---- Store phase: vectorized read of add / write of out (spatial contiguous) ----
+    {
+        const int64_t c = c0 + ty;
+        const int64_t s = s0 + 4 * tx;
+        if (s < S && c < C) {
+            const int64_t idx = (n * C + c) * S + s;
+            const float b = __ldg(bias + c);
+            const float4 a = __ldg(reinterpret_cast<const float4*>(add + idx));
+
+            float ov[4];
+            const float av[4] = {a.x, a.y, a.z, a.w};
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float t = tile[4 * tx + k][ty] + b + av[k];
+                const float r = fminf(fmaxf(t + 3.0f, 0.0f), 6.0f);
+                ov[k] = t * t * r * (1.0f / 6.0f);
+            }
+            float4 o;
+            o.x = ov[0];
+            o.y = ov[1];
+            o.z = ov[2];
+            o.w = ov[3];
+            *reinterpret_cast<float4*>(out + idx) = o;
+        }
+    }
+}
+
+torch::Tensor fused_nhwc_epi_v4_cuda(torch::Tensor conv, torch::Tensor add, torch::Tensor bias) {
+    TORCH_CHECK(conv.is_cuda() && add.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
+    TORCH_CHECK(conv.scalar_type() == torch::kFloat32 && add.scalar_type() == torch::kFloat32 &&
+                bias.scalar_type() == torch::kFloat32, "float32 inputs required");
+    TORCH_CHECK(conv.dim() == 5 && add.dim() == 5, "conv and add must be 5D (NCDHW)");
+    TORCH_CHECK(conv.sizes() == add.sizes(), "shape mismatch");
+    TORCH_CHECK(conv.is_contiguous(at::MemoryFormat::ChannelsLast3d),
+                "conv must be channels-last-3d contiguous (NDHWC)");
+    TORCH_CHECK(add.is_contiguous(), "add must be contiguous (NCDHW)");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+
+    const int64_t N = conv.size(0);
+    const int64_t C = conv.size(1);
+    const int64_t D = conv.size(2);
+    const int64_t H = conv.size(3);
+    const int64_t W = conv.size(4);
+    const int64_t S = D * H * W;
+
+    TORCH_CHECK(bias.numel() == C, "bias must have C_out elements");
+    TORCH_CHECK(C % 4 == 0, "C must be divisible by 4 for float4 access");
+    TORCH_CHECK(S % 4 == 0, "S = D*H*W must be divisible by 4 for float4 access");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(conv.data_ptr()) % 16) == 0, "conv must be 16-byte aligned");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(add.data_ptr()) % 16) == 0, "add must be 16-byte aligned");
+
+    auto out = torch::empty(conv.sizes(), conv.options());  // contiguous NCDHW
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(out.data_ptr()) % 16) == 0, "out must be 16-byte aligned");
+
+    dim3 block(8, 32);  // 256 threads
+    dim3 grid((unsigned)((S + 31) / 32), (unsigned)((C + 31) / 32), (unsigned)N);
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+
+    nhwc_to_nchw_epi_v4_kernel<<<grid, block, 0, stream>>>(
+        conv.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        add.data_ptr<float>(),
+        out.data_ptr<float>(),
+        C, S);
+
+    return out;
+}
+"""
+
+epi_cpp_src = "torch::Tensor fused_nhwc_epi_v4_cuda(torch::Tensor conv, torch::Tensor add, torch::Tensor bias);"
+
+fused_ext = load_inline(
+    name="fused_nhwc_epi_v4_ext",
+    cpp_sources=epi_cpp_src,
+    cuda_sources=epi_cuda_src,
+    functions=["fused_nhwc_epi_v4_cuda"],
+    extra_cuda_cflags=["-O3", "--use_fast_math"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    ConvTranspose3d with channels-last input so cuDNN produces an NDHWC conv output,
+    followed by a fused, vectorized (float4) shared-memory-transpose epilogue:
+    t = conv + bias + add -> t * hardswish(t), writing a contiguous NCDHW result.
+
+    cuDNN benchmark mode is enabled so cuDNN autotunes the transposed-conv (dgrad)
+    algorithm for the fixed problem shape during warmup, instead of using the
+    heuristic pick.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        torch.backends.cudnn.benchmark = True
+        self.conv_transpose = nn.ConvTranspose3d(in_channels, out_channels, kernel_size,
+                                                 stride=stride, padding=padding,
+                                                 output_padding=output_padding)
+        self.bias = nn.Parameter(torch.randn(bias_shape))  # unused in forward, kept for parity
+
+    def forward(self, x, add_input):
+        x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+        conv = F.conv_transpose3d(x_cl, self.conv_transpose.weight, None,
+                                  self.conv_transpose.stride, self.conv_transpose.padding,
+                                  self.conv_transpose.output_padding)
+        conv = conv.contiguous(memory_format=torch.channels_last_3d)  # no-op when cuDNN returns NDHWC
+        return fused_ext.fused_nhwc_epi_v4_cuda(conv,
+                                                add_input.contiguous(),
+                                                self.conv_transpose.bias.contiguous())
+
+
+batch_size = 128
+in_channels = 32
+out_channels = 64
+D, H, W = 16, 16, 16
+kernel_size = 3
+stride = 2
+padding = 1
+output_padding = 1
+bias_shape = (out_channels, 1, 1, 1, 1)
+
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, D, H, W).cuda(),
+            torch.rand(batch_size, out_channels, D * stride, H * stride, W * stride).cuda()]
+
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape]
+
+```
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Let's optimize the original code based on the following plan:
+## Plan: pipeline the dgrad and epilogue across two CUDA streams (optimization 17)
+
+**Bottleneck.** The forward pass runs two kernels back to back on the default stream:
+
+- `sm80_xmma_dgrad...` (cuDNN transposed conv) is compute-leaning. Its tensor pipe is at 23%, DRAM at 63%, and occupancy at 12%.
+- `nhwc_to_nchw_epi_v4_kernel` is memory-bound. It moves about 3.2 GB (read conv, read add, write out) and runs at 89% of DRAM peak, so it is already near its roofline.
+
+While the epilogue runs, the tensor cores sit idle. While dgrad runs, most of the DRAM bandwidth sits idle. The two phases never overlap, so the 2.33 ms epilogue is fully exposed.
+
+**Change.** Split the batch into 4 chunks of 32 and pipeline them:
+
+1. Keep the existing kernel body unchanged. In NDHWC, batch is the outermost dimension, so `conv_nd[i0:i1]`, `add[i0:i1]`, and `out[i0:i1]` are contiguous and 16-byte aligned. The kernel only needs its `N` taken from the chunk tensor's shape.
+2. Change the C++ wrapper to take a preallocated `out` tensor instead of allocating one. Allocate `out = torch.empty(conv.sizes(), ...)` once in Python and pass slices into it. Keep the alignment and shape checks, applied per chunk.
+3. In `ModelNew.forward`:
+   - Create a side stream `s_epi` once in `__init__`.
+   - For each chunk `i`, run `F.conv_transpose3d` on `x_cl[i0:i1]` on the current stream. The output stays NDHWC because the input is channels-last.
+   - Record an event after the conv chunk. Make `s_epi` wait on that event, then run the fused epilogue for the chunk under `with torch.cuda.stream(s_epi)`, writing into `out[i0:i1]`.
+   - Call `conv_i.record_stream(s_epi)` so the caching allocator does not reuse the conv buffer early.
+   - At the end, make the main stream wait on `s_epi` before returning `out`.
+4. Leave cuDNN benchmark mode on. The autotuner runs per chunk shape during warmup, and all chunks share one shape.
+
+**Expected effect.** The epilogue of chunk `i` overlaps the dgrad of chunk `i+1`. The work is still DRAM-limited. Summed DRAM-busy time is roughly 0.63×1.64 + 0.89×2.34 ≈ 3.1 ms, so about 3.1–3.4 ms is the realistic floor for this pipeline, not the 1.6 ms SOL. Most of the exposed epilogue time should be hidden.
+
+**Scope.** Only the launch structure changes: stream split, chunking, and an `out` parameter. The arithmetic, layout, and vectorization are unchanged. Numerics are identical, since each element is computed the same way.
+
+Prediction: nhwc_to_nchw_epi_v4_kernel: 2.33 ms -> ~1.3 ms (exposed); total 4.34 ms -> ~3.4 ms; because the memory-bound epilogue and the compute-heavy dgrad currently run serialized on one stream, so DRAM is idle during dgrad and the tensor pipe is idle during the epilogue.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Wrap the generated code with ```python at the beginning and ``` at the end.
+Optimized code:

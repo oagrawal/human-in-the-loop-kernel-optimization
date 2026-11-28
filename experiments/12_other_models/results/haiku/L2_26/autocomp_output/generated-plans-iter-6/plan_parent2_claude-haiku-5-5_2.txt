@@ -1,0 +1,34 @@
+## Plan: multi-stream batch pipelining of the dgrad conv and the fused epilogue (Optimization 2)
+
+**Bottleneck.** The profile shows two kernels that run back to back on one stream:
+
+- `sm80_xmma_dgrad...` (ConvTranspose3d, 1.64 ms) has low occupancy (12%, 227 registers/thread), SM utilization of 37%, and tensor pipe at 23%. Its SMs and tensor cores are mostly idle.
+- `epi_tiled_transpose_vec_kernel` (2.32 ms) is already at the DRAM roofline (88% of peak). Its traffic is about 3.2 GB (read conv, read add, write out), so it cannot be made faster by code changes alone.
+
+The problem is serialization. The DRAM-bound epilogue cannot start until the whole dgrad finishes, so the dgrad's idle SM capacity goes unused while the epilogue runs, and the epilogue's bandwidth goes unused while the dgrad runs. Splitting the batch into chunks on separate CUDA streams lets chunk *i*'s epilogue overlap chunk *i+1*'s dgrad. The kernel itself is unchanged.
+
+**Why this is the only change in this phase.** A fully fused conv-plus-epilogue kernel would need a hand-written TF32 implicit GEMM, which is out of scope here. Lowering the cuDNN intermediate's DRAM traffic is also out of scope. Stream overlap is the single optimization applied.
+
+### Changes
+
+1. **C++ wrapper (cuda_src):** Change the entry point to `fused_bias_add_hardswish_mul_ndhwc_into(conv, add, bias, out)`. It writes into a caller-provided `out` and does not allocate.
+   - Set `N = conv.size(0)` and keep `grid = (S/32, N)`. Since batch is the outermost dimension in both NDHWC and NCDHW, a batch slice `[s:e]` is contiguous, so the kernel's `(n*S+s0)*C` and `(n*C+c)*S` indexing stays valid for each chunk with no kernel edits.
+   - Replace the `conv.contiguous(...)` conversion with a `TORCH_CHECK` that `conv` is already channels-last-3D. Do not add a fallback path.
+   - Keep the 16-byte alignment checks. Chunk offsets are multiples of `C*S*4 = 8 MB`, so alignment holds.
+   - Launch on `at::cuda::getCurrentCUDAStream()`. Inside a `torch.cuda.stream(st)` block, this becomes the chunk's stream automatically.
+
+2. **Python `ModelNew`:**
+   - In `__init__`, create a small pool of side streams, e.g. `self.streams = [torch.cuda.Stream() for _ in range(2)]`, and cache `self.conv_bias.contiguous()` once.
+   - In `forward`, convert `x` to channels-last-3D once. Allocate `out = torch.empty_like(add)` on the main stream.
+   - Record a `torch.cuda.Event` on the main stream after the layout conversion. Split the batch into 8 chunks of 16 samples.
+   - For chunk *i*, use stream `st = streams[i % 2]`:
+     - `st.wait_event(ready)`
+     - Inside `with torch.cuda.stream(st):`, run `conv = self.conv_transpose(x[s:e])`, then call the `_into` kernel with `conv`, `add[s:e]`, the bias, and `out[s:e]`.
+   - After the loop, call `main.wait_stream(st)` for each side stream before returning `out`. This makes the main stream wait for all chunks, so `out` is safe to use.
+   - Tensors created on a side stream (the conv chunk) are freed on that same stream, so the caching allocator needs no `record_stream` calls.
+
+3. **Unchanged:** the `ConvTranspose3d` configuration (`bias=False`, NDHWC input), the fused math `t * hardswish(t)`, the kernel's tile and vector-load structure, and the constructor's parameter initialization. The output stays semantically identical; only cuDNN's algorithm choice may vary slightly per chunk shape, which is within tolerance.
+
+4. **Tuning:** check chunk counts of 4, 8, and 16 and stream counts of 2 and 3. Pick the setting with the lowest end-to-end latency, measured with `torch.cuda.Event` timing, not the summed kernel time.
+
+Prediction: epi_tiled_transpose_vec_kernel (exposed wall time): 2.32 ms -> 1.8 ms; total 4.4 ms -> 3.6 ms (latency; profiler kernel sum stays near 5.1 ms because overlapped kernels still run); because the DRAM-bound epilogue was serialized behind the low-occupancy dgrad (12% occupancy, 37% SM), so its wall time was fully exposed and the dgrad's idle SM capacity was wasted.

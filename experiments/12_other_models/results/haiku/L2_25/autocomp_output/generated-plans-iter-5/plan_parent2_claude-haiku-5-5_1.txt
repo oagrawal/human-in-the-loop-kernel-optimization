@@ -1,0 +1,44 @@
+## Plan: Remove the layout-conversion passes over global memory (optimization 17)
+
+**Bottleneck.** The NHWC path makes three extra passes over full tensors. `x.contiguous(channels_last)` reads and writes the input (`direct_copy`, 1.00 ms). cuDNN's `convertTensor_kernel` adds another read and write of a large tensor (0.87 ms, DRAM 79%). Together these cost 1.87 ms, about 27% of the 6.92 ms GPU time. They do no useful arithmetic. The NHWC layout was chosen to avoid a transpose, but the conversions cost more than the transpose would.
+
+**Change.** Run the conv in its native NCHW layout and have the reduction kernel read NCHW directly. For a min over channels in NCHW, a thread per pixel with consecutive threads on consecutive `hw` is already coalesced. Each channel row `y[n, c, :]` is contiguous across the warp, so the NHWC/float4 requirement goes away.
+
+**Concrete steps.**
+
+1. **Python `forward`:** delete `x.contiguous(memory_format=torch.channels_last)` and `y.contiguous(memory_format=torch.channels_last)`. Keep `y = F.conv2d(x, self.conv.weight, None)` and pass `self.conv.bias.contiguous()` to the extension. Keep `cudnn.benchmark = True`, so the conv algorithm is still tuned for this fixed shape.
+
+2. **CUDA kernel:** replace the float4/NHWC kernel with a scalar NCHW version. One thread handles one output pixel `i = n*HW + hw`, so the output index matches the NCHW-contiguous `[N,1,H,W]` layout.
+   ```cuda
+   __global__ void fused_bias_min_tanh_nchw_kernel(const float* __restrict__ y,
+                                                   const float* __restrict__ bias,
+                                                   float* __restrict__ out,
+                                                   int C, int HW, int total) {
+       int i = blockIdx.x * blockDim.x + threadIdx.x;
+       if (i >= total) return;
+       int n = i / HW, hw = i - n * HW;
+       const float* base = y + (size_t)n * C * HW + hw;   // stride HW between channels
+       float m0 = INFINITY, m1 = INFINITY, m2 = INFINITY, m3 = INFINITY;
+       int c = 0;
+       #pragma unroll 4
+       for (; c + 4 <= C; c += 4) {                        // 4 independent minima for MLP
+           m0 = fminf(m0, base[(size_t)(c + 0) * HW] + __ldg(bias + c + 0));
+           m1 = fminf(m1, base[(size_t)(c + 1) * HW] + __ldg(bias + c + 1));
+           m2 = fminf(m2, base[(size_t)(c + 2) * HW] + __ldg(bias + c + 2));
+           m3 = fminf(m3, base[(size_t)(c + 3) * HW] + __ldg(bias + c + 3));
+       }
+       for (; c < C; ++c)
+           m0 = fminf(m0, base[(size_t)c * HW] + __ldg(bias + c));
+       float r = fminf(fminf(m0, m1), fminf(m2, m3));
+       out[i] = tanh2(r);                                  // tanh(tanh(.)) once per pixel
+   }
+   ```
+   Each `y` element is read exactly once and `out` is written once. The `C % 4` check is no longer needed.
+
+3. **C++ wrapper:** check `y.is_cuda()`, float32, `is_contiguous()` (NCHW), `bias.numel() == C`. Launch with `total = N*H*W` and `BLOCK = 256`, using `at::cuda::getCurrentCUDAStream()`, and keep `C10_CUDA_KERNEL_LAUNCH_CHECK()`.
+
+4. **Validation:** confirm in the profiler that cuDNN does not insert its own NCHW↔NHWC transform for the TF32 fprop kernel. If it does, the saving is smaller than predicted and the plan should be revisited. Numerics are unchanged, since the same min and tanh(tanh) are computed in the same order per pixel, up to float reassociation.
+
+**Scope.** Only the data path changes. The TF32 setting, the bias-free conv, and the tanh(tanh(min)) math stay as they are.
+
+Prediction: aten::copy_ (direct_copy) + cudnn convertTensor: 1.87 ms -> 0.00 ms; total 6.92 ms -> 5.05 ms; because the NHWC round-trip adds two extra full-tensor read/write passes over global memory that the NCHW-coalesced single-pass reduction eliminates.

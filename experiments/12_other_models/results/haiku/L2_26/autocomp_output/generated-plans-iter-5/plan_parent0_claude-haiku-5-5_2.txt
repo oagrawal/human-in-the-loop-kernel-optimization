@@ -1,0 +1,49 @@
+## Plan: Pipeline the batch across CUDA streams (optimization 7)
+
+**Bottleneck.** The forward pass runs two large kernels back to back on one stream:
+
+- `sm80_xmma_dgrad_implicit_gemm` (about 2.3 ms): low occupancy (13%, 227 registers), SM 37%, tensor pipe 23%, DRAM 63%.
+- `nhwc_to_nchw_epi_v4_kernel` (about 2.3 ms): DRAM 89%, SM 14%. Its traffic is about 3.2 GB (read conv 1.07 GB, read add 1.07 GB, write out 1.07 GB), so it already runs at the bandwidth roofline. Making this kernel faster alone is not possible without reducing bytes.
+
+While one kernel runs, the other leaves resources idle. The conv leaves most DRAM bandwidth unused during its compute-heavy phases, and the epilogue leaves the SMs nearly idle. Running them strictly in sequence wastes both.
+
+**Change.** Split the batch (N = 128) into 4 chunks of 32 samples. Give each chunk its own side stream so that the cuDNN conv for chunk i+1 overlaps the epilogue for chunk i.
+
+1. **Keep the kernel body unchanged.** The batch index comes from `blockIdx.z`, so the kernel works on any contiguous batch slice. Change only the C++ wrapper to take a preallocated `out` argument instead of allocating its own. This avoids a 1 GB `torch.cat` at the end.
+
+2. **Allocate `out` once** on the main stream, with the full NCDHW shape, as `torch.empty_like(add)`.
+
+3. **Create side streams in `__init__`** (`self.streams = [torch.cuda.Stream() for _ in range(4)]`).
+
+4. **Forward pass:**
+
+```python
+def forward(self, x, add_input):
+    main = torch.cuda.current_stream()
+    add = add_input.contiguous()
+    bias = self.conv_transpose.bias.contiguous()
+    out = torch.empty_like(add)
+    B = x.size(0)
+    cs = B // len(self.streams)  # 32 for B = 128
+    for i, s in enumerate(self.streams):
+        lo, hi = i * cs, (i + 1) * cs
+        s.wait_stream(main)              # inputs ready before the side stream starts
+        with torch.cuda.stream(s):
+            x_cl = x[lo:hi].contiguous(memory_format=torch.channels_last_3d)
+            conv = F.conv_transpose3d(x_cl, self.conv_transpose.weight, None,
+                                      self.conv_transpose.stride, self.conv_transpose.padding,
+                                      self.conv_transpose.output_padding)
+            conv = conv.contiguous(memory_format=torch.channels_last_3d)
+            fused_ext.fused_nhwc_epi_v4_cuda(conv, add[lo:hi], bias, out[lo:hi])
+    for s in self.streams:
+        main.wait_stream(s)              # join before returning
+    return out
+```
+
+5. **Wrapper changes:** `fused_nhwc_epi_v4_cuda(conv, add, bias, out)` checks that `out` is float32, contiguous, and 16-byte aligned, with the same shape as `conv`. It launches on `getCurrentCUDAStream()`, which is the side stream inside the `with` block. Chunk boundaries are multiples of 16 bytes, so the float4 alignment checks still hold. Add `assert B % 4 == 0`.
+
+**Why this is safe.** Each chunk's tensors are allocated and freed on the stream that uses them, so no `record_stream` calls are needed. `out` is allocated on the main stream before the fork and joined back before return. The math is identical per element, so the numerics match the original.
+
+**Expected effect.** The conv and the epilogue together move about 4 GB through DRAM. At 1381 GB/s that is roughly 3 ms of pure transfer, which is the floor when the two phases overlap. Today they run serially and take about 4.4 ms. Overlap should hide much of the conv's low-occupancy time behind the bandwidth-bound epilogue. Some slowdown is expected per kernel, because the two phases now compete for DRAM and the conv loses some cuDNN efficiency at batch 32.
+
+Prediction: nhwc_to_nchw_epi_v4_kernel (overlapped with dgrad conv): 2.29 ms -> ~2.3 ms, now hidden under the conv on a second stream; total 4.4 ms -> ~3.6 ms; because the conv and epilogue currently run back-to-back, leaving DRAM idle during the conv's low-occupancy phases and the SMs idle during the 2.3 ms epilogue.

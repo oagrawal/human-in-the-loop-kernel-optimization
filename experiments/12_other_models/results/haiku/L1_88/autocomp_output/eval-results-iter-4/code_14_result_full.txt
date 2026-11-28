@@ -1,0 +1,460 @@
+{'correct': True, 'latency': 0.431}
+Prev latency: 0.423
+New latency: 0.431
+Plan: ## Phase 4 plan: loop unrolling for memory-level parallelism
+
+**Optimization applied: #7, loop unrolling (`#pragma unroll`)**
+
+### Diagnosis
+
+- The kernel moves 537 MB and reaches 87% of DRAM peak. The T_SOL floor is 0.39 ms, and the kernel takes 0.40 ms. Only about 0.01 ms of kernel time is recoverable, so the remaining gap is mostly in how efficiently the memory system is kept busy.
+- The grid-stride loop body is `load float4 → 4× gelu_f → store float4`, one chunk per iteration. The compiler cannot easily hoist the next iteration's load above the current store, so each thread tends to have a single 16-byte load in flight. The memory system needs enough outstanding requests to cover DRAM latency at 1.38 TB/s, and a single load per thread leaves some of that bandwidth unused.
+- Occupancy is already 93% and there are no spills (29 registers), so the goal is more bytes in flight per thread without losing resident warps.
+- The tail kernel is never launched for this shape (numel is divisible by 4), so it is not a factor here.
+
+### Change
+
+In `gelu_fwd_kernel`, process `UNROLL = 4` float4 chunks per loop iteration. Issue all loads first, then compute and store. Keep the same coalesced layout, where adjacent threads touch adjacent float4s, and keep the bounds guard.
+
+```cuda
+constexpr int UNROLL = 4;
+
+__global__ void gelu_fwd_kernel(const float4* __restrict__ in,
+                                float4* __restrict__ out,
+                                int64_t n4) {
+    int64_t idx    = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n4; i += stride * UNROLL) {
+        float4 v[UNROLL];
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            int64_t j = i + u * stride;
+            v[u] = (j < n4) ? in[j] : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) {
+                float4 r;
+                r.x = gelu_f(v[u].x);
+                r.y = gelu_f(v[u].y);
+                r.z = gelu_f(v[u].z);
+                r.w = gelu_f(v[u].w);
+                out[j] = r;
+            }
+        }
+    }
+}
+```
+
+Everything else stays the same: the host wrapper, the launch configuration (256 threads, blocks capped at 4096), the scalar tail kernel, the `gelu_f` math, and the `ModelNew` interface. The grid-stride bounds still handle any n4, so no separate fallback path is needed.
+
+### Verification and risk
+
+- Check with `-Xptxas -v` and Nsight Compute that registers stay at or near 32 per thread, which keeps occupancy near 100%. If unrolling pushes register use well above that, reduce `UNROLL` to 2 at compile time. This is a tuning choice, not a runtime fallback.
+- Confirm that DRAM throughput rises toward 90–95% of peak and that the output matches the original within FP32 tolerance.
+- Expected gain is modest because the kernel is already near the bandwidth ceiling. The main benefit is a higher fraction of peak DRAM bandwidth.
+
+Prediction: gelu_fwd_kernel: 0.40 ms -> 0.39 ms; total 0.42 ms -> 0.41 ms; because the kernel runs at 87% of DRAM peak with only one 16-byte load in flight per thread, so unrolling adds outstanding loads to close part of the gap to the 0.39 ms bandwidth floor.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
+
+# From https://github.com/karpathy/minGPT/blob/master/mingpt/model.py
+
+class ModelNew(nn.Module):
+    """
+    Implementation of the GELU activation function currently in Google BERT repo (identical to OpenAI GPT).
+    Reference: Gaussian Error Linear Units (GELU) paper: https://arxiv.org/abs/1606.08415
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x):
+        return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
+
+batch_size = 8192
+dim = 8192
+
+def get_inputs():
+    return [torch.rand(batch_size, dim)]
+
+def get_init_inputs():
+    return []''',
+score=3.55,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 3.54 ms):', 'GPU kernels: void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, float, at::native... 1.17 ms (33%); void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul... 0.59 ms (17%); void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native... 0.59 ms (17%); void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<float>, std::array<char... 0.39 ms (11%); void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::pow_tensor_scalar_kern... 0.39 ms (11%); void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{l... 0.39 ms (11%)', 'PyTorch operators (self GPU time): aten::mul 1.76 ms (50%); aten::add 0.99 ms (28%); aten::pow 0.39 ms (11%); aten::tanh 0.39 ms (11%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void vectorized_elementwise_kernel<4, BinaryFunctor<float, float, float, binary_interna...: 0.58 ms, DRAM 88% of peak, SM 3%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 32 registers/thread', 'void vectorized_elementwise_kernel<4, CUDAFunctor_add<float>, array<char *, 3>, 0>(int,...: 0.58 ms, DRAM 88% of peak, SM 3%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 32 registers/thread', 'void vectorized_elementwise_kernel<4, AUnaryFunctor<float, float, float, binary_interna...: 0.40 ms, DRAM 88% of peak, SM 3%, occupancy 85%, tensor pipe 0%, L1 hit 0%, L2 hit 63%, 28 registers/thread', 'void vectorized_elementwise_kernel<4, tanh_kernel_cuda(TensorIteratorBase &)::[lambda()...: 0.38 ms, DRAM 89% of peak, SM 17%, occupancy 83%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 31 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''## Diagnosis
+
+The GELU expression is written as a chain of separate PyTorch ops: `pow`, `mul`, `add`, `mul`, `tanh`, `add`, `mul`, and `mul`. Each one is a separate CUDA kernel that reads a full 268 MB tensor (8192×8192 FP32) from DRAM and writes a full 268 MB tensor back. That is roughly 8 round trips, about 4.3 GB of traffic, against the 537 MB minimum (one read of `x` and one write of `y`).
+
+The profile confirms this. The kernels are at about 88% of peak DRAM bandwidth, so they are memory-bound, and the 3.55 ms runtime is about 9× the 0.39 ms floor. Almost all of the gap comes from intermediate tensors being materialized in global memory. Nothing is wrong with the individual kernels.
+
+## Chosen optimization
+
+**Convert the PyTorch operation to inline CUDA C++ code.** Replace the whole GELU expression with one custom `__global__` kernel, built with `torch.utils.cpp_extension.load_inline`. The kernel reads each input element once, computes the full tanh-GELU in registers, and writes each output element once. This removes all intermediate tensors and brings the traffic down to the 537 MB minimum.
+
+## Plan
+
+1. **Keep the interface unchanged.** `ModelNew` keeps the same name, `__init__`, `get_inputs`, `get_init_inputs`, and the shapes. `forward(x)` returns the same result.
+
+2. **Write the CUDA source (`cuda_sources`).**
+   - Define a device helper `gelu_f(float v)` that computes `0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)))`. Using `v*v*v` instead of `pow(v, 3)` is equivalent and avoids the slower `pow` path.
+   - Define `gelu_fwd_kernel(const float4* __restrict__ in, float4* __restrict__ out, int64_t n4)` with a grid-stride loop. Each thread loads a `float4`, applies `gelu_f` to the four components, and stores a `float4`. This gives 16-byte vectorized accesses that saturate DRAM.
+   - Handle the remainder when `numel % 4 != 0` with a scalar tail. Here `numel = 67108864` is divisible by 4, but the tail keeps the code general. The tail can be a second loop in the same kernel that runs over the last `n % 4` elements with scalar `float` accesses.
+   - Define the host wrapper `torch::Tensor gelu_cuda(torch::Tensor x)`. It should:
+     - `TORCH_CHECK` that the input is CUDA, FP32, and contiguous.
+     - Allocate `out = torch::empty_like(x)`.
+     - Use 256 threads per block and `blocks = min(ceil(n4 / 256), some cap such as 4096)`.
+     - Launch on `at::cuda::getCurrentCUDAStream()`, which requires `#include <ATen/cuda/CUDAContext.h>`.
+
+3. **Write the C++ declaration (`cpp_sources`).** Use `torch::Tensor gelu_cuda(torch::Tensor x);`.
+
+4. **Build the extension at import time.** Call `load_inline(name="gelu_ext", cpp_sources=..., cuda_sources=..., functions=["gelu_cuda"], extra_cuda_cflags=["-O3"])` at module level, not inside `forward`. Do not use `--use_fast_math`, because it can change the `tanhf` accuracy and erode the numerical match to the reference.
+
+5. **Rewrite `ModelNew.forward`.** Replace the PyTorch expression with `return _gelu_ext.gelu_cuda(x)`. Keep the `ModelNew` class as the only exported class. Do not add a fallback to the original PyTorch path.
+
+## Expected outcome
+
+- Only one kernel launch per forward call, with a single read and a single write of 268 MB each.
+- Predicted runtime about 0.40–0.45 ms, roughly 1.0–1.15× T_SOL, down from 3.55 ms. That is about an 8× speedup.
+- Results should match the reference within FP32 tolerance. The only numerical difference is the `v*v*v` form versus `pow`, and `tanhf` versus the library `tanh`, both of which are at the ULP level.
+
+## Pitfalls to avoid
+
+- Do not compute with `float4` on non-contiguous or misaligned tensors. The `.is_contiguous()` check in the wrapper and the use of `empty_like` (which gives aligned storage) cover this.
+- Keep the constant `sqrt(2/pi)` as a precomputed float literal so the reference formula is reproduced exactly.
+- Do not launch the kernel with an unbounded grid. The grid-stride loop handles any size within the cap.''',
+code='''import math
+
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+gelu_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+// tanh-approximation GELU, FP32, computed entirely in registers.
+__device__ __forceinline__ float gelu_f(float v) {
+    const float k = 0.7978845608028654f;   // sqrt(2/pi)
+    const float c = 0.044715f;
+    float inner = k * (v + c * v * v * v);
+    return 0.5f * v * (1.0f + tanhf(inner));
+}
+
+// Vectorized main body: each thread processes float4 chunks with a grid-stride loop.
+__global__ void gelu_fwd_kernel(const float4* __restrict__ in,
+                                float4* __restrict__ out,
+                                int64_t n4) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n4; i += stride) {
+        float4 v = in[i];
+        float4 r;
+        r.x = gelu_f(v.x);
+        r.y = gelu_f(v.y);
+        r.z = gelu_f(v.z);
+        r.w = gelu_f(v.w);
+        out[i] = r;
+    }
+}
+
+// Scalar tail for numel % 4 != 0.
+__global__ void gelu_tail_kernel(const float* __restrict__ in,
+                                 float* __restrict__ out,
+                                 int64_t start,
+                                 int64_t n) {
+    int64_t i = start + (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = gelu_f(in[i]);
+    }
+}
+
+torch::Tensor gelu_cuda(torch::Tensor x) {
+    TORCH_CHECK(x.is_cuda(), "gelu_cuda: input must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32, "gelu_cuda: input must be float32");
+    TORCH_CHECK(x.is_contiguous(), "gelu_cuda: input must be contiguous");
+
+    auto out = torch::empty_like(x);
+    const int64_t n = x.numel();
+    const int64_t n4 = n / 4;
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    const int threads = 256;
+
+    if (n4 > 0) {
+        int64_t blocks = (n4 + threads - 1) / threads;
+        if (blocks > 4096) blocks = 4096;
+        gelu_fwd_kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+            reinterpret_cast<const float4*>(x.data_ptr<float>()),
+            reinterpret_cast<float4*>(out.data_ptr<float>()),
+            n4);
+    }
+
+    const int64_t tail_start = n4 * 4;
+    const int64_t tail = n - tail_start;
+    if (tail > 0) {
+        int64_t blocks = (tail + threads - 1) / threads;
+        gelu_tail_kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+            x.data_ptr<float>(),
+            out.data_ptr<float>(),
+            tail_start,
+            n);
+    }
+
+    return out;
+}
+"""
+
+gelu_cpp_source = "torch::Tensor gelu_cuda(torch::Tensor x);"
+
+_gelu_ext = load_inline(
+    name="gelu_ext",
+    cpp_sources=gelu_cpp_source,
+    cuda_sources=gelu_cuda_source,
+    functions=["gelu_cuda"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Implementation of the GELU activation function (tanh approximation),
+    fused into a single custom CUDA kernel.
+    Reference: Gaussian Error Linear Units (GELU) paper: https://arxiv.org/abs/1606.08415
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+
+    def forward(self, x):
+        return _gelu_ext.gelu_cuda(x)
+
+
+batch_size = 8192
+dim = 8192
+
+
+def get_inputs():
+    return [torch.rand(batch_size, dim, device="cuda", dtype=torch.float32)]
+
+
+def get_init_inputs():
+    return []
+''',
+score=0.423,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 0.40 ms):', 'GPU kernels: gelu_fwd_kernel(float4 const*, float4*, long) 0.40 ms (100%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'gelu_fwd_kernel(const float4 *, float4 *, long): 0.39 ms, DRAM 87% of peak, SM 29%, occupancy 93%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 29 registers/thread'],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None),
+plan='''## Phase 4 plan: loop unrolling for memory-level parallelism
+
+**Optimization applied: #7, loop unrolling (`#pragma unroll`)**
+
+### Diagnosis
+
+- The kernel moves 537 MB and reaches 87% of DRAM peak. The T_SOL floor is 0.39 ms, and the kernel takes 0.40 ms. Only about 0.01 ms of kernel time is recoverable, so the remaining gap is mostly in how efficiently the memory system is kept busy.
+- The grid-stride loop body is `load float4 → 4× gelu_f → store float4`, one chunk per iteration. The compiler cannot easily hoist the next iteration\'s load above the current store, so each thread tends to have a single 16-byte load in flight. The memory system needs enough outstanding requests to cover DRAM latency at 1.38 TB/s, and a single load per thread leaves some of that bandwidth unused.
+- Occupancy is already 93% and there are no spills (29 registers), so the goal is more bytes in flight per thread without losing resident warps.
+- The tail kernel is never launched for this shape (numel is divisible by 4), so it is not a factor here.
+
+### Change
+
+In `gelu_fwd_kernel`, process `UNROLL = 4` float4 chunks per loop iteration. Issue all loads first, then compute and store. Keep the same coalesced layout, where adjacent threads touch adjacent float4s, and keep the bounds guard.
+
+```cuda
+constexpr int UNROLL = 4;
+
+__global__ void gelu_fwd_kernel(const float4* __restrict__ in,
+                                float4* __restrict__ out,
+                                int64_t n4) {
+    int64_t idx    = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n4; i += stride * UNROLL) {
+        float4 v[UNROLL];
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            int64_t j = i + u * stride;
+            v[u] = (j < n4) ? in[j] : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) {
+                float4 r;
+                r.x = gelu_f(v[u].x);
+                r.y = gelu_f(v[u].y);
+                r.z = gelu_f(v[u].z);
+                r.w = gelu_f(v[u].w);
+                out[j] = r;
+            }
+        }
+    }
+}
+```
+
+Everything else stays the same: the host wrapper, the launch configuration (256 threads, blocks capped at 4096), the scalar tail kernel, the `gelu_f` math, and the `ModelNew` interface. The grid-stride bounds still handle any n4, so no separate fallback path is needed.
+
+### Verification and risk
+
+- Check with `-Xptxas -v` and Nsight Compute that registers stay at or near 32 per thread, which keeps occupancy near 100%. If unrolling pushes register use well above that, reduce `UNROLL` to 2 at compile time. This is a tuning choice, not a runtime fallback.
+- Confirm that DRAM throughput rises toward 90–95% of peak and that the output matches the original within FP32 tolerance.
+- Expected gain is modest because the kernel is already near the bandwidth ceiling. The main benefit is a higher fraction of peak DRAM bandwidth.
+
+Prediction: gelu_fwd_kernel: 0.40 ms -> 0.39 ms; total 0.42 ms -> 0.41 ms; because the kernel runs at 87% of DRAM peak with only one 16-byte load in flight per thread, so unrolling adds outstanding loads to close part of the gap to the 0.39 ms bandwidth floor.''',
+code='''import math
+
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+gelu_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+// tanh-approximation GELU, FP32, computed entirely in registers.
+__device__ __forceinline__ float gelu_f(float v) {
+    const float k = 0.7978845608028654f;   // sqrt(2/pi)
+    const float c = 0.044715f;
+    float inner = k * (v + c * v * v * v);
+    return 0.5f * v * (1.0f + tanhf(inner));
+}
+
+// Number of float4 chunks each thread issues per loop iteration.
+// All loads are issued before any compute/store to keep more bytes in flight.
+constexpr int UNROLL = 4;
+
+// Vectorized main body: grid-stride loop over float4 chunks, unrolled by UNROLL.
+// Adjacent threads still touch adjacent float4s (coalesced).
+__global__ void gelu_fwd_kernel(const float4* __restrict__ in,
+                                float4* __restrict__ out,
+                                int64_t n4) {
+    int64_t idx    = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n4; i += stride * UNROLL) {
+        float4 v[UNROLL];
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            int64_t j = i + u * stride;
+            v[u] = (j < n4) ? in[j] : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) {
+                float4 r;
+                r.x = gelu_f(v[u].x);
+                r.y = gelu_f(v[u].y);
+                r.z = gelu_f(v[u].z);
+                r.w = gelu_f(v[u].w);
+                out[j] = r;
+            }
+        }
+    }
+}
+
+// Scalar tail for numel % 4 != 0.
+__global__ void gelu_tail_kernel(const float* __restrict__ in,
+                                 float* __restrict__ out,
+                                 int64_t start,
+                                 int64_t n) {
+    int64_t i = start + (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = gelu_f(in[i]);
+    }
+}
+
+torch::Tensor gelu_cuda(torch::Tensor x) {
+    TORCH_CHECK(x.is_cuda(), "gelu_cuda: input must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32, "gelu_cuda: input must be float32");
+    TORCH_CHECK(x.is_contiguous(), "gelu_cuda: input must be contiguous");
+
+    auto out = torch::empty_like(x);
+    const int64_t n = x.numel();
+    const int64_t n4 = n / 4;
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    const int threads = 256;
+
+    if (n4 > 0) {
+        int64_t blocks = (n4 + threads - 1) / threads;
+        if (blocks > 4096) blocks = 4096;
+        gelu_fwd_kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+            reinterpret_cast<const float4*>(x.data_ptr<float>()),
+            reinterpret_cast<float4*>(out.data_ptr<float>()),
+            n4);
+    }
+
+    const int64_t tail_start = n4 * 4;
+    const int64_t tail = n - tail_start;
+    if (tail > 0) {
+        int64_t blocks = (tail + threads - 1) / threads;
+        gelu_tail_kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+            x.data_ptr<float>(),
+            out.data_ptr<float>(),
+            tail_start,
+            n);
+    }
+
+    return out;
+}
+"""
+
+gelu_cpp_source = "torch::Tensor gelu_cuda(torch::Tensor x);"
+
+_gelu_ext = load_inline(
+    name="gelu_ext",
+    cpp_sources=gelu_cpp_source,
+    cuda_sources=gelu_cuda_source,
+    functions=["gelu_cuda"],
+    extra_cuda_cflags=["-O3"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Implementation of the GELU activation function (tanh approximation),
+    fused into a single custom CUDA kernel with UNROLL-way memory-level parallelism.
+    Reference: Gaussian Error Linear Units (GELU) paper: https://arxiv.org/abs/1606.08415
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+
+    def forward(self, x):
+        return _gelu_ext.gelu_cuda(x)
+
+
+batch_size = 8192
+dim = 8192
+
+
+def get_inputs():
+    return [torch.rand(batch_size, dim, device="cuda", dtype=torch.float32)]
+
+
+def get_init_inputs():
+    return []
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None)

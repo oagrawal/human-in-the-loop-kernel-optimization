@@ -1,0 +1,62 @@
+## Plan: Fold the bias add into the existing inline CUDA epilogue kernel
+
+### What the profile shows
+
+`nn.ConvTranspose3d` defaults to `bias=True`. cuDNN computes the transposed convolution without the bias, and PyTorch then runs a separate `at::add_` pass over the full output tensor to add the per-channel bias. That is the `elementwise_kernel<..., CUDAFunctor_add>` at 2.19 ms (22%) and `aten::add_` at 2.19 ms. It reads and writes the entire ~1 GB conv output (about 128×64×32³ floats) just to add one scalar per channel.
+
+The custom `epi_vec4_kernel` then reads that same tensor again to compute `t = conv + add` and the hardswish product. The bias add is therefore a standalone memory-bound pass that could be merged into the kernel that already touches every element.
+
+### Optimization chosen
+
+**Convert the PyTorch bias add (`aten::add_`) into the inline CUDA C++ epilogue.** The bias moves into `epi`, so `t = conv + bias[c] + add` and `out = t * hardswish(t)` are computed in one pass.
+
+### Changes
+
+**1. CUDA kernels.** Add a `const float* __restrict__ bias` argument plus `int64_t DHW` and `int C` to both kernels. For NCDHW layout, the channel of linear element `e` is `(e / DHW) % C`.
+
+```cuda
+__global__ void epi_bias_vec4_kernel(const float4* __restrict__ c,
+                                     const float* __restrict__ bias,
+                                     const float4* __restrict__ a,
+                                     float4* __restrict__ o,
+                                     int64_t n4, int64_t DHW, int C) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = idx; i < n4; i += stride) {
+        int64_t e = i * 4;
+        float b = bias[(e / DHW) % C];   // all 4 lanes share a channel when DHW % 4 == 0
+        float4 cv = c[i], av = a[i], ov;
+        ov.x = epi(cv.x + b, av.x);
+        ov.y = epi(cv.y + b, av.y);
+        ov.z = epi(cv.z + b, av.z);
+        ov.w = epi(cv.w + b, av.w);
+        o[i] = ov;
+    }
+}
+```
+
+The scalar tail kernel gets the same change: `b = bias[(i / DHW) % C]`.
+
+**2. Host function.** Change the signature to `fused_bias_hardswish_mul(conv, bias, add)`. Add these checks:
+- `bias` is CUDA, float32, contiguous, and has `numel() == C`.
+- `DHW = conv.size(2) * conv.size(3) * conv.size(4)` and `C = conv.size(1)`.
+- `DHW % 4 == 0`, which guarantees each float4 stays within one channel. The shape here (32³) satisfies this. Enforce it with `TORCH_CHECK` rather than adding a second path.
+
+Update `cpp_src` to match the new signature, and keep `functions=[...]` pointing at the new name.
+
+**3. Python module.**
+- Build the transposed conv with `bias=False`, so cuDNN and `at::add_` no longer add a bias.
+- Add `self.conv_bias = nn.Parameter(torch.empty(out_channels))`, initialized with `uniform_(-b, b)`, where `b = 1/sqrt(out_channels * kernel_size**3)`. This matches PyTorch's default init for ConvTranspose3d, so the module keeps the same distribution of parameters.
+- Keep `self.bias` for parity, since it is unused in forward.
+- In `forward`:
+  ```python
+  x = self.conv_transpose(x).contiguous()
+  return fused_ext.fused_bias_hardswish_mul(x, self.conv_bias.contiguous(), add_input.contiguous())
+  ```
+
+### Expected effect and correctness
+
+- Removes the 2.19 ms `add_` pass. Its memory traffic is one full read and write of the conv output. The bias read in the fused kernel is a handful of floats per channel and hits cache, so it adds negligible traffic.
+- The fused kernel stays memory-bound, so GPU time should drop from about 10.0 ms to roughly 7.5–8 ms in the profile, with the latency improving proportionally.
+- Semantics are preserved: `epi(conv + bias, add)` equals the original `(conv + bias) + add` followed by the hardswish product, up to float reordering within tolerance.
+- Out of scope: the 2.38 ms `nhwcToNchwKernel` from cuDNN's internal layout conversion, and the transposed-conv GEMM itself. Those are not addressed by this change.

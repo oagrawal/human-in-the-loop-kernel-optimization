@@ -1,0 +1,40 @@
+## Plan: Replace the cuDNN convolution with a fused inline-CUDA implicit-GEMM convolution (TF32 tensor cores) plus the min/tanh epilogue
+
+### Inefficiencies in the current code
+
+1. **The convolution is still a PyTorch op.** `F.conv2d` dispatches to cuDNN's `implicit_convolve_sgemm` kernel. It takes 14.1 ms, which is 90% of GPU time and about 24× T_SOL. That kernel runs on FP32 CUDA cores at roughly 10.8 TFLOP/s, about 60% of the 18 TFLOP/s FP32 peak, and never uses the A100's tensor cores (129 TF32 TFLOP/s).
+2. **The conv output makes a round trip through DRAM.** The 128×64×254×254 FP32 intermediate is about 1.06 GB. It is written by the conv and read back by the epilogue kernel, which costs roughly 1.5 ms of DRAM traffic. The epilogue then reduces it to a single channel.
+3. **The epilogue is a separate kernel.** The 1.61 ms `fused_bias_min_tanh_kernel` exists only because the conv output was materialized.
+
+### Change
+
+Convert the convolution itself into an inline CUDA kernel, `fused_conv_min_tanh_kernel`, that computes the conv, adds bias, takes the min over the 64 output channels, applies tanh twice, and writes only the `[N, 1, 254, 254]` result. `ModelNew.forward` passes `x`, `self.conv.weight`, and `self.conv.bias` directly to this kernel, and the `F.conv2d` call and the old epilogue kernel are removed. The kernel is specialized to Cin=16, Cout=64, K=3, and the wrapper checks these shapes with `TORCH_CHECK`.
+
+### Kernel design
+
+**Implicit GEMM view.** Treat the convolution as a GEMM with M = pixels (N·OH·OW), N = Cout = 64, and K = Cin·9 = 144, with k = c·9 + kh·3 + kw. Use `nvcuda::wmma` with TF32 fragments of shape m16n16k8, with FP32 accumulation.
+
+**Block tile.** Each block computes 64 consecutive output pixels in one output row (`ow0 = 0, 64, 128, 192`, with the last tile ragged at 254 wide, handled by zero-filling out-of-range A rows and guarding the output write) across all 64 channels. Use 4 warps (128 threads). Warp w owns pixels 16w..16w+15 and holds four 16×16 accumulator fragments covering the 64 channels.
+
+**Shared memory (dynamic, about 75 KB, opted in via `cudaFuncSetAttribute`):**
+- `B_s[144][64]`: the weights, transposed on load from `w[n·144 + k]` to `[k][n]`, each value rounded with `wmma::__float_to_tf32`. Size is 36.9 KB.
+- `A_s[64][148]`: the im2col tile for the current block, TF32-rounded, with row stride 148 (a multiple of 4 for the wmma ldm requirement, and padded against bank conflicts). Size is 37.9 KB.
+- `bias_s[64]`: the bias, 256 B.
+- The accumulator staging buffer `C_s` (64 channels × 68 floats, about 17 KB) reuses the `A_s` region after a `__syncthreads()`.
+
+**Building A_s.** Each thread gathers `x[n][c][oh+kh][ow0+p+kw]` (zero if out of bounds), with consecutive threads on consecutive `ow` so global reads coalesce. Each input value is reused across 9 kernel taps through L1/L2.
+
+**Main loop.** Run 18 K-steps of 8. Each warp loads one A fragment (16×8, row-major, ldm 148) and four B fragments (8×16, row-major, ldm 64 from `B_s`), then issues four `mma_sync` operations.
+
+**Epilogue (fused).**
+- Store the accumulators with `store_matrix_sync` using `mem_col_major` and ldm 68, so `C_s` is laid out as `[channel][pixel]`.
+- Thread p (one per pixel, 64 threads active) computes `m = min_c (C_s[c][p] + bias_s[c])`. Because consecutive threads read consecutive `p`, these shared-memory reads are conflict-free.
+- Write `out = tanhf(tanhf(m))` to `out[n][oh][ow0+p]`, which is a coalesced store.
+
+**Persistent grid.** Launch about 2 blocks per SM and loop over tiles with a grid-stride. Each block loads `B_s` once and reuses it across tiles. Without this, each of the roughly 129k tiles would re-read 36.9 KB of weights from L2, about 4.7 GB of traffic.
+
+### Expected effect
+
+- The cuDNN conv (14.1 ms) and the separate epilogue kernel (1.6 ms) are replaced by one kernel. The 1 GB intermediate is never written.
+- TF32 tensor cores raise the peak from 18 to 129 TFLOP/s. At about 40–50% of TF32 peak on the 152 GFLOP of work, the kernel should take roughly 2.5–4 ms, down from 15.7 ms of GPU time.
+- The main risk is numerical: TF32 rounds inputs to a 10-bit mantissa. The baseline already permits TF32 for cuDNN convolutions by default (`torch.backends.cudnn.allow_tf32` is True), and the output is bounded by tanh, so errors should stay around 1e-3. Validate against the original model with a tolerance around 1e-2 before finalizing.

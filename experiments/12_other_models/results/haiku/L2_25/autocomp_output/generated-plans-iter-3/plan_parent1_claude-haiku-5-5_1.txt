@@ -1,0 +1,45 @@
+## Plan: Replace the cuDNN convolution with a custom Tensor Core implicit-GEMM kernel (Optimization 10)
+
+### Where the time goes
+
+- **`implicit_convolve_sgemm`, 14.12 ms (90% of GPU time).** This is cuDNN's FP32 SIMT kernel. The convolution is 152.2 GFLOP. At the FP32 peak of 18 TFLOP/s the floor is about 8.5 ms, and the kernel achieves roughly 10.8 TFLOP/s. The Nsight numbers show SM 80% busy with tensor pipe 1%, so the SMs are busy on scalar FMAs and no Tensor Core work is happening.
+- **`fused_bias_min_tanh_kernel`, 1.61 ms.** This is already near its memory limit (DRAM 87%), so it is not the target of this phase.
+
+The 152 GFLOP convolution should run on Tensor Cores. TF32 dense peak is 129 TFLOP/s, which gives a compute floor of about 1.2 ms.
+
+### Why a custom kernel instead of a flag
+
+`torch.backends.cudnn.allow_tf32` already defaults to True, and cuDNN still selects the SGEMM kernel for this shape (16 input channels, 3×3 kernel, NCHW). Flipping flags will not reliably change that choice. I will write the convolution as an implicit GEMM with `nvcuda::wmma` TF32 fragments in a `__global__` kernel compiled through `load_inline`.
+
+### GEMM mapping
+
+- Output pixels: M = N·Ho·Wo = 128·254·254 = 8,258,048
+- Output channels: N = 64
+- Reduction: K = Cin·3·3 = 144, with k = c·9 + kh·3 + kw
+
+Im2col is not an option. Materializing the unfolded input would take about 4.8 GB. Instead, the kernel gathers the A tile directly from `x`.
+
+### Kernel design
+
+1. **Block tile:** BM = 128 output pixels × BN = 64 output channels, with 256 threads (8 warps). Each warp owns a 16×64 slice, which is four 16×16 fp32 accumulator fragments (32 registers). Pixels in a tile are consecutive `wo` values within one `(n, ho)` row. Handle the row tail (254 is not a multiple of 128) with bounds masks.
+2. **Weights in shared memory:** At block start, load the weights into shared memory once as a K-major [144 × 64] matrix, transposed from `[Cout, Cin, 3, 3]`, with a small row pad to avoid bank conflicts. That is about 41 KB, so occupancy stays at several blocks per SM.
+3. **A tile gather:** For each K-step of 8, each thread loads its A elements from `x` at `((n·C + c)·H + ho + kh)·W + wo + kw`. Consecutive threads map to consecutive `wo`, so global loads are coalesced. Use double-buffered shared memory (about 8 KB) so the next gather overlaps the current MMA.
+4. **MMA:** Convert A and B to TF32 with `wmma::__float_to_tf32` and run `wmma::mma_sync` with 16×16×8 fragments over 18 K-steps (144 / 8).
+5. **Epilogue:** Stage the accumulators through shared memory (about 32 KB, can reuse the A buffers after the K-loop). Write the raw conv output (no bias) to `y` with shape `[N, 64, 254, 254]` in NCHW. Consecutive threads write consecutive `wo`, so stores are coalesced.
+6. **Launch:** Grid = (ceil(254/128) tiles per row) × 254 rows × 128 images, on the current stream. Add `-O3` and `-use_fast_math` only if numerical checks pass.
+
+### What stays the same
+
+- The `fused_bias_min_tanh_kernel` epilogue is unchanged. It still takes the raw conv output and the bias, so bias addition, channel min, and both tanh calls behave as before.
+- `ModelNew.forward` becomes `y = conv_tc.conv_forward(x, self.conv.weight)` followed by `fused_epilogue.fused_min_tanh_cuda(y, self.conv.bias)`. The `nn.Conv2d` module still holds the parameters, so weight initialization and semantics are preserved.
+
+### Numerics
+
+TF32 keeps a 10-bit mantissa and accumulates in FP32. Compared with the FP32 cuDNN result, the relative error on the conv output is about 1e-3. After the min and two tanh calls, the output range is bounded to (-0.77, 0.77), so the error should fit a typical tolerance of about 1e-2. Validate against the original module with random inputs before accepting the change.
+
+### Expected effect
+
+- The tensor-core kernel should reach about 40% of TF32 peak with K = 144. That is about 3 ms, versus 14.1 ms now. The floor from the 1.06 GB output write alone is about 0.77 ms, so the estimate is reasonable.
+- The epilogue remains at 1.61 ms.
+
+Prediction: implicit_convolve_sgemm (cuDNN FP32 conv) -> custom TF32 tensor-core implicit-GEMM conv kernel: 14.12 ms -> 3.0 ms; total 15.73 ms -> 4.6 ms; because the convolution runs on FP32 SIMT cores at about 10.8 TFLOP/s with tensor pipe at 1%, and moving it to TF32 Tensor Cores removes that bottleneck.

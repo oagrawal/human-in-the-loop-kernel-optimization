@@ -1,0 +1,33 @@
+## Plan: Tile the batch so the conv intermediate stays in L2
+
+**Selected optimization: #8, Tile operations for optimal cache utilization.**
+
+### What the profile shows
+
+The largest gap is not the TF32 convolution itself. It is the 2.12 GB conv output, which is written to DRAM and then read back by the min kernel:
+
+- The output is 128 × 64 × 254 × 254 × 4 B ≈ 2.12 GB.
+- `min_bias_tanh2_nhwc_kernel` reads all of it from DRAM. It runs at 87% of DRAM peak, so it is bandwidth-bound at about 1.61 ms (roughly 2.1 GB / 1.38 TB/s ≈ 1.5 ms).
+- The input layout copy (`direct_copy`, 0.99 ms) and cuDNN's `convertTensor` (0.88 ms) each stream the 537 MB input through DRAM.
+
+Each image's conv output is only about 16.5 MB, and the A100 L2 is 40 MB. If the batch is processed in small tiles, each tile's conv output can stay L2-resident until the min kernel consumes it, so the min kernel reads from L2 instead of DRAM.
+
+### Changes
+
+1. **Tile over the batch in `ModelNew.forward`.** Preallocate `out = torch.empty(N, 1, H, W)`. Loop over chunks of `CB = 1` image. For each chunk:
+   - `xc = x[i:i+CB].contiguous(memory_format=torch.channels_last)`. The input layout copy then writes into L2, and the conv reads it from there.
+   - `yc = F.conv2d(xc, weight_cl)`, the NHWC cuDNN fprop.
+   - `yc.permute(0, 2, 3, 1)` is a free view, since channels_last permuted to NHWC is already contiguous. Remove the trailing `.contiguous()`.
+   - Call the fused kernel on this chunk, writing into `out[i:i+CB]`.
+
+2. **Change the CUDA wrapper to write into a caller-provided output.** Replace `fused_min_bias_tanh2_nhwc_cuda(y, bias)` with `fused_min_bias_tanh2_nhwc_into(y, bias, out)`. It keeps the same TORCH_CHECKs, and `out` must be a contiguous float32 `[CB,1,H,W]` slice. The kernel body is unchanged. Its `npix` is now `CB*H*W`, so each launch is about 65k pixels.
+
+3. **Keep the kernel and the weight handling unchanged.** The weight is converted to channels_last once per forward, outside the loop. The bias is still folded into the min. cuDNN benchmark mode caches one algorithm, since every chunk has the same shape.
+
+### Expected effect and risks
+
+- The min kernel's DRAM read of 2.1 GB becomes an L2 read, so it should drop from about 1.6 ms to about 0.65 ms.
+- The input copy and conv input reads also become L2-friendly, but I do not predict a measurable change there.
+- Risk: 128 iterations add Python and dispatch overhead of roughly 40 µs each, which is close to the per-chunk GPU time of about 45 µs. If the CPU becomes the bottleneck, the chunk size is the knob to tune. Two images per chunk halves the launch count but pushes the working set past the 40 MB L2.
+
+Prediction: min_bias_tanh2_nhwc_kernel: 1.61 ms -> 0.65 ms; total 7.33 ms -> 6.4 ms; because the 2.1 GB conv output is currently re-read from DRAM by the min kernel, and tiling keeps each tile's output in L2.

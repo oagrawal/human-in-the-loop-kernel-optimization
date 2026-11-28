@@ -1,0 +1,58 @@
+## Plan: Remove the NHWC transpose pass by reducing directly over the conv output
+
+**Optimization chosen: #12, reduce the number of passes over global memory.**
+
+### Bottleneck
+
+The conv output `y` is about 128 × 64 × 254 × 254 × 4 B ≈ 2.1 GB. The current pipeline sweeps it more than once:
+
+1. The cuDNN convolution writes `y`.
+2. `y.permute(0, 2, 3, 1).contiguous()` reads all of `y` and writes a transposed copy. This is the `aten::copy_` / `direct_copy` kernel at 0.99 ms, which the profile shows as pure overhead.
+3. `min_bias_tanh2_nhwc_kernel` reads the transposed copy (1.61 ms, DRAM 87% of peak).
+
+The copy pass exists only to create an NHWC layout that the reduction needs. The reduction is a min over channels, so it can read the native layout directly. Each pixel's C values are then strided by H·W, but threads in a warp handle consecutive `w`, so their loads are still coalesced across the warp. Removing the copy eliminates one full read and one full write of the 2.1 GB tensor.
+
+The reduction kernel is already near DRAM peak, so its cost should not change. The gain comes from deleting a pass, not from making the reduction faster.
+
+### Changes
+
+1. **Drop the channels_last and permute path in `forward`.** Use the default NCHW contiguous input and weight, and pass the conv output straight to the kernel:
+   ```python
+   def forward(self, x):
+       x = x.contiguous()
+       y = F.conv2d(x, self.conv.weight.contiguous(), None)  # NCHW [N,C,H,W]
+       return self.fused.fused_min_bias_tanh2_nhwc_cuda(y, self.conv.bias.contiguous())
+   ```
+   Remove the `.permute(...).contiguous()` call. The `channels_last` conversions are no longer needed.
+
+2. **Rewrite the kernel to index NCHW directly.** Use one thread per output pixel `pix = n*H*W + h*W + w`. Derive `w`, `h`, `n` from `pix`, and read `y[(n*C + c)*H*W + h*W + w]` for `c` in `0..C-1`. Keep the bias in shared memory (C floats, guarded by `C <= 1024`), and apply `fminf(m, v + b[c])` in a running min. Write `out[pix] = tanhf(tanhf(m))`, with `out` shaped `[N,1,H,W]`.
+   ```cuda
+   __global__ void min_bias_tanh2_nchw_kernel(const float* __restrict__ y,
+                                              const float* __restrict__ bias,
+                                              float* __restrict__ out,
+                                              int C, int HW, int npix) {
+       extern __shared__ float b_s[];
+       for (int c = threadIdx.x; c < C; c += blockDim.x) b_s[c] = bias[c];
+       __syncthreads();
+       int pix = blockIdx.x * blockDim.x + threadIdx.x;
+       if (pix >= npix) return;
+       int n = pix / HW, hw = pix - n * HW;
+       const float* base = y + (size_t)n * C * HW + hw;
+       float m = INFINITY;
+       #pragma unroll 8
+       for (int c = 0; c < C; ++c)
+           m = fminf(m, __ldg(base + (size_t)c * HW) + b_s[c]);
+       out[pix] = tanhf(tanhf(m));
+   }
+   ```
+   The C++ wrapper checks that `y` is contiguous float32 4D, computes `HW = H*W` and `npix = N*HW`, and launches with `sizeof(float)*C` dynamic shared memory.
+
+3. **Keep everything else the same.** The cuDNN TF32 settings and `benchmark=True` stay. The fused kernel remains the only custom kernel, so the code still defines and launches a `__global__` kernel through `load_inline`.
+
+### Expected effect
+
+- `aten::copy_` (0.99 ms) disappears, since no transpose pass remains.
+- The reduction kernel should stay near 1.6 ms because it is already bandwidth-bound. Its access pattern changes slightly (strided per-thread reads, coalesced across the warp), which may cost a few percent.
+- The conv kernels are unchanged. The 0.88 ms `convertTensor` from cuDNN may or may not move, depending on whether cuDNN still converts layouts internally for the NCHW path. This plan does not target it.
+
+Prediction: aten::copy_ (direct_copy elementwise transpose): 0.99 ms -> 0.0 ms; total 7.33 ms -> ~6.3 ms; because the extra full read and write of the 2.1 GB conv output is removed by reducing directly over the native layout.

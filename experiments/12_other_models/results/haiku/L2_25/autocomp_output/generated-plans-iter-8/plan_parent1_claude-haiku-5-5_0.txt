@@ -1,0 +1,38 @@
+## Plan: Merge the layout conversions into the min-bias-tanh reduction (Optimization 12, "Merge high-level operations")
+
+### Bottleneck
+
+The profile shows about 1.87 ms (27% of the 6.82 ms forward) spent on work that does no arithmetic on the data:
+
+- `aten::copy_` / `direct_copy` (0.99 ms): `x.contiguous(memory_format=torch.channels_last)` rewrites the 537 MB float32 input (read plus write, about 1.07 GB of traffic).
+- `cudnn::convertTensor_kernel` (0.88 ms, DRAM 80%): a full-tensor format transform, most likely cuDNN converting between NHWC and NCHW around the channels-last TF32 fprop kernel.
+
+The `min_bias_tanh2_tiled_kernel` (1.55 ms) then reads the 1.06 GB NHWC conv output. The layout requirement is not essential. The reduction is over C, and it can read a contiguous NCHW tensor directly if the kernel stages a `[C][pixels]` tile in shared memory. Merging the layout handling into the reduction kernel removes the explicit copies. The input stays NCHW, so the conv no longer needs a channels-last copy of its input or a layout conversion of its output.
+
+### Changes
+
+1. **`forward`**: remove the channels-last handling entirely.
+   - Pass `x` as is (it is already contiguous NCHW).
+   - Call `F.conv2d(x, self.conv.weight, None)` with the NCHW weight.
+   - Remove the `.contiguous(memory_format=torch.channels_last)` calls on `x`, `w`, and `y`.
+   - Keep `torch.backends.cudnn.benchmark = True` so cuDNN picks an NCHW TF32 algorithm for the real shape.
+
+2. **Kernel**: replace `min_bias_tanh2_tiled_kernel` with an NCHW-aware kernel `min_bias_tanh2_nchw_kernel`.
+   - Grid: `(ceil(HW/64), N)`, where `HW = H*W`. Each block handles 64 consecutive pixels of one image, so tiles never cross image boundaries (`64516` is not a multiple of 64).
+   - Block: 256 threads.
+   - Stage bias into `sb[C]` once.
+   - Load the tile coalesced: for each channel `c`, threads read `y[(n*C + c)*HW + p0 + lp]` for consecutive `lp`, and write `tile[c*65 + lp]`. The 65-float row pitch avoids bank conflicts when one thread per pixel later walks down a column.
+   - After `__syncthreads()`, thread `t < valid` computes `m = min_c(tile[c*65 + t] + sb[c])`, then writes `out[n*HW + p0 + t] = tanhf(tanhf(m))`.
+   - Shared memory is `C*65*4 + C*4` bytes, about 16.9 KB for C=64.
+   - Add `TORCH_CHECK(y.is_contiguous())` and remove the channels-last check.
+
+3. **Python wrapper**: `fused_min_bias_tanh2_cuda` now accepts a contiguous NCHW float32 `y` and returns `[N,1,H,W]`, with the same semantics as before.
+
+### Expected effect
+
+- The `direct_copy` (0.99 ms) and `convertTensor` (0.88 ms) kernels should disappear, because the conv consumes and produces NCHW directly.
+- The reduction kernel reads the same 1.06 GB and writes the same 8 MB, so its time should stay near 1.55 ms. The 64-float contiguous segments per channel keep the loads coalesced.
+- The conv kernel may change, since cuDNN's NCHW TF32 choice differs from the cutlass NHWC kernel. This is the main risk, and the autotuner should be checked against the NHWC baseline.
+- Numerics are unchanged: the same TF32 conv followed by the same FP32 min and double tanh.
+
+Prediction: layout-conversion kernels (direct_copy + convertTensor): 1.87 ms -> 0.0 ms; total 6.82 ms -> 4.95 ms; because the NHWC round-trip of the 537 MB input and the conv-output format conversion are removed by merging layout handling into the NCHW reduction kernel.

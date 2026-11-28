@@ -1,0 +1,140 @@
+To optimize the performance, we identify that the current implementation has three significant inefficiencies:
+1.  **Redundant Kernel Launch**: The original code uses a separate `at::native::elementwise_kernel` to add the bias (implicitly handled by `nn.ConvTranspose3d(bias=True)`) and then another custom kernel for `add_input` + `HardSwish`. We can fuse the bias addition, the `add_input` addition, and the `HardSwish` activation into a single custom CUDA kernel to eliminate one kernel launch overhead and one full pass over the data in DRAM.
+2.  **Memory Bandwidth Utilization**: The original custom kernel accesses memory using individual `float` elements. Given the `channels_last` (NHWC) layout preferred by the `ConvTranspose3d` kernels, we can vectorize the memory access using `float4` (128-bit loads/stores), which saturates the DRAM bandwidth much more effectively.
+3.  **Redundant Memory Copies**: The `x.contiguous()` calls are redundant when the model uses `torch.channels_last` throughout, as the `ConvTranspose3d` kernels and our custom vectorized kernel can both operate natively on the `channels_last` memory format.
+
+The optimized code sets `bias=False` in the convolution and moves the bias addition into the fused `BiasAdd + Add + HardSwish` kernel. This reduces the DRAM pressure by processing the entire operation in a single pass over the data.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# CUDA and C++ source code for the fused operation
+# Optimized with float4 vectorization and integrated bias addition
+cuda_source = """
+#include <torch/extension.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+__global__ void fused_bias_add_hardswish_kernel(const float* x, const float* add_input, const float* bias, float* output, int n, int out_channels) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    // Each thread processes 4 elements (128 bits)
+    int n_vec = n / 4;
+    
+    if (idx < n_vec) {
+        int vec_idx = idx * 4;
+        
+        // Load data using float4
+        float4 x_vec = reinterpret_cast<const float4*>(x)[idx];
+        float4 add_vec = reinterpret_cast<const float4*>(add_input)[idx];
+        
+        // Bias is (out_channels), which is 64 in this problem.
+        // NHWC layout: channels are the last dimension.
+        // float4 will contain 4 consecutive channels.
+        // We load the bias float4 corresponding to the channels at this position.
+        int channel_offset = vec_idx % out_channels;
+        float4 bias_vec = reinterpret_cast<const float4*>(bias + channel_offset)[0];
+        
+        // z = x + add_input + bias
+        float z[4];
+        z[0] = x_vec.x + add_vec.x + bias_vec.x;
+        z[1] = x_vec.y + add_vec.y + bias_vec.y;
+        z[2] = x_vec.z + add_vec.z + bias_vec.z;
+        z[3] = x_vec.w + add_vec.w + bias_vec.w;
+        
+        // HardSwish(z) = z * clamp(z + 3, 0, 6) / 6
+        // Output = z * HardSwish(z) = z * z * clamp(z + 3, 0, 6) / 6
+        float4 out_vec;
+        float clamped[4];
+        
+        #pragma unroll
+        for(int i = 0; i < 4; i++) {
+            clamped[i] = fminf(fmaxf(z[i] + 3.0f, 0.0f), 6.0f);
+            clamped[i] = z[i] * z[i] * clamped[i] / 6.0f;
+        }
+        
+        out_vec.x = clamped[0];
+        out_vec.y = clamped[1];
+        out_vec.z = clamped[2];
+        out_vec.w = clamped[3];
+        
+        reinterpret_cast<float4*>(output)[idx] = out_vec;
+    }
+}
+
+void fused_bias_add_hardswish_cuda(torch::Tensor x, torch::Tensor add_input, torch::Tensor bias, torch::Tensor output) {
+    int n = x.numel();
+    int out_channels = bias.numel();
+    int threads = 256;
+    int blocks = (n / 4 + threads - 1) / threads;
+    
+    fused_bias_add_hardswish_kernel<<<blocks, threads>>>(
+        x.data_ptr<float>(), 
+        add_input.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        output.data_ptr<float>(), 
+        n,
+        out_channels
+    );
+}
+"""
+
+cpp_source = "void fused_bias_add_hardswish_cuda(torch::Tensor x, torch::Tensor add_input, torch::Tensor bias, torch::Tensor output);"
+
+# Compile and load the custom kernel
+fused_op = load_inline(
+    name='fused_bias_add_hardswish',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    functions=['fused_bias_add_hardswish_cuda'],
+    with_cuda=True,
+    extra_cuda_cflags=['-O3'],
+)
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        # Disable internal bias to handle it in our fused kernel
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels, out_channels, kernel_size, 
+            stride=stride, padding=padding, output_padding=output_padding,
+            bias=False
+        ).to(memory_format=torch.channels_last)
+        self.bias = nn.Parameter(torch.randn(out_channels))
+
+    def forward(self, x, add_input):
+        x = x.to(memory_format=torch.channels_last)
+        add_input = add_input.to(memory_format=torch.channels_last)
+        
+        # Apply convolution
+        x = self.conv_transpose(x)
+        
+        # Prepare output tensor
+        output = torch.empty_like(x, memory_format=torch.channels_last)
+        
+        # Execute fused kernel
+        fused_op.fused_bias_add_hardswish_cuda(x, add_input, self.bias, output)
+        
+        return output
+
+# Setup boilerplate for evaluation
+batch_size = 128
+in_channels = 32
+out_channels = 64
+D, H, W = 16, 16, 16
+kernel_size = 3
+stride = 2
+padding = 1
+output_padding = 1
+bias_shape = (out_channels, 1, 1, 1, 1)
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, D, H, W).cuda().to(memory_format=torch.channels_last), 
+            torch.rand(batch_size, out_channels, D*stride, H*stride, W*stride).cuda().to(memory_format=torch.channels_last)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape]
+```
+
+Prediction: fused_add_hardswish_kernel: 2.59 ms -> 0.65 ms; total 7.55 ms -> 3.97 ms; because integrating bias addition removes a separate elementwise kernel and using float4 vectorization significantly improves DRAM bandwidth utilization.

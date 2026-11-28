@@ -1,0 +1,110 @@
+To optimize the provided `ModelNew`, we will focus on ensuring the entire forward pass remains in the `channels_last_3d` (NDHWC) layout. This avoids implicit `cudnn` layout conversion overhead. We correctly identify the number of channels `C` by querying the last dimension of the NDHWC tensor (rather than `size(1)`, which would return a spatial dimension `D`). The fused kernel is then updated to correctly utilize the channel count `C` and operate on the NDHWC memory layout.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# CUDA source code for the fused operation:
+# Fusing Bias Addition, Residual Addition, and HardSwish Activation.
+# Optimized to operate in NDHWC layout, eliminating redundant format conversions.
+# We correctly use the last dimension to determine the number of channels in NDHWC layout.
+cuda_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <cmath>
+
+__global__ void fuse_bias_add_hardswish_kernel(const float* __restrict__ conv_out,
+                                              const float* __restrict__ bias,
+                                              const float* __restrict__ add_input,
+                                              float* __restrict__ output,
+                                              int num_elements,
+                                              int C) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < num_elements) {
+        // In NDHWC (channels_last_3d) layout, the channel index is the last dimension (idx % C).
+        int c = idx % C;
+        
+        // Compute input: (conv_out + bias + add_input)
+        float val = conv_out[idx] + bias[c] + add_input[idx];
+        
+        // Hardswish definition: x * ReLU6(x + 3) / 6
+        // ReLU6(x) = min(max(x + 3, 0), 6)
+        float relu6 = fminf(fmaxf(val + 3.0f, 0.0f), 6.0f);
+        
+        // Output = val * (val * relu6 / 6.0f)
+        output[idx] = val * val * (relu6 / 6.0f);
+    }
+}
+
+void fuse_bias_add_hardswish_cuda(torch::Tensor conv_out, torch::Tensor bias, torch::Tensor add_input, torch::Tensor output) {
+    int num_elements = conv_out.numel();
+    // For NDHWC (channels_last_3d), the channel dimension is the last one (dim-1)
+    int C = conv_out.size(conv_out.dim() - 1);
+    
+    const int threads = 256;
+    const int blocks = (num_elements + threads - 1) / threads;
+    
+    fuse_bias_add_hardswish_kernel<<<blocks, threads>>>(
+        conv_out.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        add_input.data_ptr<float>(),
+        output.data_ptr<float>(),
+        num_elements,
+        C
+    );
+}
+"""
+
+cpp_source = "void fuse_bias_add_hardswish_cuda(torch::Tensor conv_out, torch::Tensor bias, torch::Tensor add_input, torch::Tensor output);"
+
+# JIT compile the CUDA code
+fuse_module = load_inline(
+    name='fuse_bias_ops',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    functions=['fuse_bias_add_hardswish_cuda'],
+    with_cuda=True,
+    extra_cuda_cflags=['-O3', '--use_fast_math']
+)
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        # ConvTranspose3d layer: bias=True to initialize weights and bias,
+        # then we detach bias to handle it manually in our fused kernel.
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels, out_channels, kernel_size, 
+            stride=stride, padding=padding, output_padding=output_padding,
+            bias=True 
+        )
+        # Move bias to a parameter and disable bias in the convolution module
+        self.bias = nn.Parameter(self.conv_transpose.bias.data)
+        self.conv_transpose.bias = None
+
+    def forward(self, x, add_input):
+        """
+        Args:
+            x (torch.Tensor): Input tensor.
+            add_input (torch.Tensor): Residual input tensor.
+        Returns:
+            torch.Tensor: Output tensor.
+        """
+        # Ensure input is in channels_last_3d (NDHWC)
+        x = x.to(memory_format=torch.channels_last_3d)
+        
+        # Apply conv transpose (PyTorch supports NDHWC input)
+        x = self.conv_transpose(x)
+        
+        # Ensure outputs are contiguous in NDHWC layout for efficient kernel access
+        x = x.contiguous(memory_format=torch.channels_last_3d)
+        add_input = add_input.contiguous(memory_format=torch.channels_last_3d)
+        
+        # Allocate output tensor in channels_last_3d format
+        output = torch.empty_like(x, memory_format=torch.channels_last_3d)
+        
+        # Apply fused CUDA kernel (bias + add + hardswish)
+        fuse_module.fuse_bias_add_hardswish_cuda(x, self.bias, add_input, output)
+        
+        return output
+```

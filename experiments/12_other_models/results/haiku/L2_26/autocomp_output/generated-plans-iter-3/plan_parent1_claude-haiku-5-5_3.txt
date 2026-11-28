@@ -1,0 +1,25 @@
+## Plan: fold the NHWC-to-NCHW layout conversion into a custom tiled epilogue kernel (Optimization 1)
+
+**Bottleneck.** The profile shows a layout round trip that the math does not need. cuDNN's dgrad kernel runs natively in NHWC (`nhwckrsc_nhwc`), but the output tensor is returned in NCHW, so `nhwcToNchwKernel` runs for 1.54 ms (22% of GPU time). The epilogue then reads that NCHW tensor. The original `epi_vec4_kernel` is already at 88% of DRAM peak, so it cannot get much faster by itself. The redundant 1.54 ms copy is the largest removable cost.
+
+**Change.** Keep the conv output in NHWC and let one custom kernel do the permutation and the epilogue together. The `add_input` and `out` tensors stay NCHW, so the external interface is unchanged.
+
+1. **Python `forward`:** convert the input to channels-last 3D so cuDNN produces a channels-last output, and stop calling `.contiguous()` on the conv result:
+   ```python
+   x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+   conv = F.conv_transpose3d(x_cl, self.conv_transpose.weight, None, stride=..., padding=..., output_padding=...)
+   return fused_ext.fused_add_hardswish_mul(conv, self.conv_transpose.bias.contiguous(), add_input.contiguous())
+   ```
+
+2. **C++ entry point:** replace the contiguity check on `conv` with `TORCH_CHECK(conv.is_contiguous(at::MemoryFormat::ChannelsLast3d))`. This enforces the layout rather than adding a fallback. Keep the existing float32, CUDA, and shape checks. Require `S = D*H*W % 64 == 0`, which holds here (32768). Allocate `out` with `torch::empty(conv.sizes(), conv.options())` in NCHW (contiguous) format.
+
+3. **Replace both epilogue kernels with one tiled kernel.** Each block handles 64 spatial positions `[s0, s0+64)` for one batch index `n` and all C=64 channels, so the grid is `(S/64, N) = (512, 128)`. Use 256 threads.
+   - **Phase 1 (coalesced load):** the NDHWC conv data for this tile is contiguous, with base `n*S*C + s0*C` and length `64*64` floats. Each thread copies its elements into shared memory `tile[64][65]`. The padding to 65 avoids bank conflicts.
+   - **Phase 2 (coalesced store):** iterate `j` over the 64·64 outputs in NCHW order, with `c = j / 64` and `sp = j % 64`. Each thread reads `tile[sp][c]`, reads `add[out_idx]` (coalesced along `sp`), computes `epi(conv, add, bias[c])`, and writes `out[out_idx]` (coalesced along `sp`).
+   - Keep the same `epi` arithmetic (`t = conv + bias + add`, `t * hardswish(t)`), so results match the original within tolerance.
+
+4. **Remove** the `float4` path and the tail kernel, since the tiled kernel covers the full tensor with no remainder.
+
+**Expected effect.** The `nhwcToNchwKernel` (1.54 ms) disappears. The fused epilogue still moves about 3 GB (conv read, add read, out write), so its floor is about 2.2 ms at 1381 GB/s. The shared-memory transpose adds a small cost, so it stays near DRAM peak. The input conversion (`nchwToNhwc`, 0.13 ms) remains, and cuDNN's dgrad (2.97 ms) is untouched.
+
+Prediction: epi kernel (NHWC-aware fused epilogue): 2.29 ms -> 2.4 ms; total 6.99 ms -> 5.5 ms; because the 1.54 ms NHWC-to-NCHW layout round trip is folded into the epilogue kernel.

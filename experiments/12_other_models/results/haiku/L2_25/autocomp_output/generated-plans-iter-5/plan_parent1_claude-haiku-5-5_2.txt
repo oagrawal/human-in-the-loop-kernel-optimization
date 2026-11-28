@@ -1,0 +1,40 @@
+## Bottleneck analysis
+
+- **The conv output is huge.** `y` is 128×64×254×254 fp32, about 2.1 GB. The min kernel reads all of it (1.65 ms at 85% of DRAM peak), and cuDNN writes all of it. Memory traffic on `y` is the largest non-compute cost.
+- **The conv is slow for its FLOPs.** The TF32 cutlass kernel takes 3.85 ms for 152 GFLOP, about 40 TFLOP/s against a 129 TFLOP/s TF32 peak. Its tensor pipe is only 59% busy with 12% occupancy and 244 registers per thread.
+- **The input is copied in fp32.** `x.contiguous(channels_last)` makes a 537 MB fp32 copy (`direct_copy`, 0.99 ms), and cuDNN adds a 0.87 ms `convertTensor` pass.
+
+## Selected optimization: #10, Tensor Cores with mixed precision (FP16)
+
+Run the convolution in FP16 on tensor cores (HMMA, fp32 accumulate) instead of TF32. FP16 has twice the tensor throughput and half the bytes per element, so the conv output and the input copy both shrink. Bias, min, and tanh stay in fp32, and the final output stays fp32, so the result matches the original within fp16 rounding.
+
+## Plan
+
+1. **Input and weight casting in `forward`.** Replace the two `contiguous` calls with a single fused cast-and-layout copy:
+   ```python
+   x = x.to(torch.float16, memory_format=torch.channels_last)
+   w = self.conv.weight.to(torch.float16, memory_format=torch.channels_last)
+   y = F.conv2d(x, w, None)   # fp16 NHWC conv, cuDNN picks an HMMA kernel
+   ```
+   This still performs one copy, but it writes 268 MB instead of 537 MB. Keep `cudnn.benchmark = True` so cuDNN autotunes the fp16 algorithm during warmup. The TF32 flag no longer applies and can be removed.
+
+2. **Kernel reads fp16, computes in fp32.** Change the signature to `const __half* y`, keep `bias` and `out` as fp32, and use the same one-thread-per-pixel structure. Each pixel has C=64 halves = 128 bytes, which is 16-byte aligned. Load 8 halves per `uint4`, convert with `__half2float`, add the fp32 bias, and keep the running `fminf` in registers. Write `out` as fp32.
+   ```cpp
+   const uint4 raw = *reinterpret_cast<const uint4*>(base + c);   // 8 halves
+   const __half2* h = reinterpret_cast<const __half2*>(&raw);
+   // convert each half2 to two floats, add bias[c..c+7], fminf-reduce
+   ```
+   The C-divisibility check changes from `% 4` to `% 8`. The C++ wrapper's `TORCH_CHECK` for `y` changes from `kFloat32` to `kHalf`.
+
+3. **Numerical check.** The fp16 output has relative error about 5e-4 before the min and two tanh layers, so the absolute error after tanh² should stay below about 1e-3. The bias is added in fp32, which avoids extra rounding on the bias term.
+
+4. **Scope.** Nothing else changes: the fused min+bias+tanh² kernel stays, the output shape and dtype are the same, and there are no fallback paths.
+
+## Expected effect
+
+- The conv runs on HMMA fp16 at roughly twice the TF32 throughput, and its output is half the size.
+- The min kernel reads half the bytes, so it moves from DRAM-bound at about 2.1 GB to about 1.05 GB.
+- The input copy writes half the bytes.
+- The `convertTensor` pass may shrink because the buffers are smaller, but this is not guaranteed.
+
+Prediction: cutlass tensorop conv kernel (TF32 → FP16 HMMA): 3.85 ms -> ~1.9 ms; total 7.36 ms -> ~4.0 ms; because the conv is limited by TF32 tensor throughput and fp32 memory traffic on the 2.1 GB conv output, and FP16 halves both.

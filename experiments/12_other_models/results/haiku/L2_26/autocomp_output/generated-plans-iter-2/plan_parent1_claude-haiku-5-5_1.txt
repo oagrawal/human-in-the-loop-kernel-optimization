@@ -1,0 +1,49 @@
+## Plan: fold the ConvTranspose3d bias add into the existing inline CUDA epilogue
+
+### What the profile shows
+
+The `aten::add_` kernel (2.19 ms, 22% of GPU time) is not part of the user's `(x + add)` term. It is the bias broadcast that `nn.ConvTranspose3d` applies by default (`bias=True`). cuDNN computes the transposed convolution without a bias, and PyTorch then runs a separate `add_` over the full 128×64×32×32×32 output (about 1.07 GB). That costs one extra full read and write of DRAM traffic, and `epi_vec4_kernel` then reads the same tensor again.
+
+The custom kernel already reads and writes the whole tensor once. The bias can be added inside it at no extra memory cost, which removes the `add_` pass entirely.
+
+### Changes
+
+**1. Run the convolution without bias.**
+In `forward`, replace `self.conv_transpose(x)` with `F.conv_transpose3d(x, self.conv_transpose.weight, None, stride, padding, output_padding)`. The weight and bias stay in `self.conv_transpose`, so the parameters and initialization are unchanged. The unused `self.bias` parameter is kept as before.
+
+**2. Extend the kernels to take the bias and channel geometry.**
+- Add arguments `const float* __restrict__ bias, int64_t dhw, int C` to both kernels. Here `dhw = D_out * H_out * W_out = 32768` and `C = out_channels = 64`.
+- Change the device helper to `epi(c, a, b)`, which computes `t = (c + b) + a` and then `t * hardswish(t)`. Adding the bias first keeps the same operation order as the original code, so the results agree within tolerance.
+- In the vec4 kernel, element `i` covers flat offsets `4i..4i+3`. Because `dhw % 4 == 0`, all four lanes share one channel:
+  `ch = ((int64_t)i * 4 / dhw) % C; float b = bias[ch];`
+  The 64-float bias array is small and stays in L1/L2 cache, so the lookup adds little cost.
+- In the scalar tail kernel, use `ch = (i / dhw) % C`.
+
+**3. Update the host wrapper.**
+- Signature becomes `fused_add_hardswish_mul(conv, bias, add)`, and the C++ declaration in `cpp_src` is updated to match.
+- Add checks: `bias` is CUDA, float32, contiguous, and has `numel() == C`. Add `TORCH_CHECK(dhw % 4 == 0, ...)` so the vec4 channel mapping is valid. For this problem `dhw = 32768`, so the check passes.
+- Compute `C = conv.size(1)` and `dhw = conv.size(2) * conv.size(3) * conv.size(4)`, then pass them to both launches.
+
+**4. Update `ModelNew.forward`.**
+```python
+x = F.conv_transpose3d(x, self.conv_transpose.weight, None,
+                       stride=self.conv_transpose.stride,
+                       padding=self.conv_transpose.padding,
+                       output_padding=self.conv_transpose.output_padding)
+return fused_ext.fused_add_hardswish_mul(x.contiguous(),
+                                         self.conv_transpose.bias.contiguous(),
+                                         add_input.contiguous())
+```
+
+### Expected effect
+
+- The 2.19 ms `aten::add_` kernel and its launch are removed, along with one full 1 GB read and write pass.
+- The fused epilogue stays memory-bound and roughly unchanged in cost, at about 2.3 ms, with a small addition from the per-channel index math.
+- The cuDNN transposed convolution (dgrad plus NHWC→NCHW conversion) is unchanged and out of scope for this optimization.
+- Estimated latency: about 7.46 ms → about 5.5–5.9 ms, based on the 22% share of GPU time removed.
+
+### Constraints
+
+- Only the bias handling and the epilogue kernel change. The convolution kernel choice, the layout, and the hardswish math stay the same.
+- The result is equivalent to the original within floating-point tolerance, since the bias is added in the same order as before.
+- No fallback path to the original PyTorch code is added. The fused kernel is the only implementation used.

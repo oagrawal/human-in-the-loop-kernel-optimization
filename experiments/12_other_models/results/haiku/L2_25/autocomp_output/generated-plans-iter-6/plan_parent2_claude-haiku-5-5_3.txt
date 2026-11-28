@@ -1,0 +1,54 @@
+## Plan: Option 3, mixed precision with FP16 tensor cores (torch.amp-style half-precision path)
+
+**Bottleneck.** The conv writes a 128×64×254×254 fp32 tensor (about 2.1 GB) to DRAM, and `min_bias_tanh2_nhwc_kernel` reads it back. That kernel moves about 2.1 GB at 85% of DRAM peak for 1.65 ms, so it is purely bandwidth-bound. The conv runs as a TF32 kernel at 59% of the TF32 tensor peak (129 TFLOP/s), while FP16 tensor cores peak at 256 TFLOP/s. The input is also fp32 NCHW, so the `copy_` kernel (0.99 ms) has to read 537 MB and write 537 MB.
+
+**Change 1: run the conv in FP16 on channels_last tensors.** Cast and re-layout the input in one pass, and cast the weight once per forward:
+
+```python
+x16 = x.to(dtype=torch.float16, memory_format=torch.channels_last)   # one copy kernel: read fp32, write fp16
+w16 = self.conv.weight.to(dtype=torch.float16, memory_format=torch.channels_last)
+y = F.conv2d(x16, w16, None)                                         # fp16 NHWC output, fp32 accumulate
+```
+
+This halves the input copy traffic (about 1.07 GB down to about 0.8 GB) and moves the conv onto FP16 tensor cores. The conv's output intermediate becomes fp16, which halves its write traffic.
+
+**Change 2: adapt the custom kernel to read FP16 `y`.** Keep the kernel and the `load_inline` module, but change its input type and vector width. Each pixel's 64 channels are 128 contiguous bytes, so one `uint4` load fetches 8 halves:
+
+```cuda
+__global__ void min_bias_tanh2_nhwc_f16_kernel(const __half* __restrict__ y,
+                                               const float* __restrict__ bias,
+                                               float* __restrict__ out,
+                                               int C, int HW, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int n = idx / HW;
+    int p = idx - n * HW;
+    const __half* base = y + ((size_t)n * HW + p) * C;
+    float m = INFINITY;
+    for (int c = 0; c < C; c += 8) {
+        uint4 raw = *reinterpret_cast<const uint4*>(base + c);   // 8 halves
+        const __half2* h = reinterpret_cast<const __half2*>(&raw);
+        float2 f0 = __half22float2(h[0]), f1 = __half22float2(h[1]);
+        float2 f2 = __half22float2(h[2]), f3 = __half22float2(h[3]);
+        float4 b0 = *reinterpret_cast<const float4*>(bias + c);
+        float4 b1 = *reinterpret_cast<const float4*>(bias + c + 4);
+        m = fminf(m, fminf(fminf(f0.x + b0.x, f0.y + b0.y), fminf(f1.x + b0.z, f1.y + b0.w)));
+        m = fminf(m, fminf(fminf(f2.x + b1.x, f2.y + b1.y), fminf(f3.x + b1.z, f3.y + b1.w)));
+    }
+    out[idx] = tanhf(tanhf(m));
+}
+```
+
+The bias add and min stay in fp32, and the output stays fp32 with shape `[N,1,H,W]`, so the interface is unchanged. The C++ wrapper switches its dtype check to `kHalf` for `y`, keeps the channels_last check, and adds `C % 8 == 0`. Use `at::Half` pointers when launching.
+
+**Numerical check.** Conv outputs are about 0.3 in magnitude, so fp16 rounding adds roughly 1e-4 absolute error. After tanh(tanh(·)) that stays well inside a small tolerance. No fallback path is kept; the fp32 kernel is replaced.
+
+**Expected effect.**
+- Min kernel: reads 1.06 GB instead of 2.1 GB, so it goes from about 1.65 ms to about 0.85 ms.
+- Conv: FP16 tensor cores and half the output traffic, so it goes from about 3.85 ms to about 1.9 ms.
+- Input copy: about 0.99 ms down to about 0.6 ms.
+- The cuDNN `convertTensor` (0.87 ms) may shrink as well, but this is less certain.
+
+Estimated total is about 4.3 ms, from 7.44 ms, with the kernel still bandwidth-bound.
+
+Prediction: min_bias_tanh2_nhwc_kernel: 1.65 ms -> 0.85 ms; total 7.44 ms -> 4.3 ms; because the fp32 intermediate `y` (2.1 GB written by the conv and read back by the min kernel) and the fp32 input conversion dominate DRAM traffic, and FP16 halves both while the conv moves onto FP16 tensor cores.

@@ -1,0 +1,59 @@
+## Diagnosis
+
+The profile points to two separate costs in the post-convolution path:
+
+1. **Layout round-trip (1.54 ms, 15%).** cuDNN's dgrad kernel computes in NHWC, and `nhwcToNchwKernel` converts its output back to NCDHW before the custom kernel runs. That conversion reads and writes the 1.07 GB conv output, which is almost a full extra pass over the largest tensor. The 0.13 ms `nchwToNhwc` kernel converts the small input `x` (about 67 MB) and is unavoidable at that size.
+2. **Elementwise kernel is memory-bound but not at the roofline (5.59 ms in the profile, DRAM 69%).** The kernel is inherently three streams (read conv, read add_input, write out), each about 1.07 GB, so roughly 3.2 GB of traffic. At 1381 GB/s that is about 2.3 ms. The kernel also computes the channel index per element with a 64-bit division and modulo, `(i / DHW) % C`, and reloads `bias[c]` for every element.
+
+The largest gap is the layout conversion plus the per-element index math. The plan below removes the first and simplifies the second by moving both into one inline CUDA kernel.
+
+## Plan: convert the post-conv chain into one inline CUDA kernel that reads the conv output directly in NDHWC
+
+**Step 1: Ask cuDNN for a channels-last conv output.** In `forward`, pass `x.contiguous(memory_format=torch.channels_last_3d)` and `weight.contiguous(memory_format=torch.channels_last_3d)` to `F.conv_transpose3d`. This makes cuDNN produce an NDHWC output and should remove the internal `nhwcToNchw` pass. The conv bias stays `None` in the call, as before.
+
+**Step 2: Replace the elementwise kernel with a tiled transpose kernel.** The new kernel reads the NDHWC conv output and the NCDHW `add_input` coalesced, transposes through shared memory, and writes NCDHW `out` coalesced. Each block handles a tile of 32 spatial positions by 32 channels, so the channel is constant for each (tile, channel-group) and the bias is indexed by a cheap per-thread value. Using a 32-bit index avoids the 64-bit division. Block shape is (32, 8), and grid is (S/32, C/32, N) with S = D·H·W.
+
+```cpp
+// conv_nhwc: physical NDHWC, element (n,c,s) at (n*S + s)*C + c
+// add_in, out: NCDHW contiguous, element (n,c,s) at (n*C + c)*S + s
+template <int TS = 32, int TC = 32>
+__global__ void bias_hardswish_mul_tiled_kernel(
+    const float* __restrict__ conv_nhwc,
+    const float* __restrict__ add_in,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int C, int S) {
+  __shared__ float tile[TS][TC + 1];          // +1 pad avoids bank conflicts
+  const int s0 = blockIdx.x * TS, c0 = blockIdx.y * TC, n = blockIdx.z;
+  const int tx = threadIdx.x, ty = threadIdx.y;   // blockDim = (32, 8)
+  const float* in_b = conv_nhwc + (size_t)n * S * C;
+
+  // Coalesced load along channels, store transposed into smem as [s][c].
+  #pragma unroll
+  for (int k = 0; k < TS; k += 8)
+    tile[ty + k][tx] = in_b[(size_t)(s0 + ty + k) * C + c0 + tx];
+  __syncthreads();
+
+  // Coalesced store along spatial positions in NCDHW.
+  const int s = s0 + tx;
+  #pragma unroll
+  for (int k = 0; k < TC; k += 8) {
+    const int c = c0 + ty + k;
+    const size_t idx = ((size_t)n * C + c) * S + s;
+    const float t = tile[tx][ty + k] + bias[c] + add_in[idx];
+    const float hs = t * fminf(fmaxf(t + 3.0f, 0.0f), 6.0f) * (1.0f / 6.0f);
+    out[idx] = t * hs;
+  }
+}
+```
+
+**Step 3: Host wrapper and checks.** The C++ wrapper takes the conv output, `add_input`, and `bias`. It must `TORCH_CHECK` that:
+- `conv` is channels-last 3D (`conv.is_contiguous(at::MemoryFormat::ChannelsLast3d)`), so the kernel's NDHWC indexing is valid. This is a check, not a fallback path.
+- `S % 32 == 0` and `C % 32 == 0`. These hold for the given shapes (S = 32768, C = 64).
+- `bias` has C elements, and all tensors are float32 and CUDA.
+
+The wrapper allocates `out` as NCDHW contiguous, launches on `at::cuda::getCurrentCUDAStream()`, and returns `out`. The `ModelNew` interface and the bias semantics (`self.conv_transpose.bias`) stay the same.
+
+**Expected impact.** Removing the 1.54 ms `nhwcToNchw` kernel and making the custom kernel's reads and writes fully coalesced should bring it close to the DRAM roofline (about 2.5 ms, down from 5.59 ms). The estimated total is around 5.0–5.5 ms, versus 6.95 ms now.
+
+**Verification.** Check with the profiler that `nhwcToNchwKernel` is gone. If cuDNN still emits it, the `TORCH_CHECK` will fail and the layout request in Step 1 needs adjusting. Also compare outputs against the original model with a small tolerance (around 1e-5 relative), since the arithmetic order is unchanged.

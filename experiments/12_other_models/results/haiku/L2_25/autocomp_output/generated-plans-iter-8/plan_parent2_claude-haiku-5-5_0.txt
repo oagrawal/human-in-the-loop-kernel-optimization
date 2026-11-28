@@ -1,0 +1,34 @@
+## Plan: FP16 tensor-core convolution (Optimization 8)
+
+### Bottleneck
+
+The profile shows that the TF32 cuDNN fprop kernel takes 3.85 ms, and the fused min kernel takes 1.61 ms at 87% DRAM utilization. The conv output is `[128, 64, 254, 254]` in FP32, about 2.1 GB. That tensor is written once by the conv and read once by `min_bias_tanh2_nhwc_kernel`, so most of the DRAM traffic comes from FP32 activations. TF32 also runs at 129 TFLOP/s on tensor cores, half the 256 TFLOP/s FP16 rate. The conv kernel reaches only 59% tensor-pipe utilization with 12% occupancy and 244 registers per thread.
+
+### Change
+
+Run the convolution in FP16 with FP32 accumulation, and make the fused kernel read FP16 activations. Apply the bias and the min/tanh math in FP32.
+
+1. **Forward pass.** Cast and change layout in one copy:
+   - `x_h = x.to(torch.float16, memory_format=torch.channels_last)`. This replaces the separate `contiguous(channels_last)` copy and writes half the bytes.
+   - `w_h = self.conv.weight.to(torch.float16, memory_format=torch.channels_last)`.
+   - `y = F.conv2d(x_h, w_h, None)`. cuDNN selects an FP16 NHWC tensor-core kernel with FP32 accumulation. The output stays channels_last FP16.
+   - Keep `y.permute(0, 2, 3, 1)`, which is contiguous with no copy.
+   - Keep `bias = self.conv.bias` in FP32.
+
+2. **Fused kernel.** Keep it as a custom `__global__` kernel built with `load_inline`, but change its input type:
+   - Read `y` as `uint2` (4 halves = 8 bytes) per load. With C=64, each pixel needs 16 loads, down from 16 `float4` loads of 2× the size.
+   - Convert each half pair with `__half22float2`, then add the FP32 bias from shared memory (`float4 b_s[MAX_C4]`, unchanged).
+   - Keep the per-channel `fminf` accumulators in FP32, then compute `tanhf(tanhf(m))`.
+   - Write the output as FP32 `[N,1,H,W]` so the interface stays the same.
+   - Keep the C % 4 checks and add a check that `y` is float16.
+
+3. **Unchanged.** Keep `cudnn.benchmark = True`, the NHWC-contiguous assumption, the `ModelNew` interface, and the shapes. Do not add an FP32 fallback path.
+
+### Expected effect
+
+- **Conv:** tensor-core throughput doubles, and output writes drop from 2.1 GB to 1.05 GB.
+- **Min kernel:** DRAM reads halve, from about 2.1 GB to about 1.05 GB, so the kernel becomes about 0.8 ms.
+- **Input copy:** the cast and layout change reads 0.53 GB and writes 0.27 GB, so `copy_` drops from about 0.99 ms to about 0.6 ms.
+- **Numerics:** FP16 rounding of the conv output gives absolute error around 1e-3 before the bias. The bias is added in FP32, and `tanh∘tanh` is contractive, so the final error stays within a typical tolerance such as atol 1e-2. Check this against the original output before accepting the change.
+
+Prediction: TF32 conv kernel (cutlass fprop) plus the fp32 conv output traffic: 3.85 ms -> 2.0 ms; total 7.33 ms -> 4.3 ms; because TF32 tensor cores run at half the FP16 peak, and the FP32 conv output doubles the DRAM traffic that the min kernel must re-read.

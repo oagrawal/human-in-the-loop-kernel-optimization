@@ -1,0 +1,37 @@
+## Plan: Shared-memory tile transpose fused into the epilogue (optimization 1)
+
+### Inefficiency
+
+The profile shows that about 3.8 ms of the 6.99 ms GPU time is spent moving the convolution output through DRAM in the wrong layout:
+
+- `cudnn::nhwcToNchwKernel` (1.54 ms): cuDNN's TF32 dgrad writes its output in NHWC, and PyTorch then converts it to NCHW with a full read and write of 1.07 GB each. This is about 2.1 GB of pure layout traffic.
+- `epi_vec4_kernel` (2.29 ms): reads the NCHW result, reads `add`, and writes `out`. It is already at 88% of DRAM peak, so its cost is set by its three 1.07 GB streams.
+
+The NHWC-to-NCHW conversion is a separate full-tensor pass that does no arithmetic. Its traffic can be removed by reading the convolution output in its native layout and doing the transpose on-chip.
+
+### Change
+
+1. **Make the convolution natively channels-last.** In `ModelNew.forward`, convert the input and the weight to `torch.channels_last_3d` before calling `F.conv_transpose3d`. cuDNN then returns a channels-last (NDHWC-strided) output, so PyTorch no longer inserts `nhwcToNchwKernel`. The `add_input` tensor and the final `out` stay NCDHW, so the returned tensor has the same shape, dtype, and values as before.
+
+2. **Replace the two epilogue kernels with one tiled kernel.** Delete `epi_vec4_kernel` and `epi_tail_kernel`. Write one kernel that consumes the NDHWC conv output and produces NCDHW output:
+   - Grid: `(S/32, N)`, where `S = D*H*W`. Block: 256 threads. Require `S % 32 == 0` with `TORCH_CHECK`. For this problem S = 32768.
+   - Each block owns 32 spatial positions of one sample and all C channels.
+   - Dynamic shared memory: `C * 33` floats. The +1 padding avoids bank conflicts.
+   - Phase 1 (load): for each `(s, c)` pair, read `conv[(n*S + s0 + s)*C + c]`. Consecutive threads take consecutive `c`, so the reads are coalesced along the 64-channel contiguous run. Store into `smem[s][c]`.
+   - `__syncthreads()`.
+   - Phase 2 (store): for each `(c, s)` pair, compute `epi(smem[s][c], add[(n*C + c)*S + s0 + s], bias[c])` and write `out[(n*C + c)*S + s0 + s]`. Consecutive threads take consecutive `s`, so the reads of `add` and the writes of `out` are coalesced along the spatial dimension.
+   - Keep the existing `epi()` math unchanged, including the `t * hardswish(t)` form and the bias added before `add`. Bias is indexed by the tile's channel `c`.
+
+3. **Launch.** Pass `conv` as a raw pointer in NDHWC order, pass `add` and `out` as NCDHW, and keep the bias as a `float*`. Use `at::cuda::getCurrentCUDAStream()` as before.
+
+4. **Verify.** Confirm with the profiler that `nhwcToNchwKernel` no longer appears and that cuDNN still selects the same dgrad kernel. If cuDNN picks a different algorithm for channels-last, the convolution time may change, so check this.
+
+No fallback path to the old kernels is kept. The bias parameter and module interface stay the same.
+
+### Expected effect
+
+- Removes about 1.54 ms of `nhwcToNchwKernel` and its 2.1 GB of DRAM traffic.
+- The fused epilogue keeps the same three 1.07 GB streams, so it stays near DRAM peak at about 2.35 ms.
+- The dgrad kernel (2.97 ms) and the input conversion (0.13 ms) are unchanged.
+
+Prediction: fused epilogue (epi_vec4_kernel + nhwcToNchwKernel): 3.83 ms -> 2.35 ms; total 6.99 ms -> 5.45 ms; because the NHWC-to-NCHW round trip through DRAM is folded into the epilogue's single pass over the data.

@@ -1,0 +1,65 @@
+## Plan: Minimize data movement by removing the NCHW↔NHWC round-trip
+
+**Optimization applied: #6, Minimize data movement.**
+
+### Diagnosis
+
+The profile shows that the largest avoidable cost is layout conversion, not arithmetic:
+
+- `cudnn::nhwcToNchwKernel` takes **3.12 ms (35%)**. cuDNN runs the TF32 fprop in NHWC (`cutlass_tensorop_s1688fprop_optimized_tf32_..._nhwc`), then transposes the full conv output back to NCHW because `F.conv2d` was given NCHW tensors.
+- `cudnn::nchwToNhwcKernel` takes **0.82 ms (9%)** to transpose the input into NHWC before the conv.
+- Together these are about **3.9 ms of pure copy traffic**. The full conv output `y` crosses DRAM several times: once written by the conv, once read and once written by the transpose, and once read by the fused kernel.
+- The fused reduction kernel (1.51 ms) is already at 92% of DRAM peak, so it cannot get much faster on its own. Its only real saving is to read data that is already in the layout it needs.
+
+The min reduction runs over channels, which is the strided dimension in NCHW. In NHWC, each pixel's C channel values are contiguous, so the reduction becomes a contiguous read. Keeping the conv output in channels_last removes both transposes.
+
+### Changes
+
+**1. Python `forward` (channels_last end-to-end, no transposes):**
+```python
+def forward(self, x):
+    x_cl = x.contiguous(memory_format=torch.channels_last)
+    w_cl = self.conv.weight.contiguous(memory_format=torch.channels_last)
+    y = F.conv2d(x_cl, w_cl, None)          # cuDNN native NHWC, output stays channels_last
+    return _fused_ext.fused_bias_min_tanh_nhwc(y, self.conv.bias.contiguous())
+```
+Keep `cudnn.benchmark = True` and `allow_tf32 = True` unchanged, so the algorithm search still runs.
+
+**2. Replace both existing kernels with one NHWC kernel.** Warp-per-pixel: each pixel's C floats are read coalesced, with lanes striding over channels. Bias is staged in shared memory, and a warp shuffle reduces the minimum. Because the pixel index in NHWC order equals the flat index of the contiguous `[N,1,H,W]` output, the write is also contiguous.
+
+```cuda
+__global__ void fused_bias_min_tanh_nhwc_kernel(const float* __restrict__ y,
+                                                const float* __restrict__ bias,
+                                                float* __restrict__ out,
+                                                int C, int P) {   // P = N*H*W
+    extern __shared__ float sbias[];
+    for (int i = threadIdx.x; i < C; i += blockDim.x) sbias[i] = bias[i];
+    __syncthreads();
+
+    int lane = threadIdx.x & 31;
+    int pix  = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (pix >= P) return;                      // uniform per warp, safe with shuffles
+
+    const float* row = y + (size_t)pix * C;    // C contiguous floats per pixel
+    float m = INFINITY;
+    for (int c = lane; c < C; c += 32)
+        m = fminf(m, row[c] + sbias[c]);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1)
+        m = fminf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) out[pix] = tanh2(m);
+}
+```
+Launch with 256 threads per block (8 pixels per block), `grid = ceil(P/8)`, and dynamic shared memory `C*sizeof(float)`.
+
+**3. C++ wrapper.** Add `TORCH_CHECK(y.is_contiguous(c10::MemoryFormat::ChannelsLast))` and allocate `out` as `{N,1,H,W}` contiguous. Remove the `y.contiguous()` call, because forcing NCHW would reintroduce the transpose. Remove the vec4 and scalar paths: the single NHWC kernel covers all shapes, so no fallback path is needed.
+
+### Expected effect and risks
+
+- The two transposes (3.94 ms) are removed entirely.
+- The fused kernel should stay near 1.5 ms, since it is DRAM-bound and the bytes it reads are unchanged.
+- The conv may pick a different algorithm under channels_last. Its kernel time should stay near 3.4 ms, but the benchmark may choose differently, so verify this in the profile.
+- Numerics are unchanged apart from possible reordering of the TF32 conv accumulation, which stays within tolerance.
+- For small C (below 32), warp lanes sit partly idle. This is still correct, but a shared-memory channel tile would be the next step if the profile shows it matters. That is out of scope for this phase.
+
+Prediction: cudnn nhwcToNchw + nchwToNhwc transposes: 3.94 ms -> ~0 ms; total 8.84 ms -> ~4.9 ms; because the full conv output is round-tripped through NCHW layout conversions, which are pure DRAM copy traffic

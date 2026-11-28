@@ -1,0 +1,47 @@
+## Plan: Fuse the post-convolution elementwise chain into one inline CUDA kernel
+
+### What is inefficient
+
+The forward pass runs the cuDNN transposed convolution and then four separate elementwise PyTorch ops, each a full pass over the output tensor. The output has 128 × 64 × 32³ ≈ 268M floats, so each pass moves about 2 GB through DRAM:
+
+| Op | Profiled GPU time | Role |
+|---|---|---|
+| `aten::add_` | 2.23 ms | Conv bias broadcast add, inside `ConvTranspose3d` |
+| `aten::add` | 2.30 ms | `x + add_input` |
+| `aten::hardswish` | 1.54 ms | `hardswish(x)` |
+| `aten::mul` | 2.30 ms | `x * hardswish(x)` |
+
+These four kernels account for roughly 8.4 ms of the 13 ms profile. Each reads and writes the full tensor, and each runs at about 88% of peak DRAM bandwidth, so the problem is memory traffic, not arithmetic. The cuDNN convolution itself is about 3 ms. Fusing the chain into one kernel cuts the elementwise work from four round trips to one read of the conv output, one read of `add_input`, and one write.
+
+### Which optimization to apply
+
+Convert the PyTorch elementwise sequence (conv bias add, residual add, HardSwish, and multiply) into a single custom `__global__` kernel compiled with `load_inline`. The convolution stays on cuDNN, since it is already compute-efficient and rewriting it is out of scope.
+
+### Concrete changes
+
+1. **Keep the parameters identical.** Keep `self.conv_transpose` (with `bias=True`) so the weight and bias parameters and the state_dict are unchanged. In `forward`, call `torch.nn.functional.conv_transpose3d(x, self.conv_transpose.weight, None, stride, padding, output_padding)` so the conv does not add its bias. The bias is then passed into the fused kernel. The unused `self.bias` parameter stays as is.
+
+2. **Fused kernel.** For each element index `i` in NCDHW layout, with `DHW = D*H*W` and `C = out_channels`:
+   - `c = (i / DHW) % C`
+   - `t = conv[i] + bias[c] + add_input[i]`
+   - `hs = t * clamp(t + 3, 0, 6) / 6` (this is HardSwish)
+   - `out[i] = t * hs`
+
+   Use a grid-stride loop over `int64_t total = N*C*DHW` with `__restrict__` pointers and fp32 math. The kernel reads three tensors and writes one, so the traffic is about 3.2 GB, roughly 2.3 ms at 1381 GB/s, versus about 8.4 ms now.
+
+3. **Host wrapper.** Write `torch::Tensor fused_bias_hardswish_mul(conv, add_input, bias)` in `cpp_sources`. It should check that the inputs are CUDA, contiguous, and fp32. It allocates `torch::empty_like(conv)`, launches with 256 threads per block and a capped grid size, and returns the output. Load it with `load_inline`, declaring the function in `cpp_sources` and the kernel in `cuda_sources`.
+
+4. **ModelNew.forward.**
+   ```python
+   x = F.conv_transpose3d(x, self.conv_transpose.weight, None,
+                          self.conv_transpose.stride, self.conv_transpose.padding,
+                          self.conv_transpose.output_padding)
+   return fused.fused_bias_hardswish_mul(x, add_input, self.conv_transpose.bias)
+   ```
+   The original `x + add_input`, `hardswish`, and `mul` calls are replaced by the kernel.
+
+### Expected gain and checks
+
+- Elementwise time drops from about 8.4 ms to about 2.5 ms. The total should fall from about 11.3 ms to roughly 5.5 to 6 ms. The remaining gap is the cuDNN conv (about 3 ms) and its NHWC→NCHW conversion kernel (about 1.5 ms), which are outside this optimization.
+- Numerics match the original within fp32 tolerance. The only difference is the order of the bias add, which is a rounding-level change.
+- The code defines and launches a `__global__` kernel through `load_inline`, uses no fallback to the original PyTorch path, and keeps the same parameters and interface for `get_inputs` and `get_init_inputs`.

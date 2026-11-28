@@ -1,0 +1,39 @@
+## Plan: Coalesced NCHW→NHWC input transpose (optimization 3)
+
+**Bottleneck.** The profile shows `aten::copy_` (`elementwise_kernel<direct_copy>`) at 0.99 ms, 14% of GPU time. It comes from `x.contiguous(memory_format=torch.channels_last)`, which converts the NCHW input `[128, 16, 256, 256]` to NHWC. That is about 1.07 GB of DRAM traffic (536 MB read plus 536 MB write). The generic PyTorch copy reaches only 71% of DRAM peak (≈0.98 TB/s), so it leaves bandwidth on the table. Its access pattern is also not tailored to this shape, where the channel count is only 16.
+
+**Change.** Replace that PyTorch copy with a custom CUDA kernel that performs the transpose through shared memory so that both the global reads and the global writes are coalesced. The conv and the fused min kernel stay as they are.
+
+1. **Kernel design.** Use one block per (n, h) row, so there are N·H = 32,768 blocks of 256 threads.
+   - Each block reads its `C×W` slab from NCHW. Consecutive threads read consecutive `w`, so the reads are coalesced.
+   - It writes the values into shared memory as `t[w*(C+1)+c]`. The +1 padding makes the stride 17 words, which is conflict-free for the writes.
+   - It then writes the NHWC row back out. The output for a row is contiguous, so consecutive threads write consecutive addresses.
+
+   ```cpp
+   __global__ void nchw_to_nhwc_kernel(const float* __restrict__ x,
+                                       float* __restrict__ out,
+                                       int C, int H, int W) {
+       extern __shared__ float t[];              // W * (C+1) floats
+       const int row = blockIdx.x;               // n*H + h
+       const int n = row / H, h = row - n * H;
+       const float* src = x + (size_t)n * C * H * W + h * W;
+       for (int i = threadIdx.x; i < C * W; i += blockDim.x) {
+           int c = i / W, w = i - c * W;
+           t[w * (C + 1) + c] = src[(size_t)c * H * W + w];   // coalesced read along w
+       }
+       __syncthreads();
+       float* dst = out + (size_t)row * W * C;
+       for (int i = threadIdx.x; i < C * W; i += blockDim.x) {
+           int w = i / C, c = i - w * C;
+           dst[i] = t[w * (C + 1) + c];                       // contiguous write
+       }
+   }
+   ```
+
+2. **Host side.** Allocate the output as `torch.empty(N, H, W, C)` and take `out.permute(0, 3, 1, 2)`. That view has channels_last strides, so `F.conv2d` consumes it directly and cuDNN sees the same NHWC layout as before. Launch with `grid = N*H`, `block = 256`, and `smem = W*(C+1)*4` bytes (about 17 KB). Add the wrapper to `load_inline` with `cuda_sources`, and keep the `-O3` flags.
+
+3. **Scope.** The weight conversion, the conv call, the `min_bias_tanh2` kernel, and the cuDNN `convertTensor_kernel` are unchanged. The bias stays in the fused kernel.
+
+**Expected effect.** The transpose should move from about 0.99 ms to about 0.80 ms (roughly 85–90% of DRAM peak, using the ~1.07 GB of required traffic). The total GPU time should fall by about 0.2 ms, with the end-to-end latency improving by a similar amount. The conv (3.40 ms) and the min kernel (1.55 ms) are not touched by this change.
+
+Prediction: direct_copy (input NCHW→NHWC transpose): 0.99 ms -> 0.80 ms; total 6.82 ms -> 6.63 ms; because the generic PyTorch copy reaches only 71% of DRAM peak on a 16-channel layout, and a shared-memory transpose with coalesced reads and writes brings it close to the bandwidth limit.

@@ -1,0 +1,60 @@
+## Plan: Fuse the GELU into one custom CUDA elementwise kernel
+
+### Diagnosis
+
+The forward pass is an unfused chain of about eight elementwise PyTorch ops: `pow`, `mul`, `add`, `mul`, `tanh`, `add`, `mul`, `mul`. Each op launches its own kernel and reads and writes the full 67M-element tensor (268 MB) in DRAM. The profile shows the cost:
+
+- About 8 round trips through DRAM at roughly 88% of peak bandwidth each, instead of one read and one write.
+- Measured total of 3.55 ms against a minimum of 0.39 ms, which is the traffic for one 268 MB read and one 268 MB write at 1381 GB/s.
+- The intermediates (`x³`, the inner sum, `tanh` output, and so on) are materialized in global memory, and none of them is needed after the next op consumes it.
+
+The op is purely memory-bound with arithmetic intensity well under 1 FLOP/byte, so the only lever that matters is traffic. Fusing every step into a single pass over memory removes roughly 7 of the 8 extra passes.
+
+### Change
+
+Apply optimization 1 (convert the PyTorch op to inline CUDA C++). Replace the body of `ModelNew.forward` with a call to a single custom kernel compiled via `torch.utils.cpp_extension.load_inline`:
+
+- `cpp_sources`: a one-line declaration of the launcher, `torch::Tensor gelu_fused_cuda(torch::Tensor x);`.
+- `cuda_sources`: the `__global__` kernel and a host launcher.
+- `functions=["gelu_fused_cuda"]`, so the launcher is exposed to Python.
+
+`ModelNew` keeps its `__init__` and `get_inputs`/`get_init_inputs` interface unchanged. Its `forward` becomes `return _gelu_ext.gelu_fused_cuda(x)`.
+
+### Kernel design
+
+- **Per-element math, in fp32 registers:** `inner = c * (x + 0.044715f * x * x * x)` with `c = 0.7978845608f` (that is, `sqrt(2/pi)`), then `y = 0.5f * x * (1.0f + tanhf(inner))`. Using `x*x*x` instead of `pow(x, 3)` is slightly faster and well within tolerance.
+- **Vectorized access:** each thread loads and stores `float4` (4 elements per access) when the pointer is 16-byte aligned and `n % 4 == 0`. Handle the tail with a scalar loop. For this problem, n = 67,108,864 is divisible by 4, so the vector path covers all elements.
+- **Launch:** 256 threads per block, with a grid-stride loop capped at a reasonable number of blocks (for example, `min(ceil(n/1024), 65535*4)`). This keeps enough bytes in flight to saturate DRAM on the A100.
+- **Output:** allocate `torch::empty_like(x)` in the launcher and write into it. This is a single output tensor, so there are no temporary intermediates.
+- **Guards:** add `TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kFloat32 && x.is_contiguous())` in the launcher. Do not add a fallback path to the original PyTorch expression.
+
+Sketch of the kernel body:
+
+```cuda
+__global__ void gelu_fused_kernel(const float4* __restrict__ in,
+                                  float4* __restrict__ out, int64_t n4) {
+    const float k = 0.7978845608028654f, a = 0.044715f;
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+         i < n4; i += (int64_t)gridDim.x * blockDim.x) {
+        float4 v = in[i];
+        float4 r;
+        #define GELU1(x) 0.5f * (x) * (1.0f + tanhf(k * ((x) + a * (x) * (x) * (x))))
+        r.x = GELU1(v.x); r.y = GELU1(v.y); r.z = GELU1(v.z); r.w = GELU1(v.w);
+        #undef GELU1
+        out[i] = r;
+    }
+}
+```
+
+The host launcher handles the scalar tail (elements past `n4 * 4`) and launches with the chosen grid and block sizes on the current CUDA stream.
+
+### Expected outcome
+
+- One kernel reads 268 MB and writes 268 MB, so traffic drops from about 8 passes to 1.
+- Projected latency is about 0.40–0.45 ms, against 3.55 ms today, a speedup of roughly 8x. The remaining gap to T_SOL comes from launch overhead and sustaining peak DRAM bandwidth.
+- Numerical difference from the original is limited to fp32 rounding (`tanhf` vs. the PyTorch `tanh` kernel, and `x*x*x` vs. `pow`), which should be within the usual 1e-5 tolerance.
+
+### Risks and constraints
+
+- The kernel assumes fp32, contiguous, CUDA input. The benchmark inputs satisfy this, and the `TORCH_CHECK` makes any other input fail loudly rather than silently produce wrong results.
+- Keep the scope to this single fusion. Do not change the input generation, the batch and dim constants, or the module interface.

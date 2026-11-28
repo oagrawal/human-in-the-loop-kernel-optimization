@@ -1,0 +1,31 @@
+## Diagnosis
+
+The profile shows four GPU kernels that together cost 6.82 ms, and most of that time is memory traffic that a single fused pass could avoid:
+
+- **Conv output round-trip (~3.0 ms).** cuDNN writes the full conv output, 128×64×254×254 FP32 ≈ 2.1 GB, and `min_bias_tanh2_tiled_kernel` reads it back. That kernel runs at 90% of DRAM peak (1.55 ms ≈ 2.1 GB / 1381 GB/s), so it is purely bandwidth-bound on an intermediate that exists only to be reduced.
+- **Layout conversions (~1.9 ms).** `x.contiguous(channels_last)` (`direct_copy`, 0.99 ms) converts the 512 MB input. The `convertTensor_kernel` (0.88 ms) is cuDNN reformatting data around the convolution. Both are overhead that a kernel reading NCHW input directly would not need.
+- **Conv compute (3.40 ms).** The TF32 cutlass kernel runs at 59% tensor-pipe utilization with 12% occupancy and 244 registers per thread. Its compute floor is 152 GFLOP / 129 TFLOP/s ≈ 1.18 ms, so the 0.60 ms T_SOL figure is not reachable with TF32 tensor cores. The realistic target is about 2.5 ms.
+
+The largest gap is the intermediate tensor and the layout copies. Removing them requires the channel-min to happen inside the conv, so I'll apply **optimization 11: Merge low-level operations**. The merged op is a single kernel that computes the 3×3 conv as an implicit GEMM with WMMA TF32 fragments and applies bias, channel-min, and double tanh in the epilogue. The WMMA usage is the mechanism of the merge, not a separate optimization.
+
+## Plan
+
+**1. Remove the Python-side ops.** Delete `F.conv2d`, the `channels_last` conversions, and the cuDNN benchmark/TF32 flags, since cuDNN is no longer called. `ModelNew.forward` becomes one call: `fused_ops.conv_min_tanh2(x.contiguous(), w_kn, bias)`, where `w_kn = conv.weight.reshape(64,144).t().contiguous()` gives a [K=144, N=64] layout. The input stays NCHW float32, as produced by `torch.rand`. Check dtype and contiguity with `TORCH_CHECK`.
+
+**2. Tile decomposition.** Each block computes a tile of 2 output rows × 32 output columns = 64 pixels of one image, using 4 warps (128 threads). Each warp owns 16 pixels (one WMMA M-row block) and all 64 output channels, so it holds 4 accumulator fragments of `m16n16k8` TF32. Here K = C_in·3·3 = 144, which is 18 k-steps of 8.
+
+**3. Persistent grid.** Launch `min(numTiles, 2 × numSMs)` blocks. Each block loops over tiles with a grid-stride. Before the loop, each block loads the weight matrix (144×64 floats, rounded with `wmma::__float_to_tf32`) and the bias into shared memory once. Without this, each of the ~130k tiles would reload 36 KB of weights from L2, about 4.7 GB of extra L2 traffic.
+
+**4. Per-tile pipeline (shared memory):**
+- **Patch load.** Load the input halo patch of 16 channels × 4 rows × 34 cols (about 8.7 KB) from NCHW global memory. Reads are coalesced along W. Out-of-range columns at the right edge are zero-filled. The halo overlap between neighboring tiles is absorbed by L2.
+- **A-tile build.** Expand the patch into `sA[64][148]` (ldm = 148, a multiple of 4 as WMMA requires) with `sA[p][c·9+kh·3+kw] = tf32(patch[c][r+kh][cc+kw])`, where `r = p/32` and `cc = p%32`. The 9216 elements are split across 128 threads.
+- **Mainloop.** Each warp issues 18 k-steps of `load_matrix_sync` for its 16 rows of `sA` and the shared `sW`, then `mma_sync`.
+- **Epilogue.** Each warp stores its accumulators into its own rows of `sA` (reused as `sAcc[64][68]`), then `__syncthreads()`. Thread `t < 64` computes `m = min_c(sAcc[t][c] + bias[c])` and writes `out = tanhf(tanhf(m))` to `out[n, 0, oh, ow]`, with guards for `ow < W-2`. To avoid shared-memory bank conflicts, the thread reads channels in rotated order `c' = (c + t) & 63`. With stride 68 this makes the 32 lanes hit distinct banks.
+
+Use about 4 barriers per tile. The shared-memory footprint is about 86 KB per block, so two blocks fit per SM.
+
+**5. Scope.** Keep the math identical to the original: TF32 inputs, FP32 accumulation, bias added before the min, and double tanh. Hard-code C_in=16, C_out=64, K=3 with `TORCH_CHECK`s, and keep H and W general with guards. Do not add any fallback to the cuDNN path.
+
+**Expected effect.** The 2.1 GB intermediate disappears, along with the 0.99 ms input copy and the 0.88 ms cuDNN layout conversion. The remaining work is tensor-compute-bound: 152 GFLOP at roughly 55% of the 129 TF/s TF32 rate is about 2.2–2.4 ms, and the 512 MB input read (about 0.37 ms) overlaps with it.
+
+Prediction: cutlass conv + min_bias_tanh2 (fused into one WMMA kernel): 4.95 ms -> 2.4 ms; total 6.82 ms -> 2.5 ms; because the 2.1 GB conv intermediate is written to and re-read from DRAM, and the 0.99 ms and 0.88 ms layout conversions are removed.

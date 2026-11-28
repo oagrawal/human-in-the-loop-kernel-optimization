@@ -1,0 +1,58 @@
+## Plan: Coalesce the global-memory reads in the fused min/bias/tanh kernel (Optimization 2)
+
+### Inefficiency being addressed
+
+`min_bias_tanh2_nhwc_kernel` takes 1.65 ms, the second-largest item in the profile. Its counters show DRAM at 85% of peak, but the tensor it reads (`y`, about 530 MB) only needs about 0.38 ms of DRAM time at 1381 GB/s. The kernel is moving roughly 1.9 GB, about 3.6x the necessary traffic.
+
+The cause is the access pattern. Thread `idx` owns one pixel and walks its 64 channels with 16 `float4` loads. Those loads sit 256 bytes apart across the warp, so each load instruction touches 32 separate 256-byte segments and uses only 16 bytes from each 32-byte sector. The other 16 loads of each segment are issued later, and by then the L1 (about 128 KB per SM, against roughly 512 KB of concurrently live pixel data) has evicted them. The lines are fetched from DRAM again. The L2 hit rate of 51% is consistent with this.
+
+### Change
+
+Keep the conv, the NHWC conversion, and the Python wrapper as they are. Only the kernel's thread-to-data mapping changes. The rest of the code stays the same.
+
+1. **Map threads to contiguous memory.** Let `VEC = C/4` (16 for C=64) be the number of `float4` chunks per pixel. Consecutive lanes in a warp read consecutive 16-byte chunks, so each warp load is one contiguous 512-byte request. With C=64, a warp covers 2 pixels (32 lanes = 2 × 16 chunks), and a 256-thread block covers 16 consecutive pixels, which is a contiguous 4 KB span of `y`.
+
+2. **Reduce across lanes with shuffles, not per-thread loops.** Each thread computes the min of its own 4 values plus 4 bias values. The 16 lanes that share a pixel then reduce with `__shfl_xor_sync` at offsets 8, 4, 2, 1. XOR with offsets below 16 stays inside each 16-lane half-warp, so the reduction never crosses pixels. Lane 0 of each half-warp writes `tanh(tanh(m))`.
+
+3. **Keep all lanes alive for the shuffle.** Out-of-range pixels (`pix >= total`) get `m = INFINITY` through a predicate, not an early `return`. This keeps the full mask valid for `__shfl_xor_sync`.
+
+Sketch of the new kernel body (C = 64 specialized, with VEC = 16):
+
+```cpp
+__global__ void min_bias_tanh2_coalesced_kernel(const float* __restrict__ y,
+                                                const float* __restrict__ bias,
+                                                float* __restrict__ out,
+                                                int total) {
+    const int lane  = threadIdx.x & 31;
+    const int warp  = threadIdx.x >> 5;          // 8 warps per block
+    const int chunk = lane & 15;                 // float4 index within the pixel
+    const int pix   = blockIdx.x * 16 + warp * 2 + (lane >> 4);
+
+    float4 b = reinterpret_cast<const float4*>(bias)[chunk];
+    float m = INFINITY;
+    if (pix < total) {
+        float4 v = reinterpret_cast<const float4*>(y)[(size_t)pix * 16 + chunk];
+        m = fminf(fminf(fminf(v.x + b.x, v.y + b.y),
+                        fminf(v.z + b.z, v.w + b.w)), m);
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1)
+        m = fminf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    if (chunk == 0 && pix < total)
+        out[pix] = tanhf(tanhf(m));
+}
+```
+
+Launch with `grid = ceil(total / 16)` and `block = 256`. In the C++ wrapper, add `TORCH_CHECK(C == 64)` (or a power-of-two `C/4 <= 32` check if generalizing), and launch the new kernel in place of the old one.
+
+### Why this is the right single change
+
+- The reduction arithmetic is unchanged. `min` is order-independent, so the output matches the original bit for bit.
+- The kernel still reads `y` once and writes `out` once. No extra passes or buffers are added.
+- The conv algorithm, the layout copies, and the TF32 settings are not touched, which keeps this change within the selected optimization.
+
+### Expected effect
+
+The kernel should move about 0.54 GB at close to peak DRAM bandwidth, so roughly 0.42–0.45 ms, down from 1.65 ms. Per-forward total time drops from 7.36 ms to about 6.16 ms.
+
+Prediction: min_bias_tanh2_nhwc_kernel: 1.65 ms -> 0.45 ms; total 7.36 ms -> 6.16 ms; because the per-thread 256-byte-stride float4 loads waste sectors and cause ~3.6x redundant DRAM traffic (about 1.9 GB moved for a 0.54 GB tensor)

@@ -1,0 +1,30 @@
+## Plan: fuse the transposed convolution and its epilogue into one pass (optimization 17)
+
+### What is slow
+
+- `epi_tiled_transpose_vec_kernel` takes 2.32 ms and already runs at 88% of DRAM peak. Its traffic is about 1.07 GB to read `conv`, 1.07 GB to read `add`, and 1.07 GB to write `out`, which is about 3.2 GB. At 1381 GB/s that is roughly 2.3 ms, so the epilogue is at its bandwidth floor for the data it touches. Tuning it further cannot help.
+- The real waste is the intermediate tensor. cuDNN dgrad writes the full `conv` result (1.07 GB, NDHWC) and the epilogue reads it back. That round trip is about 2.1 GB of DRAM traffic that exists only to hand data between two kernels.
+- `x.contiguous(channels_last_3d)` plus the cuDNN layout converters cost about 0.31 ms (`copy_` 0.19 ms, `convertTensor` 0.12 ms). These exist only to feed the NDHWC dgrad.
+
+### The change
+
+Replace `conv_transpose3d` plus the epilogue with one custom kernel that computes each output voxel once, applies `t = conv + bias + add; out = t * hardswish(t)` in registers, and stores NCDHW directly. The conv output is never materialized.
+
+1. **Phase decomposition.** For stride 2, kernel 3, padding 1, output_padding 1, each output index is `o = 2m + p` with `p ∈ {0,1}` per spatial dim. Even `o` uses one tap (`k=1`, input `m`). Odd `o` uses two taps (`k=0`, input `m+1`; `k=2`, input `m`). So the output splits into 8 parity phases, with 1, 2, 4, or 8 taps each (27 taps total). Each phase is a small GEMM: `[16 output positions] × [Cout=64] × [K = Cin·taps = 32·taps]`. Total work is unchanged at about 58 GFLOP.
+
+2. **Pre-pack weights once in `__init__`.** Reorder `ConvTranspose3d.weight` (Cin, Cout, 3, 3, 3) into `[phase][tap][Cout][Cin]` contiguous TF32 buffers. Register them as buffers so they move with the module.
+
+3. **Block tiling.** One block handles one `(n, m_d)` slab and loops over `m_h`. For each `m_h` it covers all 16 `m_w` positions and all 64 output channels. Within a phase, the weight slice (at most 8 taps × 2048 × 4 B = 64 KB) is staged in dynamic shared memory once and reused across the `m_h` loop. The input halo (depth and height +1, width 17, 32 channels) is staged in shared memory too. This keeps weight traffic out of L2 per tile.
+
+4. **Tensor-core inner loop.** Each of the 8 warps owns one phase. It runs `wmma` m16n16k8 TF32 with FP32 accumulation over `K = 32·taps` in steps of 8, with 4 accumulator fragments of N=64 per warp. TF32 matches what cuDNN already uses (`tf32f32` kernel), so numerical tolerance is unchanged. Tensor cores are the compute substrate here: FP32 CUDA cores would need about 3.2 ms for 58 GFLOP at peak.
+
+5. **Epilogue and coalesced store.** Stage the 8 phase accumulators into a shared output tile laid out `[c][od][oh][ow]`, so `ow` is contiguous. After `__syncthreads()`, threads read `add` and write `out` with 16-byte `float4` accesses along `ow`. This gives fully coalesced NCDHW stores, which the strided phase interleave would otherwise break.
+
+6. **Remove the layout copies.** The kernel reads `x` in NCDHW directly, so drop `x.contiguous(channels_last_3d)` and the cuDNN converters. Keep `TORCH_CHECK`s for the fixed stride, padding, and shape. Do not add a fallback path.
+
+### Expected effect
+
+- Fused kernel floor: 1.07 GB (`add` read) + 1.07 GB (`out` write) + 0.27 GB (`x` read) ≈ 2.4 GB, or about 1.75 ms at 1381 GB/s. Realistic target is about 2.0 ms, since tensor-core efficiency and the phase tiling will not hit the floor exactly.
+- Removed: the 2.42 ms cuDNN dgrad, the 2.32 ms epilogue, and the 0.31 ms layout copies, which is about 5.1 ms of GPU time.
+
+Prediction: cuDNN dgrad + epi_tiled_transpose_vec_kernel (fused into one phase-GEMM epilogue kernel): 4.74 ms -> 2.0 ms; total 5.10 ms -> 2.2 ms; because the conv output round-trips through DRAM (about 2.1 GB of write-then-read traffic) and the layout copies exist only to feed cuDNN's NDHWC dgrad.

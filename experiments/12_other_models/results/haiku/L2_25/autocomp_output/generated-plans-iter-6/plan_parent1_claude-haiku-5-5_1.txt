@@ -1,0 +1,50 @@
+## Diagnosis
+
+The profile (6.80 ms total) points to one structural problem: the 16→64-channel convolution output is materialized in DRAM and then re-read by a separate reduction kernel.
+
+- **Intermediate traffic:** `y` is 128×64×254×254 fp32, about 1.06 GB. It is written by the conv (about 0.77 ms at 1381 GB/s) and read back by `min_bias_tanh2_coalesced_kernel` (1.53 ms). The min kernel is DRAM-bound at 91% of peak, so it is limited by that intermediate, not by its own arithmetic.
+- **Layout overhead:** `x.contiguous(channels_last)` triggers `aten::copy_` (0.99 ms), and cuDNN's internal `convertTensor_kernel` adds another 0.88 ms. Together these are 1.87 ms of pure data movement.
+- **Conv efficiency:** The cutlass TF32 fprop kernel runs at 12% occupancy and 26% tensor-pipe utilization (3.4–3.85 ms). The GEMM is shaped M = 8.26M pixels, N = 64, K = 144, so it is output-bandwidth heavy and has a short reduction.
+
+Only the fused min/tanh epilogue needs the full 64-channel output for each pixel. That means the conv output never needs to reach DRAM.
+
+## Chosen optimization: Convert convolution to Tensor-core GEMM (implicit GEMM with fused epilogue)
+
+Write one custom `__global__` kernel that performs the 3×3 convolution as an implicit GEMM on TF32 tensor cores (WMMA), then applies bias, channel-min, and double tanh in the epilogue. The kernel reads the original NCHW input directly and writes the NCHW `[N,1,H,W]` output. The cuDNN conv call, both layout copies, and the separate min kernel are removed from `forward`.
+
+### Changes to the code
+
+1. **Remove** the `channels_last` conversions, `F.conv2d`, and the `.contiguous()` calls from `ModelNew.forward`. Forward calls only the new fused kernel, passing the raw input and weight. Keep the `load_inline` pattern, with C++ declarations in `cpp_sources` and the kernel in `cuda_sources`.
+
+2. **Host-side weight prep (once, cached):** reshape `W[oc, c, kh, kw]` into `Wk[k, oc]` with `k = (kh*3 + kw)*16 + c` (144×64, row-major), and round to TF32 precision. Bias stays as a 64-float vector.
+
+3. **Tile and block layout:**
+   - Each block computes 32 consecutive output pixels in one output row `(n, oh)`, for all 64 output channels. Because all channels stay in one block, the channel-min needs no cross-block reduction.
+   - Use 256 threads (8 warps). Each warp owns one 16×16 accumulator fragment: 2 M-tiles × 4 N-tiles = 8 fragments.
+   - Use a persistent grid of about one block per SM (108 on A100). Each block loops over tiles. Weights (144×64 floats, 36.9 KB) are loaded into shared memory once per block and stay resident. Without this, roughly 260k blocks would each reload 37 KB, about 9.6 GB of L2 traffic.
+
+4. **Shared memory (about 45 KB, static):**
+   - `Wsm[144][64]`: the weights, loaded once.
+   - `Xsm[3][34][16]`: the input window for the current tile (3 rows × 34 columns × 16 channels, 6.5 KB). Out-of-bounds columns (the right edge, since 254 + 2 > 256 needs care) are zero-filled by predicate.
+   - `Cs[32][64]`: the accumulator staging buffer. It aliases `Xsm` (8 KB union), since the two are never live at the same time.
+
+5. **Implicit-GEMM A operand without im2col:** for a fixed `(kh, kw)` pair and channel group `c0 ∈ {0, 8}`, the A fragment for pixels `m0..m0+15` is `Xsm + kh*34*16 + (m0+kw)*16 + c0`, with row-major `ldm = 16`. Each `(kh, kw)` pair contributes 2 k-steps of 8, giving 9 × 2 = 18 `mma` steps in total. This uses `wmma::load_matrix_sync` on a pointer into `Xsm` and avoids materializing any im2col matrix.
+
+6. **Epilogue (matches the original semantics):**
+   - `store_matrix_sync` each accumulator into `Cs`, then `__syncthreads()`.
+   - Each group of 8 threads owns one pixel. Each thread computes `min(Cs[m][c] + bias[c])` over its 8 channels, then reduces across the 8 lanes with `__shfl_xor_sync` offsets 4, 2, 1.
+   - Apply `tanhf(tanhf(min))`, and write `out[n, 0, oh, ow0+m]` only where `ow0+m < 254`.
+
+7. **Numerics:** TF32 inputs with FP32 accumulation match what cuDNN already does in the current TF32 path, so results stay within the existing tolerance. Keep `tanhf` in full precision.
+
+8. **Scope:** do not add a fallback path to the old conv+min pipeline. Keep the `torch.backends.cudnn` settings as they are, since they no longer affect the forward path.
+
+### Expected effect
+
+- Remove the cutlass conv (3.40 ms), the min kernel (1.53 ms), `aten::copy_` (0.99 ms), and `convertTensor_kernel` (0.88 ms).
+- The 1.06 GB intermediate disappears. Fused DRAM traffic is roughly the input (134 MB) plus the output (33 MB), so the kernel becomes compute-bound.
+- The TF32 floor is about 1.2 ms (152 GFLOP at 129 TFLOP/s). A hand-written WMMA kernel typically reaches 50–60% of that, so about 2.0–2.5 ms.
+
+Main risk: 8 warps with one fragment each may give limited latency hiding. If the result falls short, the next step would be widening the tile to 64 pixels per block.
+
+Prediction: conv (cutlass fprop) + min_bias_tanh2_coalesced_kernel: 4.93 ms -> 2.5 ms; total 6.80 ms -> 2.5 ms; because the 1.06 GB conv output is written to and re-read from DRAM, and NCHW/NHWC layout copies add 1.87 ms, all of which the fused tensor-core kernel eliminates.

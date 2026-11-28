@@ -1,0 +1,29 @@
+## Diagnosis
+
+The profile shows that about 4 ms of the 8.84 ms forward pass is layout conversion, not computation:
+
+- `cudnn::nhwcToNchwKernel`: **3.12 ms (35%)**. cuDNN computes the convolution in NHWC, then transposes the full `[N, C, H, W]` conv output back to NCHW. That output is the largest tensor in the pipeline, so this transpose is a full extra DRAM round-trip.
+- `cudnn::nchwToNhwcKernel`: 0.82 ms, which converts the NCHW input to NHWC for cuDNN.
+- `fused_bias_min_tanh_vec4_kernel`: 1.51 ms at 92% of DRAM peak. It is already memory-bound, so it can't get much faster without moving fewer bytes.
+
+The reduction reads the tensor with stride `H*W` between channels. The layout that the convolution already produces (NHWC) is the one that makes the min-over-channels reduction contiguous, but the code throws that layout away before the reduction.
+
+## Optimization: contiguous memory layout (optimization 10), with the reduction reading channels-last data
+
+Keep the conv output in channels-last (NHWC) memory and rewrite the fused kernel to read it directly. Each output pixel's C channel values are then contiguous, so the reduction reads 16-byte vectors along C. This removes the NHWC→NCHW transpose entirely and leaves the convolution, bias handling, and tanh math unchanged.
+
+Specific changes:
+
+1. **Input and conv in channels-last.** In `forward`, call `x = x.contiguous(memory_format=torch.channels_last)` and run `F.conv2d(x, self.conv.weight, None)`. cuDNN then selects its NHWC kernel and returns an NHWC output with no output transpose. The `nchwToNhwc` input conversion (0.82 ms) remains, since the input arrives as NCHW.
+
+2. **Remove the `.contiguous()` on y.** Replace it with a `channels_last` check in the C++ wrapper: `TORCH_CHECK(y.is_contiguous(at::MemoryFormat::ChannelsLast), ...)`. The output stays `[N,1,H,W]`. With C=1, NCHW and NHWC layouts coincide, so no transform is needed on the way out.
+
+3. **Rewrite the kernel as one thread per pixel, with float4 channel reads.** Let `p` index `N*H*W` pixels. Thread `p` reads `row = y4 + p*C4` (where `C4 = C/4`) and loops over `c4` with a 16-byte load. Bias is staged in shared memory as before, or read as `float4` through `__ldg`. Keep four per-lane minima in registers, then take `r = min(m.x, m.y, m.z, m.w)` and apply `tanh2(r)` once. Since tanh is monotonic, `min(tanh(tanh(v)))` equals `tanh(tanh(min v))`, so one tanh pair per pixel is enough. Write one float per pixel to `out`. Launch with 256-thread blocks, grid = `ceil(N*H*W / 256)`.
+
+4. **Shape requirement.** Add `TORCH_CHECK(C % 4 == 0)` in the wrapper so the vector path is the only path. Do not keep the old NCHW kernels, to avoid reverting to the original code.
+
+5. **Unchanged.** Keep `cudnn.allow_tf32 = True`, `cudnn.benchmark = True`, and the bias-as-separate-add semantics.
+
+Expected effect: the 3.12 ms transpose disappears. The fused reduction stays roughly the same cost (~1.5 ms), since its bytes moved are unchanged and it is already DRAM-bound, but it now reads contiguous 16-byte vectors with fewer uncoalesced sectors. The conv kernel should be about the same, since cuDNN is already using an NHWC kernel internally.
+
+Prediction: cudnn::nhwcToNchwKernel: 3.12 ms -> 0.00 ms; total 8.84 ms -> ~5.7 ms; because the NHWC→NCHW transpose round-trips the full conv output through DRAM, and the reduction gets contiguous channel-major reads.

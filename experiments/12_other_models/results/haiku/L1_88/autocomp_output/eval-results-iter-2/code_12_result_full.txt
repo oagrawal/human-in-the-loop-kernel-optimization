@@ -1,0 +1,500 @@
+{'correct': True, 'latency': 0.611}
+Prev latency: 0.453
+New latency: 0.611
+Plan: ## Plan: Inline CUDA C++ kernel, refined for streaming memory access
+
+**Current state.** The program already uses the inline-CUDA optimization. The GELU runs as a single custom `__global__` kernel built with `load_inline`, so there is no PyTorch op chain left to convert. The remaining gap is small: the kernel reaches 89% of DRAM peak, and the 537 MB of mandatory traffic sets the floor near 0.39 ms. I'll keep the same optimization and tune the inline kernel's memory path.
+
+**Diagnosis.**
+- The kernel is memory-bound. SM utilization is 30%, and the tanh math is not the bottleneck.
+- L2 hit rate is 62%, which is wasteful for a read-once, write-once stream. Input and output lines evict useful data and take L2 capacity.
+- Each thread issues one 16-byte load and then computes, so there are limited bytes in flight per thread.
+- The grid is sized from the element count (about 65k blocks) instead of being a persistent grid-stride grid sized to the SM count.
+
+**Changes to `gelu_cuda_source`.**
+
+1. **Streaming cache hints.** Replace the plain `in[i]` load with `__ldcs(&in[i])` and the store with `__stcs(&out[i], r)`. These mark the traffic as evict-first, so it stops displacing other L2 contents. This is the main lever for pushing DRAM utilization higher.
+
+2. **More memory-level parallelism per thread.** Unroll the float4 loop so each thread handles 4 float4 vectors (64 bytes). Issue all four `__ldcs` loads first, then compute the four GELUs and issue the four stores. This keeps more requests in flight and helps hide DRAM latency.
+
+3. **Persistent grid sized to the device.** Query `multiProcessorCount` from `at::cuda::getCurrentDeviceProperties()`, and launch about `SMs × 8` blocks of 256 threads (or a grid capped at the number needed). Each block grid-strides over the vectorized elements, with a stride of `gridDim.x * blockDim.x * 4`. The scalar tail kernel stays as is for unaligned or non-multiple-of-4 sizes.
+
+4. **Keep the rest unchanged.** Keep the float4 vectorization, the 16-byte alignment check, the tail handling, the input checks, and the `--use_fast_math` flag. The numerics are unchanged, so results stay within the same tolerance.
+
+**Sketch of the vector kernel body.**
+```cuda
+__global__ void gelu_fused_kernel(const float4* __restrict__ in,
+                                  float4* __restrict__ out, int64_t n4) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+         i < n4; i += stride * 4) {
+        float4 v[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) v[u] = __ldcs(&in[j]);
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) {
+                float4 r;
+                r.x = gelu_f(v[u].x); r.y = gelu_f(v[u].y);
+                r.z = gelu_f(v[u].z); r.w = gelu_f(v[u].w);
+                __stcs(&out[j], r);
+            }
+        }
+    }
+}
+```
+
+**Expected effect.** Evict-first hints and deeper memory-level parallelism should raise DRAM utilization from about 89% toward 93–95% of peak. That implies a kernel time of roughly 0.36–0.37 ms, down from 0.37–0.39 ms. The remaining headroom is only a few percent, because the floor is set by bandwidth. Measurement should confirm whether the extra ~0.06 ms between the 0.453 ms latency and the kernel time comes from host dispatch or allocation, which this kernel change does not address.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
+
+# From https://github.com/karpathy/minGPT/blob/master/mingpt/model.py
+
+class ModelNew(nn.Module):
+    """
+    Implementation of the GELU activation function currently in Google BERT repo (identical to OpenAI GPT).
+    Reference: Gaussian Error Linear Units (GELU) paper: https://arxiv.org/abs/1606.08415
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x):
+        return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
+
+batch_size = 8192
+dim = 8192
+
+def get_inputs():
+    return [torch.rand(batch_size, dim)]
+
+def get_init_inputs():
+    return []''',
+score=3.55,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 3.54 ms):', 'GPU kernels: void at::native::vectorized_elementwise_kernel<4, at::native::AUnaryFunctor<float, float, float, at::native... 1.17 ms (33%); void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul... 0.59 ms (17%); void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native... 0.59 ms (17%); void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctorOnSelf_add<float>, std::array<char... 0.39 ms (11%); void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::pow_tensor_scalar_kern... 0.39 ms (11%); void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{l... 0.39 ms (11%)', 'PyTorch operators (self GPU time): aten::mul 1.76 ms (50%); aten::add 0.99 ms (28%); aten::pow 0.39 ms (11%); aten::tanh 0.39 ms (11%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void vectorized_elementwise_kernel<4, BinaryFunctor<float, float, float, binary_interna...: 0.58 ms, DRAM 88% of peak, SM 3%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 32 registers/thread', 'void vectorized_elementwise_kernel<4, CUDAFunctor_add<float>, array<char *, 3>, 0>(int,...: 0.58 ms, DRAM 88% of peak, SM 3%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 49%, 32 registers/thread', 'void vectorized_elementwise_kernel<4, AUnaryFunctor<float, float, float, binary_interna...: 0.40 ms, DRAM 88% of peak, SM 3%, occupancy 85%, tensor pipe 0%, L1 hit 0%, L2 hit 63%, 28 registers/thread', 'void vectorized_elementwise_kernel<4, tanh_kernel_cuda(TensorIteratorBase &)::[lambda()...: 0.38 ms, DRAM 89% of peak, SM 17%, occupancy 83%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 31 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''## Plan: Fuse the GELU into one custom CUDA elementwise kernel
+
+### Diagnosis
+
+The forward pass is an unfused chain of about eight elementwise PyTorch ops: `pow`, `mul`, `add`, `mul`, `tanh`, `add`, `mul`, `mul`. Each op launches its own kernel and reads and writes the full 67M-element tensor (268 MB) in DRAM. The profile shows the cost:
+
+- About 8 round trips through DRAM at roughly 88% of peak bandwidth each, instead of one read and one write.
+- Measured total of 3.55 ms against a minimum of 0.39 ms, which is the traffic for one 268 MB read and one 268 MB write at 1381 GB/s.
+- The intermediates (`x³`, the inner sum, `tanh` output, and so on) are materialized in global memory, and none of them is needed after the next op consumes it.
+
+The op is purely memory-bound with arithmetic intensity well under 1 FLOP/byte, so the only lever that matters is traffic. Fusing every step into a single pass over memory removes roughly 7 of the 8 extra passes.
+
+### Change
+
+Apply optimization 1 (convert the PyTorch op to inline CUDA C++). Replace the body of `ModelNew.forward` with a call to a single custom kernel compiled via `torch.utils.cpp_extension.load_inline`:
+
+- `cpp_sources`: a one-line declaration of the launcher, `torch::Tensor gelu_fused_cuda(torch::Tensor x);`.
+- `cuda_sources`: the `__global__` kernel and a host launcher.
+- `functions=["gelu_fused_cuda"]`, so the launcher is exposed to Python.
+
+`ModelNew` keeps its `__init__` and `get_inputs`/`get_init_inputs` interface unchanged. Its `forward` becomes `return _gelu_ext.gelu_fused_cuda(x)`.
+
+### Kernel design
+
+- **Per-element math, in fp32 registers:** `inner = c * (x + 0.044715f * x * x * x)` with `c = 0.7978845608f` (that is, `sqrt(2/pi)`), then `y = 0.5f * x * (1.0f + tanhf(inner))`. Using `x*x*x` instead of `pow(x, 3)` is slightly faster and well within tolerance.
+- **Vectorized access:** each thread loads and stores `float4` (4 elements per access) when the pointer is 16-byte aligned and `n % 4 == 0`. Handle the tail with a scalar loop. For this problem, n = 67,108,864 is divisible by 4, so the vector path covers all elements.
+- **Launch:** 256 threads per block, with a grid-stride loop capped at a reasonable number of blocks (for example, `min(ceil(n/1024), 65535*4)`). This keeps enough bytes in flight to saturate DRAM on the A100.
+- **Output:** allocate `torch::empty_like(x)` in the launcher and write into it. This is a single output tensor, so there are no temporary intermediates.
+- **Guards:** add `TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kFloat32 && x.is_contiguous())` in the launcher. Do not add a fallback path to the original PyTorch expression.
+
+Sketch of the kernel body:
+
+```cuda
+__global__ void gelu_fused_kernel(const float4* __restrict__ in,
+                                  float4* __restrict__ out, int64_t n4) {
+    const float k = 0.7978845608028654f, a = 0.044715f;
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+         i < n4; i += (int64_t)gridDim.x * blockDim.x) {
+        float4 v = in[i];
+        float4 r;
+        #define GELU1(x) 0.5f * (x) * (1.0f + tanhf(k * ((x) + a * (x) * (x) * (x))))
+        r.x = GELU1(v.x); r.y = GELU1(v.y); r.z = GELU1(v.z); r.w = GELU1(v.w);
+        #undef GELU1
+        out[i] = r;
+    }
+}
+```
+
+The host launcher handles the scalar tail (elements past `n4 * 4`) and launches with the chosen grid and block sizes on the current CUDA stream.
+
+### Expected outcome
+
+- One kernel reads 268 MB and writes 268 MB, so traffic drops from about 8 passes to 1.
+- Projected latency is about 0.40–0.45 ms, against 3.55 ms today, a speedup of roughly 8x. The remaining gap to T_SOL comes from launch overhead and sustaining peak DRAM bandwidth.
+- Numerical difference from the original is limited to fp32 rounding (`tanhf` vs. the PyTorch `tanh` kernel, and `x*x*x` vs. `pow`), which should be within the usual 1e-5 tolerance.
+
+### Risks and constraints
+
+- The kernel assumes fp32, contiguous, CUDA input. The benchmark inputs satisfy this, and the `TORCH_CHECK` makes any other input fail loudly rather than silently produce wrong results.
+- Keep the scope to this single fusion. Do not change the input generation, the batch and dim constants, or the module interface.''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
+from torch.utils.cpp_extension import load_inline
+
+gelu_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+__device__ __forceinline__ float gelu_f(float x) {
+    const float k = 0.7978845608028654f;  // sqrt(2/pi)
+    const float a = 0.044715f;
+    return 0.5f * x * (1.0f + tanhf(k * (x + a * x * x * x)));
+}
+
+// Vectorized path: 4 elements per thread access (16-byte aligned pointers).
+__global__ void gelu_fused_kernel(const float4* __restrict__ in,
+                                  float4* __restrict__ out,
+                                  int64_t n4) {
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+         i < n4;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        float4 v = in[i];
+        float4 r;
+        r.x = gelu_f(v.x);
+        r.y = gelu_f(v.y);
+        r.z = gelu_f(v.z);
+        r.w = gelu_f(v.w);
+        out[i] = r;
+    }
+}
+
+// Scalar path: handles the tail (or the whole tensor if misaligned).
+__global__ void gelu_scalar_kernel(const float* __restrict__ in,
+                                   float* __restrict__ out,
+                                   int64_t start,
+                                   int64_t n) {
+    for (int64_t i = start + blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+         i < n;
+         i += (int64_t)gridDim.x * blockDim.x) {
+        out[i] = gelu_f(in[i]);
+    }
+}
+
+torch::Tensor gelu_fused_cuda(torch::Tensor x) {
+    TORCH_CHECK(x.is_cuda(), "gelu_fused_cuda: input must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32, "gelu_fused_cuda: input must be float32");
+    TORCH_CHECK(x.is_contiguous(), "gelu_fused_cuda: input must be contiguous");
+
+    auto out = torch::empty_like(x);
+    const int64_t n = x.numel();
+    if (n == 0) {
+        return out;
+    }
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const float* in_ptr = x.data_ptr<float>();
+    float* out_ptr = out.data_ptr<float>();
+
+    const bool aligned =
+        (reinterpret_cast<uintptr_t>(in_ptr) % 16 == 0) &&
+        (reinterpret_cast<uintptr_t>(out_ptr) % 16 == 0);
+
+    int64_t n4 = aligned ? (n / 4) : 0;
+    const int threads = 256;
+
+    if (n4 > 0) {
+        int64_t blocks = (n4 + threads - 1) / threads;
+        const int64_t max_blocks = 65535LL * 4;
+        if (blocks > max_blocks) blocks = max_blocks;
+        gelu_fused_kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+            reinterpret_cast<const float4*>(in_ptr),
+            reinterpret_cast<float4*>(out_ptr),
+            n4);
+    }
+
+    const int64_t tail_start = n4 * 4;
+    if (tail_start < n) {
+        const int64_t tail_len = n - tail_start;
+        int64_t blocks = (tail_len + threads - 1) / threads;
+        const int64_t max_blocks = 65535LL * 4;
+        if (blocks > max_blocks) blocks = max_blocks;
+        gelu_scalar_kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+            in_ptr, out_ptr, tail_start, n);
+    }
+
+    return out;
+}
+"""
+
+gelu_cpp_source = "torch::Tensor gelu_fused_cuda(torch::Tensor x);"
+
+_gelu_ext = load_inline(
+    name="gelu_fused_ext",
+    cpp_sources=gelu_cpp_source,
+    cuda_sources=gelu_cuda_source,
+    functions=["gelu_fused_cuda"],
+    verbose=False,
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3", "--use_fast_math"],
+)
+
+
+class ModelNew(nn.Module):
+    """
+    GELU activation (tanh approximation) fused into a single custom CUDA kernel.
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+        self._gelu_ext = _gelu_ext
+
+    def forward(self, x):
+        return self._gelu_ext.gelu_fused_cuda(x)
+
+
+batch_size = 8192
+dim = 8192
+
+
+def get_inputs():
+    return [torch.rand(batch_size, dim, device="cuda", dtype=torch.float32)]
+
+
+def get_init_inputs():
+    return []
+''',
+score=0.453,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 0.39 ms):', 'GPU kernels: gelu_fused_kernel(float4 const*, float4*, long) 0.39 ms (100%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'gelu_fused_kernel(const float4 *, float4 *, long): 0.37 ms, DRAM 89% of peak, SM 30%, occupancy 87%, tensor pipe 1%, L1 hit 0%, L2 hit 62%, 32 registers/thread'],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None),
+plan='''## Plan: Inline CUDA C++ kernel, refined for streaming memory access
+
+**Current state.** The program already uses the inline-CUDA optimization. The GELU runs as a single custom `__global__` kernel built with `load_inline`, so there is no PyTorch op chain left to convert. The remaining gap is small: the kernel reaches 89% of DRAM peak, and the 537 MB of mandatory traffic sets the floor near 0.39 ms. I\'ll keep the same optimization and tune the inline kernel\'s memory path.
+
+**Diagnosis.**
+- The kernel is memory-bound. SM utilization is 30%, and the tanh math is not the bottleneck.
+- L2 hit rate is 62%, which is wasteful for a read-once, write-once stream. Input and output lines evict useful data and take L2 capacity.
+- Each thread issues one 16-byte load and then computes, so there are limited bytes in flight per thread.
+- The grid is sized from the element count (about 65k blocks) instead of being a persistent grid-stride grid sized to the SM count.
+
+**Changes to `gelu_cuda_source`.**
+
+1. **Streaming cache hints.** Replace the plain `in[i]` load with `__ldcs(&in[i])` and the store with `__stcs(&out[i], r)`. These mark the traffic as evict-first, so it stops displacing other L2 contents. This is the main lever for pushing DRAM utilization higher.
+
+2. **More memory-level parallelism per thread.** Unroll the float4 loop so each thread handles 4 float4 vectors (64 bytes). Issue all four `__ldcs` loads first, then compute the four GELUs and issue the four stores. This keeps more requests in flight and helps hide DRAM latency.
+
+3. **Persistent grid sized to the device.** Query `multiProcessorCount` from `at::cuda::getCurrentDeviceProperties()`, and launch about `SMs × 8` blocks of 256 threads (or a grid capped at the number needed). Each block grid-strides over the vectorized elements, with a stride of `gridDim.x * blockDim.x * 4`. The scalar tail kernel stays as is for unaligned or non-multiple-of-4 sizes.
+
+4. **Keep the rest unchanged.** Keep the float4 vectorization, the 16-byte alignment check, the tail handling, the input checks, and the `--use_fast_math` flag. The numerics are unchanged, so results stay within the same tolerance.
+
+**Sketch of the vector kernel body.**
+```cuda
+__global__ void gelu_fused_kernel(const float4* __restrict__ in,
+                                  float4* __restrict__ out, int64_t n4) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+         i < n4; i += stride * 4) {
+        float4 v[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) v[u] = __ldcs(&in[j]);
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) {
+                float4 r;
+                r.x = gelu_f(v[u].x); r.y = gelu_f(v[u].y);
+                r.z = gelu_f(v[u].z); r.w = gelu_f(v[u].w);
+                __stcs(&out[j], r);
+            }
+        }
+    }
+}
+```
+
+**Expected effect.** Evict-first hints and deeper memory-level parallelism should raise DRAM utilization from about 89% toward 93–95% of peak. That implies a kernel time of roughly 0.36–0.37 ms, down from 0.37–0.39 ms. The remaining headroom is only a few percent, because the floor is set by bandwidth. Measurement should confirm whether the extra ~0.06 ms between the 0.453 ms latency and the kernel time comes from host dispatch or allocation, which this kernel change does not address.''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
+from torch.utils.cpp_extension import load_inline
+
+gelu_cuda_source = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+__device__ __forceinline__ float gelu_f(float x) {
+    const float k = 0.7978845608028654f;  // sqrt(2/pi)
+    const float a = 0.044715f;
+    return 0.5f * x * (1.0f + tanhf(k * (x + a * x * x * x)));
+}
+
+// Vectorized path: persistent grid-stride loop, 4 float4 vectors per thread per
+// iteration. All loads are issued before the compute/store phase to keep more
+// requests in flight. Streaming (evict-first) cache hints are used because the
+// data is read once and written once.
+__global__ void gelu_fused_kernel(const float4* __restrict__ in,
+                                  float4* __restrict__ out,
+                                  int64_t n4) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n4;
+         i += stride * 4) {
+        float4 v[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) {
+                v[u] = __ldcs(&in[j]);
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            int64_t j = i + u * stride;
+            if (j < n4) {
+                float4 r;
+                r.x = gelu_f(v[u].x);
+                r.y = gelu_f(v[u].y);
+                r.z = gelu_f(v[u].z);
+                r.w = gelu_f(v[u].w);
+                __stcs(&out[j], r);
+            }
+        }
+    }
+}
+
+// Scalar path: handles the tail (or the whole tensor if misaligned).
+__global__ void gelu_scalar_kernel(const float* __restrict__ in,
+                                   float* __restrict__ out,
+                                   int64_t start,
+                                   int64_t n) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = start + (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         i < n;
+         i += stride) {
+        out[i] = gelu_f(in[i]);
+    }
+}
+
+static int get_num_sms() {
+    int device = 0;
+    cudaGetDevice(&device);
+    int sms = 0;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+    return sms > 0 ? sms : 1;
+}
+
+torch::Tensor gelu_fused_cuda(torch::Tensor x) {
+    TORCH_CHECK(x.is_cuda(), "gelu_fused_cuda: input must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32, "gelu_fused_cuda: input must be float32");
+    TORCH_CHECK(x.is_contiguous(), "gelu_fused_cuda: input must be contiguous");
+
+    auto out = torch::empty_like(x);
+    const int64_t n = x.numel();
+    if (n == 0) {
+        return out;
+    }
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const float* in_ptr = x.data_ptr<float>();
+    float* out_ptr = out.data_ptr<float>();
+
+    const bool aligned =
+        (reinterpret_cast<uintptr_t>(in_ptr) % 16 == 0) &&
+        (reinterpret_cast<uintptr_t>(out_ptr) % 16 == 0);
+
+    const int64_t n4 = aligned ? (n / 4) : 0;
+    const int threads = 256;
+
+    if (n4 > 0) {
+        // Persistent grid: about 8 blocks per SM, but never more blocks than
+        // there is work for (each block consumes threads*4 vectors per iteration).
+        const int64_t sms = get_num_sms();
+        int64_t needed = (n4 + (int64_t)threads * 4 - 1) / ((int64_t)threads * 4);
+        int64_t blocks = sms * 8;
+        if (blocks > needed) blocks = needed;
+        if (blocks < 1) blocks = 1;
+
+        gelu_fused_kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+            reinterpret_cast<const float4*>(in_ptr),
+            reinterpret_cast<float4*>(out_ptr),
+            n4);
+    }
+
+    const int64_t tail_start = n4 * 4;
+    if (tail_start < n) {
+        const int64_t tail_len = n - tail_start;
+        int64_t blocks = (tail_len + threads - 1) / threads;
+        const int64_t max_blocks = 65535LL * 4;
+        if (blocks > max_blocks) blocks = max_blocks;
+        gelu_scalar_kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+            in_ptr, out_ptr, tail_start, n);
+    }
+
+    return out;
+}
+"""
+
+gelu_cpp_source = "torch::Tensor gelu_fused_cuda(torch::Tensor x);"
+
+_gelu_ext = load_inline(
+    name="gelu_fused_ext_streaming",
+    cpp_sources=gelu_cpp_source,
+    cuda_sources=gelu_cuda_source,
+    functions=["gelu_fused_cuda"],
+    verbose=False,
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3", "--use_fast_math"],
+)
+
+
+class ModelNew(nn.Module):
+    """
+    GELU activation (tanh approximation) fused into a single custom CUDA kernel
+    with streaming cache hints, deeper memory-level parallelism, and a
+    persistent grid sized to the device.
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+        self._gelu_ext = _gelu_ext
+
+    def forward(self, x):
+        return self._gelu_ext.gelu_fused_cuda(x)
+
+
+batch_size = 8192
+dim = 8192
+
+
+def get_inputs():
+    return [torch.rand(batch_size, dim, device="cuda", dtype=torch.float32)]
+
+
+def get_init_inputs():
+    return []
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None)

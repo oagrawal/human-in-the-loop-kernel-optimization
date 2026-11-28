@@ -1,0 +1,58 @@
+## Plan: Loop unrolling with multiple in-flight 16-byte loads per thread
+
+### Diagnosis
+
+- The kernel moves 537 MB (268 MB read, 268 MB written) in 0.38 to 0.39 ms, which is about 1.38 TB/s, or 89% of the 1381 GB/s peak. The problem is DRAM-bound, so the remaining headroom is small: the practical ceiling on A100 is roughly 93 to 94% of peak.
+- The tail kernel never launches for this shape, because 8192×8192 is divisible by 4. The 0.416 ms latency versus 0.39 ms of GPU time is host-side launch and dispatch overhead, which this change does not address.
+- The current launch sizes the grid as `ceil(n4 / 256)`, so each thread handles exactly one float4. The grid-stride loop never iterates. Each thread issues one 16-byte load, computes, and stores, then retires. Memory-level parallelism comes only from occupancy (82%, about 52 warps per SM), and each thread's load is followed immediately by its store.
+
+### Change
+
+Keep the single fused kernel and the same GELU math. Restructure the vec4 kernel so each thread issues `UNROLL = 4` independent float4 loads before any compute or store. That gives the memory system four outstanding 16-byte requests per thread instead of one, which helps hide DRAM latency with fewer resident warps.
+
+1. Add a compile-time constant `constexpr int UNROLL = 4;` in the CUDA source.
+2. Change the vec4 kernel to a grid-stride loop with step `stride * UNROLL`:
+   - Stage 1: for `u` in `0..UNROLL-1`, load `v[u] = in[base + u*stride]` if the index is below `n4`. Use `#pragma unroll`.
+   - Stage 2: for each `u`, apply `gelu_tanh_scalar` to the four lanes and store `out[base + u*stride]`, with the same bounds guard.
+3. In `gelu_tanh_cuda`, set `blocks = ceil(n4 / (threads * UNROLL))`. Each thread then covers its four strided elements in a single pass, and the grid shrinks from about 65,536 blocks to about 16,384.
+4. Leave the tail kernel, the host checks, and the `ModelNew` interface unchanged.
+5. Compile with the existing `-O3`. No new flags are needed.
+
+Sketch of the kernel body:
+
+```cpp
+constexpr int UNROLL = 4;
+__global__ void gelu_fused_vec4_kernel(const float4* __restrict__ in,
+                                       float4* __restrict__ out, int64_t n4) {
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t base = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+         base < n4; base += stride * UNROLL) {
+        float4 v[UNROLL];
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            int64_t i = base + u * stride;
+            if (i < n4) v[u] = in[i];
+        }
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            int64_t i = base + u * stride;
+            if (i < n4) {
+                float4 r;
+                r.x = gelu_tanh_scalar(v[u].x);
+                r.y = gelu_tanh_scalar(v[u].y);
+                r.z = gelu_tanh_scalar(v[u].z);
+                r.w = gelu_tanh_scalar(v[u].w);
+                out[i] = r;
+            }
+        }
+    }
+}
+```
+
+Each thread's loads are now issued together, so the memory system sees four outstanding 16-byte requests per thread. The added registers (about 16 for the staged float4s) should keep occupancy near 75% or better. Because the result per element is unchanged, the output stays bit-identical to the current kernel.
+
+### Expected effect
+
+This is a modest gain, since the kernel is already near the bandwidth ceiling. The goal is to close the gap between 89% and about 93% of peak DRAM bandwidth, not to change the traffic. The host-side overhead is unaffected.
+
+Prediction: gelu_fused_vec4_kernel: 0.39 ms -> 0.37 ms; total 0.416 ms -> 0.39 ms; because the kernel runs at 89% of DRAM peak with only one 16-byte load in flight per thread, so unrolling adds memory-level parallelism to push toward the roughly 93% achievable ceiling.

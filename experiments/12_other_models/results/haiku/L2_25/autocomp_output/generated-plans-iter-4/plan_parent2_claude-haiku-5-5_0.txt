@@ -1,0 +1,44 @@
+## Plan: Minimize data movement by consuming the convolution's native NHWC output
+
+**Selected optimization: #15 (Minimize data movement).**
+
+### Diagnosis
+
+The profile shows about 3.9 ms of pure layout conversion, which moves no useful math:
+
+- `nhwcToNchwKernel`: 3.12 ms (DRAM 87%). cuDNN computes the TF32 fprop in NHWC internally, then converts the 1.06 GB output back to NCHW because `F.conv2d` on a contiguous NCHW input returns NCHW.
+- `nchwToNhwcKernel`: 0.82 ms. This is the matching transpose on the way in.
+
+The custom kernel (1.61 ms) then reads that NCHW tensor. Its only reason for wanting NCHW is coalescing, and it does not need it. The reduction runs over C, and each thread already walks the channels sequentially, so reading NHWC (channels innermost) is just as valid.
+
+The conv output is therefore written once in NHWC by cuDNN, transposed once to NCHW, and read once by the min kernel. Consuming NHWC directly removes the transpose and the extra write-plus-read of the 1.06 GB tensor.
+
+### Changes
+
+1. **Python `forward`:** Make the input and weight channels-last and stop forcing a contiguous NCHW output.
+   ```python
+   x_cl = x.contiguous(memory_format=torch.channels_last)
+   w_cl = self.conv.weight.contiguous(memory_format=torch.channels_last)
+   y = F.conv2d(x_cl, w_cl, None)   # output keeps channels_last strides
+   # no y.contiguous(): that would reintroduce the NHWC->NCHW copy
+   bias = self.conv.bias.contiguous()
+   return self.fused.fused_min_bias_tanh2_cuda(y, bias)
+   ```
+   The input conversion is one cheap transpose on 134 MB, far smaller than the 1.06 GB output transpose it replaces.
+
+2. **C++ wrapper:** Replace the `y.is_contiguous()` check with `y.is_contiguous(at::MemoryFormat::ChannelsLast)`. Keep the output as `torch::empty({N, 1, H, W}, ...)`, which is layout-identical for a single channel.
+
+3. **Kernel indexing:** Pixel index `p = h*W + w` now addresses channels at `base = y + (size_t)(n*HW + p) * C`, and the loop reads `base[c]`. The per-thread reduction order is unchanged, so `min` and `tanh(tanh)` produce the same values.
+
+4. **Access pattern:** Adjacent threads now stride by C floats (256 B). Each thread revisits its own 256 B of channels across the loop, so L1 absorbs most of the reuse and DRAM traffic stays near one pass over y. No other change is made in this phase.
+
+5. **Scope:** The conv algorithm, the tensor-core TF32 setting, the bias folding, and the double tanh are all unchanged. The custom kernel is still used, so the code remains valid.
+
+### Expected outcome
+
+- `nhwcToNchwKernel` (3.12 ms) disappears entirely.
+- `nchwToNhwcKernel` drops from 0.82 ms to roughly the cost of the input-only transpose (about 0.2 ms).
+- The min kernel stays near 1.6 ms. Its DRAM traffic is still about one pass over y, so it is not targeted here.
+- The fprop kernel (about 3.4–5.9 ms) is not directly changed, though cuDNN may pick a different NHWC algorithm.
+
+Prediction: nhwcToNchwKernel: 3.12 ms -> 0 ms; total 8.37 ms -> 4.7 ms; because the 1.06 GB conv output is transposed NHWC->NCHW (plus the matching NCHW->NHWC on the input) purely to satisfy the NCHW layout, and consuming NHWC directly removes that round trip.

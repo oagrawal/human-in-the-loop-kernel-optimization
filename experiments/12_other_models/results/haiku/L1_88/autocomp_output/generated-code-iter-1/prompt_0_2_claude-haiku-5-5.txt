@@ -1,0 +1,175 @@
+You write custom CUDA operators to replace the pytorch operators in the given architecture to get speedups.
+
+You have complete freedom to choose the set of operators you want to replace. You may make the decision to replace some operators with custom CUDA operators and leave others unchanged. You may replace multiple operators with custom implementations, consider operator fusion opportunities (combining multiple operators into a single kernel, for example, combining matmul+relu), or algorithmic changes (such as online softmax). You are only limited by your imagination.
+
+Here's an example to show you the syntax of inline embedding custom CUDA operators in PyTorch:
+
+Example:
+
+Input architecture:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+
+    def forward(self, a, b):
+        return a + b
+
+
+def get_inputs():
+    # randomly generate input tensors based on the model architecture
+    a = torch.randn(1, 128).cuda()
+    b = torch.randn(1, 128).cuda()
+    return [a, b]
+
+
+def get_init_inputs():
+    # randomly generate tensors required for initialization based on the model architecture
+    return []
+
+
+Optimized with CUDA operators:
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Define the custom CUDA kernel for element-wise addition
+elementwise_add_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+
+__global__ void elementwise_add_kernel(const float* a, const float* b, float* out, int size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b) {
+    auto size = a.numel();
+    auto out = torch::zeros_like(a);
+
+    const int block_size = 256;
+    const int num_blocks = (size + block_size - 1) / block_size;
+
+    elementwise_add_kernel<<<num_blocks, block_size>>>(a.data_ptr<float>(), b.data_ptr<float>(), out.data_ptr<float>(), size);
+
+    return out;
+}
+"""
+
+elementwise_add_cpp_source = (
+    "torch::Tensor elementwise_add_cuda(torch::Tensor a, torch::Tensor b);"
+)
+
+# Compile the inline CUDA code for element-wise addition
+elementwise_add = load_inline(
+    name="elementwise_add",
+    cpp_sources=elementwise_add_cpp_source,
+    cuda_sources=elementwise_add_source,
+    functions=["elementwise_add_cuda"],
+    verbose=True,
+    extra_cflags=[""],
+    extra_ldflags=[""],
+)
+
+
+class ModelNew(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.elementwise_add = elementwise_add
+
+    def forward(self, a, b):
+        return self.elementwise_add.elementwise_add_cuda(a, b)
+
+
+Note: The kernels should be optimized for FP32 (32-bit floating point) precision.
+
+
+The original code is as follows:
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
+
+# From https://github.com/karpathy/minGPT/blob/master/mingpt/model.py
+
+class ModelNew(nn.Module):
+    """
+    Implementation of the GELU activation function currently in Google BERT repo (identical to OpenAI GPT).
+    Reference: Gaussian Error Linear Units (GELU) paper: https://arxiv.org/abs/1606.08415
+    """
+    def __init__(self):
+        super(ModelNew, self).__init__()
+    
+    def forward(self, x):
+        return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
+
+batch_size = 8192
+dim = 8192
+
+def get_inputs():
+    return [torch.rand(batch_size, dim)]
+
+def get_init_inputs():
+    return []
+```
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Let's optimize the original code based on the following plan:
+## Plan: Fuse the GELU into one custom CUDA kernel (inline CUDA via `load_inline`)
+
+### Where the time goes
+
+The forward pass is `0.5 * x * (1 + tanh(c * (x + 0.044715 * x^3)))`, which PyTorch executes as about 7 separate eager kernels: `pow`, `mul`, `add`, `mul`, `tanh`, `add`, `mul`, `mul`. Each one reads and writes a full 268 MB fp32 tensor (8192 × 8192 × 4 bytes). The profile shows the cost:
+
+- Total GPU time is 3.54 ms, against a 0.39 ms floor from the 537 MB minimum traffic (one read plus one write).
+- Every intermediate round-trips through DRAM, so about 3.5 GB of traffic is generated instead of 0.54 GB.
+- Each kernel runs at about 88% of DRAM peak, so the problem is bandwidth-bound by repeated passes, not by any single slow kernel.
+
+The fix is to make the whole expression a single pass: read `x` once, compute all the arithmetic in registers, and write the result once.
+
+### Changes
+
+1. **Write a `__global__` GELU kernel** in `cuda_sources`:
+   - Use vectorized `float4` loads and stores. The element count is 67,108,864, which is divisible by 4, but keep a scalar tail loop so the kernel stays correct for any size.
+   - Each thread reads four floats, computes per element `inner = 0.7978845608f * (x + 0.044715f * x * x * x)`, then `y = 0.5f * x * (1.f + tanhf(inner))`, and writes the four results back.
+   - Use `tanhf` rather than the fast `__tanhf` intrinsic, so the result stays within tolerance of `torch.tanh`.
+   - Replace `pow(x, 3)` with `x * x * x`. The difference is within floating-point rounding.
+   - Use a grid-stride loop with 256 threads per block. Cap the grid size at something like `min(ceil(n4/256), 65535*…)`, or let the grid-stride loop handle any remainder.
+
+2. **Write a host wrapper** `gelu_forward(torch::Tensor x)` in `cpp_sources` with a matching declaration:
+   - `TORCH_CHECK` that the tensor is CUDA, float32, and contiguous.
+   - Allocate the output with `torch::empty_like(x)`.
+   - Launch on `at::cuda::getCurrentCUDAStream()` so it respects PyTorch's stream semantics.
+   - Return the output tensor.
+
+3. **Build with `load_inline`**:
+   - `cpp_sources` holds the declaration, `cuda_sources` holds the kernel and wrapper, and `functions=["gelu_forward"]`.
+   - Use `extra_cuda_cflags=["-O3"]`. Leave out `--use_fast_math` so the numerics stay close to the original.
+   - Load the module once at import time, at module scope.
+
+4. **Update `ModelNew.forward`** to call `gelu_forward(x)` and nothing else. Keep the class name, the empty `__init__`, `batch_size`, `dim`, `get_inputs`, and `get_init_inputs` unchanged.
+
+No other PyTorch operations remain in the forward path, and no fallback to the original eager code is added.
+
+### Expected result
+
+- One kernel launch instead of about seven.
+- DRAM traffic drops from about 3.5 GB to 0.54 GB. The kernel should be limited only by the 537 MB floor, so roughly 0.40–0.45 ms, down from 3.55 ms. That is about an 8× speedup and close to the 0.39 ms speed-of-light bound.
+- Numerical results match the original within normal fp32 tolerance. The only differences are `x*x*x` versus `pow` and the order of operations.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Wrap the generated code with ```python at the beginning and ``` at the end.
+Optimized code:

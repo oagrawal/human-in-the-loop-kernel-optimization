@@ -1,0 +1,38 @@
+## Plan: switch the convolution to channels_last_3d and fold the layout change into the epilogue (optimization 15)
+
+**Diagnosis.** The profile has three GPU costs outside the convolution math:
+
+- `epi_bias_vec4_kernel` takes 2.35 ms at 88% of DRAM bandwidth. It is already memory-bound, so its cost is the cost of its traffic.
+- `cudnn::nhwcToNchwKernel` takes 1.54 ms. cuDNN's dgrad kernel runs internally in NHWC, so the NCHW output of `ConvTranspose3d` forces a full read-and-write transpose of the 1.07 GB activation.
+- `nchwToNhwcKernel` takes 0.11 ms, which is the matching conversion on the input side.
+
+The 1.54 ms output transpose is a pure layout tax. The epilogue already reads the whole tensor once, so it can absorb the transpose without adding a pass.
+
+**Changes.**
+
+1. **Input layout.** In `forward`, convert the input to the channels-last-3D layout before the convolution:
+   `x = x.contiguous(memory_format=torch.channels_last_3d)`
+   Keep `conv_transpose` unchanged. Its output will now be NDHWC, and cuDNN no longer needs a transpose on the way out.
+
+2. **Do not call `.contiguous()` on the conv output.** Pass the NDHWC buffer directly to the extension. Verify once at setup with `conv_out.is_contiguous(memory_format=torch.channels_last_3d)`. The `add_input` tensor stays in NCDHW, and the output stays NCDHW so the module's semantics are unchanged.
+
+3. **Replace `epi_bias_vec4_kernel` with a tiled transpose-epilogue kernel.** Each block handles one batch index `n` and a tile of 32 spatial positions `s0..s0+31`, across all 64 channels.
+   - Load phase: read the conv tile `conv_nhwc[(n*S + s0 + ls)*C + c]`. Consecutive threads read consecutive `c`, so the reads are fully coalesced. Store the tile in shared memory as `tile[ls*65 + c]`. The padding of 65 avoids bank conflicts.
+   - Compute phase: for each output element, the thread has the channel `c` and spatial index `ls`. It reads `add` and `out` in NCDHW order, where `out[(n*C + c)*S + s0 + ls]` is coalesced along `ls` (128 B per warp row). It reads `tile[ls*65 + c]` for the conv value and `bias[c]` for the bias. It then applies the same `t = conv + b + add; out = t * hardswish(t)` formula as before and writes the result.
+   - Grid: `(S/32, N)`. Block: 256 threads, with each thread handling 8 elements per phase.
+   - Keep `epi_bias` and the fp32 math unchanged, so the numerics match the original.
+
+4. **Shape guard.** Add `TORCH_CHECK(S % 32 == 0)` for the tile size. For the given shapes, S = 32768, so this holds. Delete the scalar tail kernel, since the tiled kernel covers every element when the check passes.
+
+**Expected effect.**
+- The `nhwcToNchwKernel` pass (1.54 ms) disappears.
+- The output transpose is absorbed into the epilogue, whose DRAM traffic stays the same, so the epilogue goes from about 2.35 ms to about 2.4 ms.
+- The input conversion (0.11 ms) stays, but it is the same copy the original already pays.
+- The dgrad kernel is unchanged (about 1.66 ms), since cuDNN was already running NHWC internally.
+
+**Risks to check.**
+- Confirm that `conv_transpose3d` with a channels-last-3D input returns a channels-last-3D output. If it does not, the plan does not hold and the optimization must be reconsidered.
+- Verify correctness against the original module over random inputs, using a tolerance appropriate for fp32 with TF32 enabled.
+- Use Nsight Compute to check that the new kernel's shared-memory access is conflict-free and that its DRAM throughput stays near 85–90% of peak.
+
+**Prediction:** nhwcToNchwKernel + nchwToNhwcKernel (cuDNN layout transposes): 1.65 ms -> 0.11 ms (input-side conversion only); total 5.69 ms -> ~4.2 ms; because the NCDHW output transpose is folded into the single epilogue pass instead of running as a separate full-tensor copy.

@@ -1,0 +1,59 @@
+# Phase 4 Plan: Replace the cuDNN Conv + Min Kernel with One Fused Tensor-Core CUDA Kernel
+
+## Diagnosis
+
+- **The conv output is materialized in full.** The fp32 output `y` is `128 × 64 × 254 × 254 × 4 B ≈ 2.11 GB`. cuDNN writes it (inside the 3.85 ms conv), and `min_bias_tanh2_nhwc_kernel` reads it back (1.65 ms at about 1.28 TB/s, about 93% of peak). That is roughly 4.2 GB of DRAM traffic for an intermediate that is reduced to a 33 MB output.
+- **Layout conversions are overhead.** `x.contiguous(channels_last)` causes the 0.99 ms `direct_copy` kernel (it reads and writes the 537 MB input). The 0.87 ms `convertTensor_kernel` is cuDNN's internal format shuffling for the NHWC TF32 path.
+- **The ideal kernel only touches the input and output.** The 570 MB T_SOL figure is the 537 MB input plus the 33 MB output. A fused kernel can approach that traffic, leaving the 152 GFLOP of TF32 math as the main cost.
+
+## Selected optimization
+
+**Optimization 1: Convert an operation to optimized CUDA C++ code.** Write one `__global__` kernel that does the convolution with `mma.sync` TF32 tensor cores (implicit GEMM), adds bias, takes the channel-wise min in registers and shared memory, and applies `tanh(tanh(·))` before writing the output. The conv output never reaches DRAM.
+
+This removes the cuDNN conv, the min kernel, and both layout copies from the pipeline. Only one optimization is applied here. Software pipelining (cp.async double buffering) and multi-row persistent tiling are deferred to later phases.
+
+## Kernel design
+
+**Problem mapping.** Input `x` is NCHW float32 contiguous (`N=128, C=16, H=W=256`). Weights are `[64][16][3][3]`, so `K = 16·9 = 144` in row-major order `k = c·9 + kh·3 + kw`. The GEMM is `M = output pixels`, `N = 64 output channels`, `K = 144`. Output is `[N, 1, 254, 254]`.
+
+**Launch.** Grid is `(2 column tiles, 254 output rows, N=128)`, i.e. 65,024 CTAs. Block is 256 threads (8 warps). Each CTA handles one output row segment of 128 consecutive output columns. The second tile is masked at `ow < 254`.
+
+**Stage 1: load the input tile into shared memory.** `sIn[16][3][130]` holds input rows `oh..oh+2` and columns `ow0..ow0+129`. Each `(c, row)` segment is 130 contiguous floats in NCHW, so loads are coalesced. Out-of-range columns are zero-filled. This is about 25 KB.
+
+**Stage 2: load weights into shared memory.** `sW[64][148]` is the `[64][144]` weight matrix, padded to stride 148 to avoid bank conflicts in B-fragment loads. This is about 38 KB. Use dynamic shared memory with `cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...)`, since the total is about 63 KB.
+
+**Stage 3: tensor-core MMA.** Each warp owns 16 consecutive output pixels (`ow_local = 16·warp + g (+8)`). Use `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` in 18 K-steps (`144 / 8`) over 8 N-tiles of 8 channels. Accumulators are 32 floats per thread.
+- A fragment: thread `(g = lane/4, t = lane%4)` loads `k = k0 + t` and `k0 + t + 4` for pixels `g` and `g + 8`. Each `k` maps to `(c, kh, kw)`, and the value is `sIn[c][kh][ow_local + kw]`.
+- B fragment: `sW[nt·8 + g][k0 + t]` and `sW[nt·8 + g][k0 + t + 4]`.
+
+**Stage 4: fused epilogue.** After a `__syncthreads()`, write the accumulators to `sAcc[128][65]` in shared memory. This can alias the `sW` region, which is no longer needed. Then:
+- Thread `tid` handles pixel `p = tid >> 1` and channel half `h = tid & 1`, covering 32 channels.
+- It computes `m = min_c(sAcc[p][c] + bias[c])` over its 32 channels.
+- `__shfl_xor_sync(…, 1)` combines the two halves. Both lanes are in the same warp.
+- The thread with `h == 0` computes `out = tanhf(tanhf(m))` and writes `out[n, 0, oh, ow0 + p]`. Writes are contiguous across `p`, so they are coalesced.
+
+**Numerics.** The TF32 MMA inputs with fp32 accumulation match the precision of the original `allow_tf32` cuDNN path. Validate against the PyTorch reference with `atol ≈ 1e-3`.
+
+## Python-side changes
+
+- Replace the `load_inline` module with one that exports only `conv_min_tanh2_forward(x, weight, bias)`. Its C++ declaration goes in `cpp_sources` and the kernel plus launcher go in `cuda_sources`.
+- The launcher uses `TORCH_CHECK` for CUDA, float32, contiguous NCHW `x`, `C_in == 16`, `C_out == 64`, `K == 3`, and bias size. It allocates `torch::empty({N, 1, H-2, W-2})` and launches on `at::cuda::getCurrentCUDAStream()`.
+- `ModelNew` keeps `nn.Conv2d` only as a parameter container, so initialization is unchanged. `forward` becomes:
+  ```python
+  return fused_ops.conv_min_tanh2_forward(
+      x.contiguous(), self.conv.weight.contiguous(), self.conv.bias.contiguous())
+  ```
+- Remove `F.conv2d`, the `channels_last` conversions, and the old min kernel. The `cudnn.benchmark` and `allow_tf32` settings no longer affect the path and can be dropped.
+- Do not add a fallback to the old path (rule 7).
+
+## Out of scope for this phase
+
+- cp.async or double-buffered K-loop pipelining
+- Multi-row tiles or persistent grid-stride scheduling to amortize weight loads
+- Further tuning of tile sizes or register blocking
+
+## Expected outcome
+
+The conv output traffic (about 4.2 GB) and both layout copies disappear. The fused kernel is bound by TF32 MMA throughput (roughly 45% of the 129 TFLOP/s peak in this estimate) and by reading the 537 MB input once.
+
+Prediction: conv+min fused kernel (replaces cudnn_convolution 3.85 ms + min_bias_tanh2_nhwc_kernel 1.65 ms): 5.50 ms -> 2.6 ms; total 7.36 ms -> 2.6 ms; because the 2.11 GB fp32 conv output is written and re-read through DRAM, and the NCHW-to-NHWC copies (0.99 ms + 0.87 ms) are no longer needed.

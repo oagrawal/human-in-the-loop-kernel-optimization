@@ -1,0 +1,36 @@
+## Plan: Fuse the conv output into the min kernel with batch-chunked producer-consumer tiling (optimization 5, kernel fusion)
+
+**Bottleneck.** The convolution writes the full intermediate `y` (128×64×254×254 fp32, about 527 MB) to DRAM. The min kernel then reads all of it back from DRAM. The profile shows this: the min kernel runs at 91% of DRAM peak with only 28% L2 hit rate, so it is memory-bound on that round trip. Its 1.53 ms is about 4× the 0.38 ms that a single 527 MB read needs at 1381 GB/s. The output is only 33 MB, so almost all of the min kernel's traffic is the `y` read.
+
+**Change.** Split the batch into chunks and run conv → fused min kernel per chunk, so each chunk's `y` is still resident in the A100's 40 MB L2 when the min kernel reads it. Use chunks of 4 images, so `y` per chunk is 4×64×254×254×4 B ≈ 16.5 MB. Fusion here means the producer (conv) and consumer (min kernel) share data through L2 instead of through DRAM.
+
+Concrete edits:
+
+1. **Kernel wrapper writes into a caller-provided output.** Change `fused_min_bias_tanh2_cuda(y, bias)` to `fused_min_bias_tanh2_into(y, bias, out)`. It keeps the same checks and launch configuration. `out` is a preallocated `[N,1,H,W]` tensor, and each chunk writes `out[n0:n1]`, which is contiguous, so `data_ptr()` already includes the offset. The `__global__` kernel is unchanged apart from the `total` argument, which is now `chunk_n * H * W`.
+
+2. **Chunked forward in `ModelNew`.** Make `x` channels_last once, then loop over batch chunks. Slicing along the batch dimension keeps a channels_last-contiguous view, so no extra copies are needed:
+   ```python
+   def forward(self, x):
+       x = x.contiguous(memory_format=torch.channels_last)
+       w = self.conv.weight.contiguous(memory_format=torch.channels_last)
+       bias = self.conv.bias.contiguous()
+       N, _, H, W = x.shape
+       KH = H - self.conv.kernel_size[0] + 1
+       KW = W - self.conv.kernel_size[1] + 1
+       out = torch.empty((N, 1, KH, KW), device=x.device, dtype=x.dtype)
+       CHUNK = 4  # 128 divides evenly, so every chunk has the same shape
+       for n0 in range(0, N, CHUNK):
+           xc = x[n0:n0 + CHUNK]
+           y = F.conv2d(xc, w, None)  # NHWC output, ~16.5 MB, stays in L2
+           self.fused.fused_min_bias_tanh2_into(y, bias, out[n0:n0 + CHUNK])
+       return out
+   ```
+   Because the chunk shape is constant, `cudnn.benchmark` autotunes once during warmup and then reuses the algorithm.
+
+3. **No other changes.** The fp32 numerics, TF32 settings, coalesced float4 mapping, and warp-shuffle min reduction stay as they are. The only semantic difference is the per-chunk conv algorithm, which is within tolerance.
+
+**Expected effect.** The `y` reads should mostly hit L2, which removes most of the 527 MB DRAM read. The out writes (33 MB) still go to DRAM, but they are small. The min kernel should then be limited by SM issue rate at its 89% occupancy rather than by DRAM, bringing it to roughly 0.55 ms. The conv kernels and the layout copies are not targeted by this change and should stay about the same. Chunking adds 32 conv launches and 32 min launches; at a few microseconds each, that overhead is negligible.
+
+**Risks.** If the conv's per-chunk workspace or algorithm choice differs from the full-batch run, the conv time could shift by a few percent. If the L2 is shared with other traffic, the L2 hit rate may fall short of the estimate. Check both with Nsight Compute after the change.
+
+Prediction: min_bias_tanh2_coalesced_kernel: 1.53 ms -> 0.55 ms; total 6.80 ms -> 5.8 ms; because the full 527 MB `y` round-trip through DRAM is replaced by L2-resident reads of 16.5 MB chunks produced just before.

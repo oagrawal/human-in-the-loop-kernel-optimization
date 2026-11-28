@@ -1,0 +1,69 @@
+## Plan: Minimize global memory accesses by removing the layout-conversion passes
+
+**Optimization chosen: #3, Minimize global memory accesses.** This is the only optimization applied in this phase.
+
+### Diagnosis
+
+- The profile shows about 1.86 ms of pure data movement that does no arithmetic: `aten::copy_` (0.99 ms, `direct_copy`) and `cudnn::convertTensor_kernel` (0.87 ms). Both run at 71–79% of DRAM peak.
+- The cause is `x.contiguous(memory_format=torch.channels_last)`. The input is 128×16×256×256 fp32, about 537 MB. Every call reads it and writes a full NHWC copy before the convolution starts. The `convertTensor` pass is cuDNN converting layouts around the NHWC TF32 kernel, which adds a second full-tensor traffic pass.
+- The fused min kernel is also not coalesced in the way it could be. Each thread reads 64 contiguous floats (256 B) of its own pixel, so neighbouring threads in a warp touch addresses 256 B apart. Each 32 B sector is only half used per load, which is why it reads more DRAM bytes than needed. It already runs at 85% of DRAM peak, so the remaining gain there is smaller.
+
+### Changes
+
+**1. Stop converting the input and weight to channels_last.** Pass the NCHW tensors straight to `F.conv2d`. cuDNN autotunes for the NCHW shape on the warmup call. Remove the `.contiguous(memory_format=torch.channels_last)` calls on `x`, `w`, and `y`.
+
+**2. Rewrite the fused kernel for NCHW output with pixel-major thread mapping.** The conv output is `y[n, c, p]` with `p` over H·W. Threads index pixels, so a warp reads consecutive addresses for each channel. Each thread handles 4 pixels with `float4` loads, which makes every load a full 16 B per thread and 512 B per warp, fully coalesced. H·W = 64516 is divisible by 4, and every image start `n·C·HW` is 16 B aligned.
+
+```cuda
+__global__ void min_bias_tanh2_nchw_kernel(const float4* __restrict__ y4,
+                                           const float* __restrict__ bias,
+                                           float4* __restrict__ out4,
+                                           int C, int HW4, int total4) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;   // one thread per 4 pixels
+    if (i >= total4) return;
+    int n  = i / HW4;
+    int p4 = i - n * HW4;
+    const float4* base = y4 + (size_t)n * C * HW4 + p4;
+    float4 m = make_float4(INFINITY, INFINITY, INFINITY, INFINITY);
+    #pragma unroll 8
+    for (int c = 0; c < C; ++c) {
+        float4 v = base[(size_t)c * HW4];   // coalesced across the warp
+        float b = __ldg(bias + c);          // uniform across the warp, broadcast
+        m.x = fminf(m.x, v.x + b);
+        m.y = fminf(m.y, v.y + b);
+        m.z = fminf(m.z, v.z + b);
+        m.w = fminf(m.w, v.w + b);
+    }
+    out4[i] = make_float4(tanhf(tanhf(m.x)), tanhf(tanhf(m.y)),
+                          tanhf(tanhf(m.z)), tanhf(tanhf(m.w)));
+}
+```
+
+The C++ wrapper changes as follows:
+- Require `y.is_contiguous()` (NCHW) instead of channels_last.
+- Set `HW4 = H*W/4` and `total4 = N*HW4`.
+- Launch with block 256 and grid `ceil(total4/256)`, which is about 8064 blocks.
+- Keep the output as `[N,1,H,W]` contiguous, so the `float4` store is valid.
+- Keep the TORCH_CHECKs for CUDA, fp32, 4D, and bias size.
+
+**3. Forward path.**
+
+```python
+def forward(self, x):
+    y = F.conv2d(x, self.conv.weight, None)   # NCHW, no layout copies
+    return self.fused.fused_min_bias_tanh2_cuda(y, self.conv.bias.contiguous())
+```
+
+The bias-free conv and bias-inside-kernel structure stays as before. Numerics are unchanged: the same min over `y + bias` followed by `tanh(tanh(·))`, with fp32 accumulation.
+
+### What is not changed
+
+- The convolution stays on cuDNN TF32. The conv is about 3.85 ms and is already tensor-core bound, so this phase does not touch it.
+- Batch size, shapes, the `cudnn.benchmark` setting, and the `load_inline` structure stay the same.
+
+### Verification
+
+- Compare the output against the original `ModelNew` with `torch.allclose` at a TF32-appropriate tolerance (about 1e-3 relative).
+- Re-profile. `aten::copy_` should be gone, and `convertTensor` should disappear or shrink. Check that the new NCHW conv kernel is not slower than the 3.85 ms NHWC kernel. If cuDNN selects an NCHW algorithm that is slower, the regression will show up in the profile and must be addressed in a later phase, not with a fallback path.
+
+Prediction: aten::copy_ (input NHWC layout copy): 0.99 ms -> 0.0 ms; total 7.36 ms -> 6.4 ms; because the 537 MB input is re-materialized in channels_last on every call, adding a full read and write pass before the convolution even starts.

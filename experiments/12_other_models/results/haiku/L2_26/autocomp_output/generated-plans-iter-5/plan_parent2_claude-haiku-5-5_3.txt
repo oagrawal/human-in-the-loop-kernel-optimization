@@ -1,0 +1,38 @@
+## Plan: batch-chunked pipelining to keep the conv intermediate in L2 (optimization 13, Minimize data movement)
+
+**Bottleneck.** The epilogue kernel takes 2.60 ms at 86% of DRAM peak, so it is bandwidth-bound. Its traffic is about 3.2 GB: it reads the NDHWC conv output (1.07 GB), reads `add` (1.07 GB), and writes `out` (1.07 GB). The conv output is also written to DRAM by the dgrad kernel just before it, so about 2.1 GB of DRAM traffic is an avoidable round trip. Removing it would bring the epilogue close to its ideal of about 2.15 GB (`add` read + `out` write), roughly 1.56 ms at 1381 GB/s.
+
+**Change.** Split the batch into chunks of `CHUNK = 2` samples. For each chunk, run the dgrad and then the epilogue. A chunk's conv output is 2 × 8.4 MB ≈ 17 MB, which fits in the A100's 40 MB L2, so the epilogue's reads of it hit L2 instead of DRAM. The PyTorch caching allocator returns the same block each iteration, so the buffer stays hot. Keep the total live set below L2 size by using a small `CHUNK`.
+
+**Implementation.**
+
+1. **CUDA kernel: no change.** `nhwc_to_nchw_epi_kernel` already uses `n = blockIdx.z` and per-sample offsets. If the host passes chunk-relative base pointers and `N = chunk size`, the kernel body stays as is.
+
+2. **Host wrapper: write into a caller-provided output.** Add `fused_nhwc_epi_into(conv, add, bias, out)`. It runs the same checks as before, plus `out.is_contiguous()` and `out.sizes() == conv.sizes()`, then launches the kernel with `grid.z = conv.size(0)` and writes into `out`. Update `cpp_src` to declare this function.
+
+3. **ModelNew.forward: loop over chunks.**
+```python
+def forward(self, x, add_input):
+    x_cl = x.contiguous(memory_format=torch.channels_last_3d)   # once
+    add_c = add_input.contiguous()
+    bias = self.conv_transpose.bias.contiguous()
+    w = self.conv_transpose.weight
+    out = torch.empty(add_c.shape, dtype=add_c.dtype, device=add_c.device)  # once
+    N = x_cl.size(0)
+    for n0 in range(0, N, CHUNK):
+        n1 = min(n0 + CHUNK, N)
+        conv = F.conv_transpose3d(x_cl[n0:n1], w, None, self.conv_transpose.stride,
+                                  self.conv_transpose.padding, self.conv_transpose.output_padding)
+        conv = conv.contiguous(memory_format=torch.channels_last_3d)  # no-op, cuDNN returns NDHWC
+        fused_ext.fused_nhwc_epi_into(conv, add_c[n0:n1], bias, out[n0:n1])
+    return out
+```
+   Slicing along the batch dimension keeps both `x_cl` (channels-last) and `add`/`out` (NCDHW) contiguous, so no extra copies are introduced. `CHUNK = 2` is a module-level constant.
+
+**Why this is safe and cheap.** Each chunk's GPU work is about 85 µs (dgrad ≈ 45 µs plus epilogue ≈ 40 µs), while the Python and launch dispatch per chunk is about 40 µs. The loop therefore stays GPU-bound and the host overhead is hidden. Numerics are unchanged, since the same per-element math runs on the same data.
+
+**Validation.** Profile the epilogue with Nsight Compute and confirm that its L2 hit rate rises from 50% to well above that, and that its DRAM throughput drops with the traffic. Sweep `CHUNK` over {1, 2, 4} and keep the best value as a constant, not as a runtime fallback path.
+
+**Expected result.** The epilogue DRAM traffic drops from about 3.2 GB to about 2.15 GB. The dgrad kernel is not changed.
+
+Prediction: nhwc_to_nchw_epi_kernel: 2.60 ms -> 1.80 ms; total 5.87 ms -> 5.07 ms; because the 1.07 GB NDHWC conv intermediate is written to and re-read from DRAM, so the epilogue is DRAM-bound at about 3.2 GB instead of about 2.15 GB.

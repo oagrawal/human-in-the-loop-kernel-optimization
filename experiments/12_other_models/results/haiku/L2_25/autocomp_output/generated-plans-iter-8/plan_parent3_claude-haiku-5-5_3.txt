@@ -1,0 +1,65 @@
+## Plan: Convert the convolution to a Tensor-core implicit GEMM with a fused channel-min epilogue (Optimization 8)
+
+### Where the time goes
+
+| Kernel | Time | Problem |
+|---|---|---|
+| cutlass TF32 fprop (`aten::cudnn_convolution`) | 3.40 ms | About 44 TFLOP/s, roughly 35% of the 129 TF32 peak |
+| `min_bias_tanh2_coalesced_kernel` | 1.53 ms | Reads the full conv output y, DRAM at 91% |
+| `direct_copy` (NCHW to channels_last) | 0.99 ms | Layout conversion of the input |
+| `cudnn::convertTensor_kernel` | 0.88 ms | cuDNN layout/format conversion |
+
+The main cost is the intermediate `y`. It is `128 × 64 × 254 × 254 × 4 B ≈ 2.1 GB`. It is written by the conv and read back by the min kernel, which is about 4.2 GB of DRAM traffic that the algorithm does not need. The output is only `[128, 1, 254, 254]`, about 33 MB. The two layout kernels add another 1.87 ms.
+
+The fix is to compute the convolution as a TF32 `mma.sync` implicit GEMM and apply bias, the channel min, and `tanh(tanh())` to the accumulator registers before anything is written to global memory.
+
+### GEMM view
+
+- M = output pixels = 128 × 254 × 254 ≈ 8.26M
+- N = output channels = 64
+- K = 16 × 3 × 3 = 144 (k index ordered as `(kh, kw, ci)`, so it is 18 k-steps of 8)
+- FLOPs = 2·M·N·K ≈ 152 GFLOP, matching the problem statement.
+
+Because all 64 output channels sit in one N dimension, a warp's accumulator tile contains the full channel set for its pixels. The min reduction becomes a register and quad-shuffle operation.
+
+### Concrete changes
+
+**1. Python side (`ModelNew.forward`)**
+- Remove `F.conv2d`, the `channels_last` conversions, and the `cudnn.benchmark` / `allow_tf32` settings, since no cuDNN conv remains.
+- Pass `x` in its native NCHW layout. The kernel reads it directly, which removes the 0.99 ms copy.
+- Pass the weight reordered once per forward to `[64, 144]` fp32 contiguous, with k ordered as `(kh, kw, ci)`. This is only 9216 elements.
+- Pass `bias` as is.
+
+**2. Kernel structure (`load_inline`, CUDA source only)**
+- Block = 256 threads = 8 warps. Each block handles one output row `oh` and 128 output columns (`ow0 = 0` or `128`). Columns ≥ 254 are predicated off.
+- Each warp owns 16 consecutive output pixels, so M = 16 per warp via `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32`.
+- Dynamic shared memory:
+  - Input halo tile `X[3][130][16]` (about 25 KB), channels innermost. Fill it from NCHW with threads striding along `ow` so global reads are coalesced. Zero-fill columns past 255.
+  - Weight tile `Wt[64][144]` in TF32 (about 37 KB), loaded once.
+  - Total about 62 KB. Call `cudaFuncSetAttribute(MaxDynamicSharedMemorySize)` once.
+- Use a grid-stride loop over output rows, with grid = 2 × SM count, so the weight tile is loaded once per block rather than once per tile. This avoids about 2.4 GB of redundant L2 weight reads.
+
+**3. Fragment mapping (per k-step `s = (kh*3+kw)*2 + half`)**
+- A fragment: lane `g = lane/4`, `t = lane%4`. Registers are `X[kh][w*16 + g + kw][half*8 + t]`, `X[..][w*16+g+8+kw][half*8+t]`, and the same two with `+4` on the channel index.
+- B fragment: `Wt[nt*8 + g][s*8 + t]` and `Wt[nt*8 + g][s*8 + t + 4]`, for `nt` in 0..7.
+- Accumulators: 8 n-tiles × 4 floats = 32 registers per thread.
+
+**4. Fused epilogue (no `y` written to global memory)**
+- Each thread holds channels `nt*8 + 2t` and `+1` for rows `g` and `g+8`. Preload these 16 bias values into registers.
+- For each row, compute `v = acc + bias[c]` and take the min over the thread's 16 values.
+- Reduce across the quad with `__shfl_xor_sync` offsets 1 and 2, which covers all 64 channels.
+- Lane `t == 0` writes `tanhf(tanhf(min))` to `out[n, 0, oh, ow]`.
+
+**5. Numerics**
+- The original path already used TF32 (`allow_tf32 = True`), so this keeps the same precision. Bias is added in fp32 before the min, which matches the original ordering.
+
+### What this removes
+
+- The 2.1 GB `y` materialization and its 4.2 GB round trip.
+- The separate min kernel (1.53 ms).
+- Both layout-conversion kernels (1.87 ms).
+- The cuDNN algorithm and its inefficient 35%-of-peak TF32 fprop.
+
+Not included: double buffering or `cp.async` pipelining, which belong to Optimization 11, and bank-conflict padding, which belongs to Optimization 1. Those stay out of scope for this phase.
+
+Prediction: fused conv + min_bias_tanh2 (cutlass conv 3.40 ms + min kernel 1.53 ms + layout copies 1.87 ms): 6.80 ms -> 2.6 ms; total 6.80 ms -> 2.6 ms; because the 2.1 GB intermediate `y` is written and re-read (about 4.2 GB of DRAM traffic) and the TF32 conv runs at only about 35% of peak.

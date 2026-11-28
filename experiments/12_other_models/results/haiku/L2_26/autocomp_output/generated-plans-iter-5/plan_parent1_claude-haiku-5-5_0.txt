@@ -1,0 +1,53 @@
+## Plan: batch-chunk tiling so the conv output stays in L2 between dgrad and the epilogue
+
+**Selected optimization: #6, tile operations for optimal cache utilization.**
+
+### What the profile shows
+
+The epilogue kernel (`epi_tiled_transpose_vec_kernel`, 2.32 ms) is already near the DRAM limit for the traffic it generates. The minimum traffic for this kernel is:
+
+- read conv output: 1.07 GB
+- read add_input: 1.07 GB
+- write out: 1.07 GB
+
+That totals about 3.2 GB, or about 2.33 ms at 1381 GB/s. The kernel's compute and access pattern are not the problem.
+
+The waste is in what the kernel reads. The conv output is written by the dgrad kernel, and the whole 1 GB tensor is then read back from DRAM. The reuse distance is far larger than the 40 MB L2. The epilogue's L2 hit rate is only 50%, so most of that read misses to DRAM. The cost is roughly 1.07 GB of avoidable DRAM reads, about 0.8 ms.
+
+### The change
+
+Split the batch dimension into chunks of `CB = 2` samples. A chunk's conv output is 2 × 64 × 32³ × 4 B = 16.8 MB, which fits in L2 together with the streaming add/out traffic. For each chunk, run the conv and then the epilogue immediately, so the epilogue reads the conv output while it is still L2-resident.
+
+1. **C++ wrapper.** Change `fused_bias_add_hardswish_mul_ndhwc` to take a preallocated `out` tensor instead of allocating one. Keep the same checks (contiguity, 16-byte alignment, shape match). Set `grid.y = conv.size(0)`, which is the chunk size. Leave the kernel body unchanged. Chunk offsets are multiples of C·S·4 bytes, so the float4 alignment holds.
+
+2. **Python `forward`.** Keep the single channels-last conversion of `x`. Allocate `out` once with the NCDHW shape of `add`. Loop over batch chunks:
+
+```python
+def forward(self, x, add_input):
+    x = x.contiguous(memory_format=torch.channels_last_3d)
+    add = add_input.contiguous()
+    bias = self.conv_bias.contiguous()
+    out = torch.empty(add.shape, dtype=add.dtype, device=add.device)
+    for n0 in range(0, x.shape[0], CB):
+        conv = self.conv_transpose(x[n0:n0 + CB])   # NDHWC chunk, L2-resident
+        fused_ext.fused_ndhwc_into(conv, add[n0:n0 + CB], bias, out[n0:n0 + CB])
+    return out
+```
+
+Batch-dimension slices of channels-last and contiguous tensors keep their strides, so no extra copies are introduced.
+
+3. **Constants.** Define `CB = 2` at module level. If the dgrad efficiency drops at this small N, try `CB = 4` (33.5 MB chunk). Check the per-chunk dgrad time in the profile before committing to a value.
+
+### What stays the same
+
+- The kernel math, the tile transpose, and the float4 access pattern.
+- The cuDNN dgrad call and its algorithm. Only its batch size changes.
+- The single channels-last copy of `x`.
+
+### Expected effect
+
+- The epilogue's conv read becomes an L2 hit, removing about 1.07 GB of DRAM reads.
+- The conv write still reaches DRAM, because L2 is write-back, so the saving is roughly one read pass, not two.
+- The risk is that dgrad at N=2 runs slower. There are 64 chunk launches, which is acceptable at this size.
+
+Prediction: epi_tiled_transpose_vec_kernel: 2.32 ms -> 1.45 ms; total 5.10 ms -> 4.2 ms; because the epilogue re-reads the 1 GB conv output from DRAM after it has been evicted from L2, and batch chunking keeps each conv output chunk L2-resident so that read is served from cache.

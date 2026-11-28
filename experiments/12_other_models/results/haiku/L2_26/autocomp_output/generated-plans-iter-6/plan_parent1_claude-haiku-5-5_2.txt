@@ -1,0 +1,34 @@
+## Plan: overlap the cuDNN dgrad and the epilogue by pipelining over batch chunks on two CUDA streams
+
+**Selected optimization: #9, pipeline operations to overlap computation and data movement.**
+
+### What the profile shows
+
+- The two dominant kernels run back to back on the default stream. Neither overlaps the other.
+- `sm80_xmma_dgrad_implicit_gemm` (2.31 ms) is latency-bound. It has 227 registers per thread, 13% occupancy, and 23% tensor-pipe use. Much of the SM capacity sits idle while it runs.
+- `nhwc_to_nchw_epi_v4_kernel` (2.29 ms) is DRAM-bound at 89% of peak. Its traffic (about 3.2 GB) matches its runtime at the A100's 1381 GB/s, so it can't get faster on its own. It uses 20 registers and 4 KB of shared memory, so its blocks can co-reside with dgrad blocks.
+
+Running the epilogue for chunk *k* while dgrad computes chunk *k+1* lets the epilogue fill SM slots that dgrad leaves empty. The total DRAM traffic stays the same, so the gain comes from hiding latency, not from moving fewer bytes.
+
+### Changes
+
+1. **Split the batch into chunks.** Split N=128 into 4 chunks of 32 along dim 0. Slicing along N keeps a channels-last-3d tensor contiguous, and each chunk's NCDHW slice of `add` and `out` is also contiguous. Chunk byte offsets are multiples of C·S·4, so the 16-byte alignment checks still pass.
+
+2. **Two streams and events.** Create `s_conv` and `s_epi` once in `ModelNew.__init__`, or lazily on first call. For each chunk *i*:
+   - Inside `with torch.cuda.stream(s_conv)`, run `F.conv_transpose3d` on `x_cl[i]` and record an event.
+   - Make `s_epi` wait on that event with `s_epi.wait_event(ev)`.
+   - Inside `with torch.cuda.stream(s_epi)`, launch the epilogue on the chunk's `conv`, `add`, and `out` slices.
+   - Call `conv_chunk.record_stream(s_epi)` so the caching allocator doesn't reuse the conv buffer early.
+
+3. **Kernel and launcher.** Keep the kernel body unchanged. Its `blockIdx.z` already indexes N relative to the pointer, so the launcher only needs to pass the chunk's pointers, `N_chunk` as the grid z-dimension, and the chunk's stream. Allocate `out` once with full shape before the loop, then write each chunk into its slice.
+
+4. **Join.** Before returning, make the current stream wait on both `s_conv` and `s_epi`. This keeps results ordered for the caller.
+
+5. **Keep the rest the same.** The bias add, hardswish, the `float4` access pattern, and the layout checks are unchanged. Numerics are identical because each element is computed by the same expression. Don't add a fallback to the unchunked path.
+
+### Expected effect and risks
+
+- The chunk count is a tradeoff. Smaller chunks give more overlap, but cuDNN dgrad efficiency drops at small N. Start with 4 and sweep {2, 4, 8}.
+- The benefit depends on dgrad leaving free registers and shared memory on each SM. If the profile shows no overlap, the fallback is to stop chunking, not to add more code.
+
+Prediction: epilogue kernel 2.29 ms -> ~2.3 ms (still DRAM-bound, but now hidden under dgrad compute); total 4.96 ms -> ~3.9 ms; because the serialized dgrad and epilogue leave SMs idle during dgrad and DRAM idle during its compute phases.

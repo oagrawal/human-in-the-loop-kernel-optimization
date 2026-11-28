@@ -1,0 +1,36 @@
+## Plan: fuse the transposed convolution with the epilogue (optimization 3, kernel fusion)
+
+**Diagnosis.** The current pipeline makes four full passes over large fp32 tensors:
+- `x.contiguous(channels_last_3d)` (`direct_copy`, 0.20 ms) copies the 268 MB input.
+- cuDNN dgrad (2.49 ms) writes the 1 GiB conv result in NDHWC.
+- `epi_transpose_kernel` (2.27 ms) re-reads that 1 GiB intermediate, reads the 1 GiB `add` tensor, and writes the 1 GiB output.
+- `convertTensor` (0.12 ms) is an additional layout pass inside cuDNN.
+
+The epilogue already runs at 89% of DRAM peak, so it cannot get faster on its own. The only large saving is to remove the 1 GiB conv intermediate write and read (about 2 GiB of traffic). That requires computing the transposed convolution and the epilogue in one kernel. The fused kernel must use TF32 tensor cores, since scalar FP32 FMAs on 58 GFLOP would take about 3.2 ms at 18 TFLOP/s.
+
+**Change.**
+
+1. **Remove the cuDNN call and the layout copies.** Replace `nn.ConvTranspose3d` with an `nn.Parameter` of shape `(Cin, Cout, 3, 3, 3)`, initialized the same way ConvTranspose3d initializes. Drop both `.contiguous(channels_last_3d)` calls. The kernel reads `x` in its native NCDHW layout.
+
+2. **Polyphase decomposition.** For stride 2, kernel 3, padding 1, output_padding 1, each output coordinate `o` in each dimension gets a fixed set of taps:
+   - Even `o`: one tap, `kd=1`, input index `o/2`.
+   - Odd `o`: two taps, `kd=0` with index `(o+1)/2` and `kd=2` with index `(o-1)/2`. Skip any index outside `[0, 16)`.
+
+   This gives 8 output parity classes with 1, 2, 4, or 8 taps each. Each class is a GEMM with K = 32 × taps and N = 64 output channels. Total MACs are unchanged (about 58 GFLOP), but there are no zero-padded taps.
+
+3. **One fused kernel.** Write a `__global__` kernel that, for each tile of output voxels within one parity class:
+   - Gathers the A tile (input voxels × 32 input channels) from NCDHW `x`, transposing it into shared memory so that the K dimension is contiguous.
+   - Stages the weight slice for the class's taps (at most 8 × 32 × 64 × 4 B = 64 KB) in shared memory. Request dynamic shared memory above 48 KB.
+   - Runs `wmma` TF32 `m16n16k8` MMAs with FP32 accumulators, looping over taps and K.
+   - Applies the epilogue on the accumulator: `t = acc + bias[co] + add[n,co,o]`, then `out = t*t*clamp(t+3,0,6)/6`, unchanged from `epi_act`.
+   - Stages the result in shared memory and writes `out` in NCDHW with spatial as the fastest dimension, so stores are coalesced. The `add` read uses the same mapping.
+
+4. **Tile ordering.** Order thread blocks so that consecutive blocks share input `x` tiles, which keeps reuse in L2 (40 MB) given that `x` is 268 MB.
+
+5. **Keep the interface.** `ModelNew.forward(x, add_input)` keeps its signature and returns NCDHW float32. The launcher and checks follow the existing `load_inline` style.
+
+**Numerics.** cuDNN's conv already uses TF32 by default, so TF32 `wmma` with FP32 accumulation matches the original precision. Validate against the original module with a relative tolerance of about 1e-3, using random inputs and the same weights.
+
+**Expected effect.** The fused kernel moves about 2.4 GB (`add` read, `out` write, and roughly one pass over `x`) instead of about 5.1 GB. At about 80% of DRAM peak that is roughly 2.2 ms, versus 4.76 ms for dgrad plus epilogue today. The two copies (0.32 ms) disappear.
+
+Prediction: fused transposed-conv+epilogue kernel (replaces sm80_xmma_dgrad 2.49 ms + epi_transpose_kernel 2.27 ms): 4.76 ms -> 2.2 ms; total 5.13 ms -> 2.5 ms; because the 1 GiB fp32 conv intermediate is written by dgrad and re-read by the epilogue, and the NCDHW→NDHWC input copy adds another full pass.

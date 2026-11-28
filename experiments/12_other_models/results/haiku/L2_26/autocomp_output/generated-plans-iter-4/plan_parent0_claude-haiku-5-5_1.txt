@@ -1,0 +1,39 @@
+## Plan: Tensor Core implicit-GEMM transposed conv with fused epilogue (optimization 8)
+
+### Diagnosis
+
+- **The epilogue kernel is already at its memory limit.** `nhwc_to_nchw_epi_kernel` runs at 86% of peak DRAM, so tuning its tiling or unrolling won't help much.
+- **The real waste is the intermediate conv tensor.** The 2215 MB floor counts only `x` (67 MB), `add` (1074 MB), and `out` (1074 MB). The conv output (1074 MB) is written by cuDNN dgrad and then read back by the epilogue. That round trip is about 2.15 GB of avoidable DRAM traffic, roughly 1.6 ms at 1381 GB/s.
+- **Two small copies add overhead.** `x.contiguous(channels_last_3d)` (`aten::copy_`, 0.23 ms) and the cuDNN `convertTensor_kernel` (0.13 ms) exist only to feed the NDHWC layout.
+- **Tensor cores are required.** A scalar FP32 implementation would need about 58 GFLOP / 18 TFLOP/s ≈ 3.2 ms at best, which is slower than the current pipeline. The kernel must use TF32 tensor cores, which matches the TF32 precision cuDNN already uses here.
+
+### Change: one custom kernel that computes the transposed conv with wmma TF32 and writes NCDHW directly
+
+**1. Host side (`ModelNew.forward`)**
+- Remove the channels-last conversions and the `F.conv_transpose3d` call.
+- Pass `x` (NCDHW, contiguous), a repacked weight, `conv_transpose.bias`, and `add_input` to a single extension call.
+- Repack the weight once per forward into `[27][Cin][Cout]` contiguous float (about 221 KB, negligible cost). Each tap then loads as a contiguous 32×64 slab.
+- Add `TORCH_CHECK`s for float32, CUDA, `stride=2`, `kernel=3`, `padding=1`, `output_padding=1`. Keep the specialization explicit with no fallback path.
+
+**2. Parity decomposition (no wasted work, no atomics)**
+- For stride 2, kernel 3, padding 1, each output coordinate `o` receives contributions from a fixed parity of kernel taps. Even `o` uses only `k=1`, and odd `o` uses `k∈{0,2}`. Input index is `i = (o+1-k)/2`, and out-of-range taps are skipped.
+- This splits the output into 8 parity classes. Each class is a dense GEMM of `[voxels × 32 Cin] × [32 Cin × 64 Cout]` summed over 1, 2, 4, or 8 taps. Each output voxel is written exactly once, so the epilogue needs no atomics.
+
+**3. Block and warp tiling**
+- Each block owns one batch index and an input tile of about 2×4×8 voxels, which produces an output tile of 4×8×16 voxels across all 8 parity classes. That gives 64 voxels per class.
+- Stage the input halo (about +1 per spatial dim) once in shared memory as `[Cin][halo voxels]`, about 30 KB. Keeping the voxel index contiguous lets `wmma::col_major` A fragments load directly.
+- Stream each tap's 32×64 weight slab through shared memory (8 KB, L2-resident), double-buffered with `cp.async`.
+- Use 4 warps. Each warp owns one 16-voxel strip and four 16×16 accumulator fragments along Cout.
+- Use `wmma::precision::tf32` with `m16n16k8` fragments and a loop over K-steps of 8 Cin per tap.
+
+**4. Fused epilogue (replaces `nhwc_to_nchw_epi_kernel`)**
+- Store accumulators to shared memory in Cout chunks of 16 (32 KB), mapping each parity-class voxel back to its output coordinate `(2·id+pd, …)`.
+- Flush with the spatial index contiguous along `ow` (16 floats = 64 B per row) so global stores are sector-aligned.
+- For each element, read `add[idx]` (NCDHW, coalesced), add `bias[co]`, then compute `t·clamp(t+3,0,6)/6` and write `out[idx]`.
+- Only `x`, `add`, and `out` cross DRAM, matching the 2215 MB floor.
+
+**5. Validation**
+- Compare against the original module with `torch.allclose` at the current tolerance. TF32 accumulation order differs from cuDNN, so expect the same error class as the baseline.
+- Re-profile to confirm that no `cudnn` dgrad or `copy_` kernels remain.
+
+Prediction: cuDNN dgrad + nhwc_to_nchw_epi_kernel (2.85 + 2.60 ms): 5.45 ms -> 2.1 ms; total 5.87 ms -> 2.3 ms; because the 2.15 GB DRAM round trip of the intermediate conv output (written by dgrad, reread by the epilogue) is eliminated, leaving only the 2.2 GB input/add/output floor plus overlapped TF32 compute.

@@ -1,0 +1,46 @@
+## Plan: Fuse the post-convolution elementwise chain into one inline CUDA kernel
+
+### Inefficiency
+
+The profile shows that `cudnn_convolution_transpose` takes 4.71 ms, but the elementwise tail takes about 8.4 ms (add 2.30, add_ 2.23, mul 2.30, hardswish 1.54). Each of these is a separate DRAM-bound kernel that reads and writes the full ~1 GB output tensor. The tail computes:
+
+```
+y = conv_out + add_input          # read 2 tensors, write y
+h = y * relu6(y + 3) / 6          # hardswish: read y, write h
+out = y * h                       # read y and h, write out
+```
+
+Each step round-trips intermediates through DRAM. Fusing them into one pass reads `conv_out` and `add_input` once and writes `out` once. That is about 3 tensor-sized transfers (~3.2 GB), or roughly 2.3 ms at 1381 GB/s, instead of about 8.4 ms.
+
+The `self.bias` parameter is never used in the original `forward`, so the rewrite will not add it. The parameter stays in `__init__` so the module's state and initialization are unchanged.
+
+### Change: convert the PyTorch elementwise ops to a custom CUDA kernel
+
+1. **Keep the transposed convolution in PyTorch.** `nn.ConvTranspose3d` dispatches to cuDNN and is already a reasonable kernel. Replacing it would be a much larger change and is outside this optimization.
+
+2. **Add a `__global__` kernel** named `fused_add_hardswish_mul_kernel(const float* __restrict__ conv, const float* __restrict__ add, float* __restrict__ out, int64_t n)`:
+   - Use a grid-stride loop with 256 threads per block and a capped grid size.
+   - Vectorize with `float4` loads and stores when the pointers are 16-byte aligned, and handle the tail elements with a scalar loop.
+   - For each element, compute `y = conv[i] + add[i]`, `t = fminf(fmaxf(y + 3.f, 0.f), 6.f)`, and `out[i] = y * (y * t / 6.f)`. This matches `x * hardswish(x)` exactly up to float rounding, so no fast-math flags are needed.
+
+3. **Add a C++ wrapper** `torch::Tensor fused_add_hardswish_mul(torch::Tensor conv, torch::Tensor add)`:
+   - Call `.contiguous()` on both inputs and `TORCH_CHECK` that they are float32 and have the same numel.
+   - Allocate the output with `torch::empty_like`.
+   - Launch the kernel on `at::cuda::getCurrentCUDAStream()`.
+
+4. **Build with `torch.utils.cpp_extension.load_inline`:**
+   - Put the function declaration in `cpp_sources`.
+   - Put the kernel and wrapper in `cuda_sources`.
+   - Set `functions=["fused_add_hardswish_mul"]`.
+   - Use `extra_cuda_cflags=["-O3"]`.
+
+5. **Update `ModelNew.forward`:**
+   ```python
+   x = self.conv_transpose(x)
+   return fused_ext.fused_add_hardswish_mul(x, add_input)
+   ```
+   The rest of the file (shapes, `get_inputs`, `get_init_inputs`) stays the same.
+
+### Expected effect
+
+The four elementwise kernels (about 8.4 ms) collapse into one kernel near the DRAM roofline, around 2.3–2.6 ms. The cuDNN convolution (4.7 ms) and its NHWC→NCHW conversion are unchanged. Total GPU time should drop from about 13 ms to about 7–7.5 ms, which is close to the 1.6 ms SOL only after the convolution is addressed in a later step.

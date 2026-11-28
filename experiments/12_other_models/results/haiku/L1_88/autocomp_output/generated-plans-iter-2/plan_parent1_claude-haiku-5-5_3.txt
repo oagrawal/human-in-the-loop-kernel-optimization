@@ -1,0 +1,59 @@
+## Diagnosis
+
+The PyTorch GELU has already been replaced by an inline CUDA kernel, so the "convert PyTorch op to inline CUDA" optimization is in place. The remaining gap is inside that kernel:
+
+- **Memory-bound at the roofline:** 537 MB of mandatory traffic at 1381 GB/s gives T_SOL ≈ 0.39 ms. The kernel runs at 0.39–0.40 ms, but DRAM is only 87% of peak.
+- **Compute is not the limit:** SM utilization is 29%, and tanhf is cheap relative to memory.
+- **Too little memory-level parallelism per thread:** each loop iteration issues one 16-byte load and then waits on it before the store. With 93% occupancy the GPU has enough warps, but each warp keeps only one load in flight, which leaves DRAM under-subscribed.
+- **Streaming data goes through the cache hierarchy as if it might be reused:** the 62% L2 hit rate is mostly write-allocate traffic. Input and output are each touched exactly once, so they should be marked evict-first.
+
+## Plan
+
+Stay within the inline-CUDA kernel and change only its load/store structure. The math, the launch wrapper, and the tensor interface stay the same.
+
+1. **Increase in-flight loads per thread (ILP = 4).** In each grid-stride iteration, issue 4 independent `float4` loads into a register array, then compute and store all 4. This puts 64 bytes per thread in flight before any stall, which should push DRAM utilization toward 93–95%.
+
+2. **Use streaming cache hints.** Replace `in[i]` with `__ldcs(&in[i])` and `out[i] = r` with `__stcs(&out[i], r)`. These mark the data as evict-first, so the one-pass input and output do not evict useful lines and the write path avoids unnecessary L2 allocation.
+
+3. **Keep the grid sizing and the scalar tail kernel.** The grid cap of 4096 blocks × 256 threads still gives each thread about 4 stride iterations at this size. The guard `i < n4` stays so the kernel is correct for any `n4`.
+
+Sketch of the revised main kernel:
+
+```cpp
+__global__ void gelu_fwd_kernel(const float4* __restrict__ in,
+                                float4* __restrict__ out,
+                                int64_t n4) {
+    constexpr int U = 4;
+    const int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+
+    for (int64_t base = tid; base < n4; base += stride * U) {
+        float4 v[U];
+        #pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int64_t i = base + u * stride;
+            if (i < n4) v[u] = __ldcs(&in[i]);          // all U loads issued first
+        }
+        #pragma unroll
+        for (int u = 0; u < U; ++u) {
+            const int64_t i = base + u * stride;
+            if (i < n4) {
+                float4 r;
+                r.x = gelu_f(v[u].x);
+                r.y = gelu_f(v[u].y);
+                r.z = gelu_f(v[u].z);
+                r.w = gelu_f(v[u].w);
+                __stcs(&out[i], r);
+            }
+        }
+    }
+}
+```
+
+The launch in `gelu_cuda` is unchanged except that the grid can be computed from `n4 / U` instead of `n4`, so the number of blocks stays bounded.
+
+## Expected outcome and checks
+
+- The per-element arithmetic is identical (same `gelu_f` formula with `tanhf`), so numerical results match the original within FP32 rounding and the tolerance is unchanged.
+- Expected kernel time falls from about 0.40 ms to about 0.36–0.37 ms, with DRAM utilization rising from 87% to roughly 93–95%. That is close to the practical ceiling for copy-like traffic on this A100, so further gains beyond this point are small.
+- Verify with `torch.allclose` against `torch.nn.functional.gelu(x, approximate='tanh')` on the 8192×8192 input, then re-profile with Nsight Compute to confirm the DRAM % and the register count stay under control (ILP 4 adds a few registers, which is acceptable at 93% occupancy).

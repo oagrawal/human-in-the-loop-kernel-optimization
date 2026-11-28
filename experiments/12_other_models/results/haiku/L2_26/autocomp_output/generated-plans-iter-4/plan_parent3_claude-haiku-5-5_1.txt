@@ -1,0 +1,36 @@
+## Plan: Pipeline the batch across CUDA streams (optimization 7, multiple CUDA streams)
+
+### What the profile shows
+
+- **The epilogue kernel is already at its memory limit.** `epi_transpose_kernel` runs at 89% of DRAM peak with 96% occupancy. It moves about 3.2 GB (read conv, read add, write out), so its 2.27 ms is close to what this data layout allows. Tuning the kernel further gives little.
+- **The dgrad convolution underuses the GPU.** `sm80_xmma_dgrad_implicit_gemm...` has 12% occupancy, 227 registers per thread, and 23% tensor pipe utilization. It is latency-limited, not bandwidth-limited.
+- **The two kernels run back to back on one stream.** The memory-bound epilogue waits for the whole conv to finish, and the conv never overlaps with the epilogue. The GPU is busy 5.13 ms in total, but the two kernels together would fit in less time if they ran concurrently.
+
+Because the epilogue saturates DRAM and the conv saturates neither DRAM nor the tensor cores, overlapping them is the only lever here that does not change the math or the memory traffic.
+
+### Change
+
+1. **Split the batch into G = 4 chunks (32 samples each).** Conv input, conv output, and add input are all contiguous along N, so each chunk is a contiguous slice (`x[n0:n1]`, `add[n0:n1]`, and `out[n0:n1]` remain channels_last_3d or NCDHW contiguous). The kernel itself needs no indexing changes.
+
+2. **Create 4 side streams in `ModelNew.__init__`** with `torch.cuda.Stream()`. Create them once, not per forward call.
+
+3. **Change the C++ wrapper to take a preallocated output.** Replace `torch::empty` inside `fused_epilogue_cl` with an `out` argument, so the main stream can allocate the full output once and each chunk writes into `out[n0:n1]`. Keep the existing checks and the `<<<grid, block, 0, stream>>>` launch; the launch already uses the current stream, so it follows whichever `torch.cuda.stream` context is active.
+
+4. **Forward pass with stream overlap:**
+   - On the main stream: `x = x.contiguous(channels_last_3d)`, allocate `out`, and record an event after the producers are ready.
+   - For each chunk i on side stream `s_i`: `s_i.wait_event(ready)`, run `conv_transpose(x[n0:n1])`, `.contiguous(channels_last_3d)`, then `fused_ext.fused_epilogue_cl(y, add[n0:n1], bias, out[n0:n1])` inside `with torch.cuda.stream(s_i):`.
+   - On the main stream: wait for all side-stream events before returning `out`.
+
+   Chunk i's epilogue can start as soon as its own conv finishes, while chunk i+1's conv is still running. The conv and epilogue share the GPU, so the low-occupancy dgrad and the DRAM-bound epilogue overlap.
+
+5. **Keep the conv weight and bias shared.** All streams read the same weight and bias tensors, which is safe because they are read-only.
+
+Expected behavior: the summed kernel time stays roughly the same (about 4.3 ms of kernel work, since the epilogue's bytes are unchanged), but the wall-clock time drops because the conv's idle SM capacity is filled by the epilogue. The gain is bounded by DRAM contention, so this is a moderate improvement, not a full overlap.
+
+### Risks to check
+
+- cuDNN may pick a different dgrad algorithm for a 32-sample batch than for 128. Verify the chunk size with the profiler; if the per-chunk conv is much slower, try G = 2.
+- Each stream's cuDNN workspace adds memory, but this is bounded by the 40 GB card.
+- Do not add a fallback path to the original single-stream code.
+
+Prediction: epi_transpose_kernel: 2.27 ms -> 2.27 ms (unchanged per kernel, now overlapped with the dgrad conv); total 5.13 ms -> 4.3 ms; because the serialized single-stream schedule leaves the 12%-occupancy dgrad conv and the DRAM-bound epilogue running one after the other instead of concurrently.

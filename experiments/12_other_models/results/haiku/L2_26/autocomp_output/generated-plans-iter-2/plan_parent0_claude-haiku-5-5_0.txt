@@ -1,0 +1,39 @@
+## Plan: Replace `F.conv_transpose3d` and the elementwise kernel with one inline CUDA direct transposed-convolution kernel
+
+**Optimization applied:** Convert a PyTorch operation to inline CUDA C++ code. The PyTorch operation is `F.conv_transpose3d`, which currently runs through cuDNN and is followed by a separate elementwise kernel. Both will be replaced by one `load_inline` kernel that computes the transposed convolution and the epilogue `t = conv + bias[c] + add_input; out = t * hardswish(t)` in a single pass.
+
+### Why this target
+
+From the profile, the current pipeline makes several full passes over 1 GB tensors (the output is 128×64×32×32×32 fp32, about 268M elements):
+
+| Stage | Time (profile) | Issue |
+|---|---|---|
+| `fused_bias_hardswish_mul_kernel` | 5.59 ms (54%) | Separate pass: reads the 1 GB conv output, reads `add_input`, writes `out`. Each element also does a 64-bit `i / DHW % C` division. |
+| cuDNN dgrad (`sm80_xmma...`) | 2.96 ms | Conv itself, TF32, 12% occupancy, 227 registers/thread |
+| `nhwcToNchwKernel` / `nchwToNhwcKernel` | 1.67 ms (16%) | cuDNN converts layouts around the 3D transposed conv |
+
+The conv output is written once and read once, and the layout transforms add two more passes. A fused kernel removes the intermediate conv tensor and all layout conversions, so the remaining traffic is one read of `add_input` and one write of `out`, about 2 GB, or roughly 1.5 ms at DRAM peak. The compute is 58 GFLOP, which is about 3.2 ms at FP32 CUDA-core peak, so the kernel should be compute-bound with memory traffic overlapped.
+
+### Kernel design (output-stationary gather formulation)
+
+Because stride = 2, kernel = 3, padding = 1, and output_padding = 1, each output voxel receives contributions from at most 2 kernel taps per spatial dimension, so at most 8 taps in 3D. For each output coordinate `o` in one dimension and kernel index `k`, the input index is `i = (o + pad - k) / stride`. The tap is valid when `(o + pad - k) >= 0`, the sum is divisible by `stride`, and `i < D_in`. This gives about 3.4 taps per output on average, matching the 58 GFLOP count, and it needs no atomics and no scatter.
+
+- **Tiling:** Each thread computes one output voxel `(n, od, oh, ow)` for a tile of `CO_TILE = 8` output channels. It keeps 8 fp32 accumulators in registers. Each input value is loaded once and reused across the 8 channels, which cuts input traffic by 8×.
+- **Block mapping:** 256 threads as 32 (ow) × 8 (oh). A warp covers consecutive `ow`, so global accesses to `add_input`, `out`, and the input are coalesced. Grid is `(H_out/8, N·C_out/8, D_out)`.
+- **Weights:** The ConvTranspose3d weight has layout `(C_in, C_out, kD, kH, kW)`. For each block, load the weights for its 8 output channels into shared memory as `w_s[co_local][ci][kd][kh][kw]`, about 27 KB, then `__syncthreads()`. The inner loop reads weights from shared memory.
+- **Loop structure:** For `ci` in 0..31, loop over the valid `(kd, kh, kw)` taps. The per-dimension valid tap lists are computed with integer arithmetic at runtime, with no division in the inner loop beyond the constant `stride`. For each tap, load `x` once and do 8 FMAs into the accumulators.
+- **Epilogue:** For each of the 8 channels, add `bias[co]` and `add_input[n, co, od, oh, ow]`, then apply the same formula as the original kernel: `hs = t * clamp(t + 3, 0, 6) / 6` and `out = t * hs`. This keeps the semantics identical to the existing code.
+- **Output index:** `out` is written directly in NCDHW order, so no transposes are needed.
+
+### Changes to the Python code
+
+1. Remove the old elementwise kernel and its `load_inline` call. Replace them with one `load_inline` module containing the new kernel, with a `cpp_sources` declaration for the wrapper and `cuda_sources` holding the kernel and wrapper.
+2. In the C++ wrapper, add `TORCH_CHECK`s for CUDA device, float32, contiguity, 5-D shape, and that `add_input` matches the computed output shape `(N, C_out, (D_in−1)·2−2+3+1, ...)`. Allocate `out` with `torch::empty`. Use `at::cuda::getCurrentCUDAStream()` for the launch.
+3. In `ModelNew.__init__`, keep `self.conv_transpose` as an `nn.ConvTranspose3d` so the weight and bias parameters keep the same names and initialization. Keep `self.bias` as before. The wrapper uses `self.conv_transpose.weight` and `self.conv_transpose.bias` directly, and no cuDNN call is made in `forward`.
+4. `forward` makes one call: `self.fused.fused_transpose_hardswish(x.contiguous(), self.conv_transpose.weight.contiguous(), self.conv_transpose.bias.contiguous(), add_input.contiguous(), stride, padding, output_padding)`. The kernel reads `stride`, `padding`, and `output_padding` as integer arguments, so the spatial mapping is generic even though the test sizes are fixed.
+
+### Expected outcome and risks
+
+- **Expected gain:** The current latency is 6.95 ms. The fused kernel is bounded by FP32 CUDA-core throughput at about 3.2 ms ideal, so a realistic target is 4–5 ms. This removes the 5.59 ms elementwise pass, the 2.96 ms cuDNN conv, and the 1.67 ms of layout transforms, replacing them with one kernel.
+- **Numerical tolerance:** The current cuDNN path uses TF32, and this kernel uses full FP32 accumulation. The result should be at least as accurate, which is within tolerance for the comparison.
+- **Main risk:** If register pressure from the 8 accumulators limits occupancy, `CO_TILE` can be reduced to 4. The FP32 compute ceiling is the main limit. If the kernel falls short of the target, it is still in scope to keep the current layout and only refactor the epilogue, but the plan above is the change for this optimization.

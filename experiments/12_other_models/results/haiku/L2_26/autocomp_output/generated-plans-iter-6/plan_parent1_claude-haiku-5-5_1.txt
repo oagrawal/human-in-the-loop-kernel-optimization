@@ -1,0 +1,31 @@
+## Diagnosis
+
+The profile shows two kernels that together take about 4.6 ms of the 4.96 ms total:
+
+- **cuDNN dgrad (`sm80_xmma_dgrad_implicit_gemm...`, 2.31 ms)** writes the full transposed-convolution result, 128×64×32³ fp32 ≈ 1.07 GB, to DRAM in NDHWC.
+- **`nhwc_to_nchw_epi_v4_kernel` (2.29 ms)** reads that 1.07 GB back, reads `add` (1.07 GB), and writes `out` (1.07 GB).
+
+The epilogue already runs at 89% of DRAM peak with 14% SM utilization, so it is bandwidth-saturated. Its vectorization and shared-memory transpose are already as good as the traffic allows. Micro-tuning it cannot help. The only lever left is the traffic itself. The conv-output round trip (1.07 GB written plus 1.07 GB read) is pure overhead. The extra `copy_` (0.18 ms) and `convertTensor` (0.12 ms) kernels come from the cuDNN layout round trip and are also removed by this change.
+
+## Chosen optimization: #14, reduce passes over global memory by fusing the conv with its epilogue
+
+Replace `F.conv_transpose3d` plus the epilogue kernel with one custom CUDA kernel. It computes each output voxel's transposed-conv accumulation in registers or shared memory, applies `t = acc + bias[co] + add` and `out = t·hardswish(t)` before the single store, and writes NCDHW directly. Memory traffic drops from about 3.2 GB plus the conv round trip to roughly `x` (0.27 GB) + `add` (1.07 GB) + `out` (1.07 GB) ≈ 2.4 GB.
+
+### Concrete changes
+
+1. **Parity decomposition (stride 2, k=3, p=1, output_padding=1).** For output index `o` in each spatial dim, the valid taps are the `k` with `(o+1-k)` even. The input index is `i = (o+1-k)/2`, with a bounds check on `0 ≤ i < 16`. This gives 8 output parity classes per block, with 1, 2, 4, or 8 valid taps each. Gather from the input instead of scattering, so there are no atomics and no overlapping writes.
+
+2. **Output tile layout.** Each block owns a contiguous output tile of 4×4×8 voxels (W-width a multiple of 4 so float4 stores stay aligned). This tile contains a 2×2×4 sub-grid of every parity class. The block loops over the 8 classes and writes their accumulators into a shared-memory tile `acc_s[64][128]` (≈32 KB fp32). Because the tile is contiguous, the epilogue can use float4 reads of `add` and float4 writes of `out`.
+
+3. **Tensor-core GEMM per class.** For each class, treat the computation as GEMM with M = voxels in the class's sub-grid (16 per block), N = C_out = 64, and K = C_in × taps (32–256). Use `nvcuda::wmma` TF32 fragments (m16n16k8, sm_80). Stage the input patch for the class's taps in shared memory, staged coalesced from the NCDHW input. Pre-permute the weight once per forward into `[tap][ci][co]` with a small PyTorch `.permute().contiguous()`, which costs about 0.2 MB.
+
+4. **Fused epilogue.** After all 8 classes finish, `__syncthreads()`, then each thread handles float4 spans along W of one `(co, d, h)` row. It reads `add` as float4, adds `acc_s` and `bias[co]`, applies `t*t*clamp(t+3,0,6)/6`, and writes `out` as float4. The conv output never touches DRAM.
+
+5. **Remove the old path.** Delete the `x.contiguous(channels_last_3d)` copy, the `conv.contiguous` call, the `nhwc_to_nchw` kernel, and the cuDNN call. Keep the shape and alignment `TORCH_CHECK`s. Keep the `bias` parameter as-is for parity. The custom kernel is the only compute path, with no fallback.
+
+6. **Validation.** Compare against the reference `F.conv_transpose3d` plus the elementwise formula on random inputs. The tolerance should be about 1e-2 relative, since the original already used TF32 in cuDNN.
+
+### Risks
+The WMMA tiling is the most complex part. Start with a correctness-first version that loads fragments directly from shared memory. Only then tune the tile sizes and add double buffering in a later phase.
+
+Prediction: fused conv+epilogue (dgrad 2.31 ms + nhwc_to_nchw_epi 2.29 ms, plus copy_ 0.18 ms and convertTensor 0.12 ms removed) -> ~2.1 ms; total 4.96 ms -> ~2.2 ms; because the 1.07 GB conv-output round trip through DRAM is eliminated and the epilogue is already DRAM-saturated, so only fusion can remove that traffic.

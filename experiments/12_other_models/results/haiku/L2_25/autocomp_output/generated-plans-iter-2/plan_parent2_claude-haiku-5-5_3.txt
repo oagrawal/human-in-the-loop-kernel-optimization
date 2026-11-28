@@ -1,0 +1,44 @@
+## Plan: fuse the convolution, channel-min, and double tanh into one inline CUDA tensor-core kernel
+
+### Diagnosis
+
+- **94% of GPU time is the cuDNN convolution** (`implicit_convolve_sgemm`, 25.3 ms). It runs as an FP32 SIMT kernel: tensor pipe 1%, 37% occupancy. The workload is 152 GFLOP, so the kernel runs far below the A100's TF32 tensor peak (129 TFLOP/s).
+- **The intermediate `y` is huge.** `F.conv2d` writes a `[128, 64, 254, 254]` FP32 tensor (~2.1 GB), and `min_bias_tanh2_kernel` (1.6 ms, DRAM 86% of peak) reads it back. That write-then-read round trip is pure overhead, since only a `[128, 1, 254, 254]` result is needed.
+
+The fix is to replace `F.conv2d` and the separate reduction with one custom kernel. It computes the conv as an implicit GEMM on tensor cores and performs the channel-min, bias add, and double tanh in the epilogue while the accumulators are still on-chip.
+
+### Mapping
+
+- Implicit GEMM view: M = N·OH·OW = 128·254·254 output pixels, Ngemm = 64 output channels, K = Cin·3·3 = 144.
+- Each CTA owns a 4×32 tile of output pixels from one image (128 pixels) and **all 64 output channels**. The channel reduction for the min therefore stays inside the CTA and `y` is never materialized.
+- Grid: 128 images × 64 row-tiles × 8 column-tiles. Out-of-range rows and columns (the 254 output size doesn't divide evenly) are guarded: zero-fill the input and skip the store.
+
+### Kernel structure
+
+1. **Shared memory staging**
+   - Weights: `[64][144]` as TF32-ready floats (~36 KB). Load once per CTA with coalesced reads.
+   - Input patch: `(4+2) × (32+2) × 16` floats (~52 KB). Load it with coalesced reads along W. Use `cp.async` if desired.
+   - Total is about 90 KB per CTA, so 2 CTAs fit per SM.
+
+2. **Warp tiling (WMMA, TF32)**
+   - 8 warps. Warp `w` owns 16 consecutive pixels × 64 channels, held as 4 `16×16` float accumulator fragments.
+   - Loop K in steps of 8 over 18 k-steps. For each step, load the A fragment from the input patch using `(ci, kh, kw)` offsets and the B fragment from the weight tile. Use `wmma::precision::tf32` fragments and `__float_to_tf32` when staging data into shared memory.
+   - Accumulate in FP32 with `mma_sync`.
+
+3. **Fused epilogue**
+   - Store the accumulators to shared memory `Cs[128][64+pad]`, then `__syncthreads()`.
+   - Each thread takes one pixel and loops over the 64 channels: `m = fminf(m, Cs[p][c] + bias[c])`. This folds in the bias exactly as the original did.
+   - Write `out[n, 0, oh, ow] = tanhf(tanhf(m))`. Map threads so adjacent threads have adjacent `ow`, which keeps the stores coalesced.
+
+### Python side
+
+- Keep `nn.Conv2d` as a parameter container so the weights and bias initialize and stay the same. Drop the `F.conv2d` call.
+- Pass `self.conv.weight` and `self.conv.bias` (made contiguous) directly to the new kernel's wrapper.
+- Keep the `load_inline` call with `cpp_sources` for the declaration and `cuda_sources` for the kernel. Keep the `get_inputs`/`get_init_inputs` helpers unchanged.
+- Output shape stays `[N, 1, 254, 254]`.
+
+### Expected gain and validation
+
+- Removes the 25.3 ms cuDNN convolution, the 1.6 ms reduction kernel, and about 2.1 GB of intermediate DRAM traffic.
+- Tensor-core arithmetic: 152 GFLOP at TF32 peak is about 1.2 ms. At a realistic 40–50% of peak, the kernel should land around 2.5–3.5 ms, versus 17.4 ms today.
+- Numerics: TF32 inputs carry about 1e-3 relative error. The final `tanh(tanh(·))` compresses that error, so compare against the reference `F.conv2d` + min + double tanh with `atol≈1e-3`.

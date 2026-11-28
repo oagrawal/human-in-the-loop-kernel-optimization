@@ -1,0 +1,27 @@
+## Selected optimization: #11, Merge low-level operations
+
+The largest gap is the round trip of the full-resolution conv output. cuDNN writes `y` (about 2.1 GB in FP32, 128×64×254×254) to DRAM, and `min_bias_tanh2_nhwc_kernel` reads all of it back. That costs about 1.65 ms at 85% of DRAM peak, plus the write inside the 3.85 ms cuDNN kernel and the 0.87 ms `convertTensor_kernel` cuDNN uses for its layout handling. The per-channel min reduces 64 values to 1, so almost all of that traffic is discarded. The fix is to merge the convolution, bias add, channel min, and double tanh into one CUDA kernel, so `y` is never materialized.
+
+## What to change
+
+**1. Keep the input path as it is.** `x.contiguous(channels_last)` stays, since the new kernel reads NHWC. The `copy_` (0.99 ms) is out of scope for this phase.
+
+**2. Write a fused implicit-GEMM kernel with TF32 WMMA** in `cuda_sources`:
+- The GEMM is M = output pixels, N = 64 output channels, K = 144 (k = (kh·3+kw)·16 + c). The weight is pre-flattened on the host to `[144][64]` (`w.permute(2,3,1,0)` from `[64,16,3,3]`) and staged once per block in shared memory, about 36 KB.
+- A block handles a tile of 64 consecutive output pixels. It gathers the 64×144 input patch tile into shared memory with `float4` loads. Each pixel's 3×3×16 patch is nine contiguous 64-byte NHWC chunks, so the gather is fully vectorized. The row stride is padded to 148 to satisfy WMMA `ldm` and avoid bank conflicts.
+- 8 warps, each owning two 16×16 accumulator fragments (4 M-blocks × 4 N-blocks split across warps). Loop over K in 18 steps of `k8` with `wmma::load_matrix_sync` and `mma_sync` on `tf32` fragments.
+- Persistent blocks (about 2 per SM) grid-stride over pixel tiles so the weights load once per block rather than once per tile.
+
+**3. Fused epilogue in shared memory:**
+- Store the 64×64 accumulator tile to shared memory (it can alias the A buffer after the K loop).
+- Each thread reads 16 channels of one pixel, adds `bias[c]`, and takes a running min. Four lanes per pixel combine with `__shfl_xor_sync`.
+- Apply `tanhf(tanhf(m))` and write one float per pixel, which is coalesced.
+
+**4. Launch and host code:**
+- Use `cudaFuncSetAttribute` to allow about 75 KB of dynamic shared memory.
+- Output shape is `[N,1,H-2,W-2]`, matching the original 3×3 valid convolution.
+- `ModelNew.forward` calls only the fused kernel. The `F.conv2d` call and the separate min kernel are removed, which also removes cuDNN's `convertTensor` kernel from the path.
+
+**5. Correctness:** TF32 rounding matches the original `allow_tf32` behavior, so results stay within tolerance. The fp32 bias is added before the min, as in the original, and the double tanh is unchanged.
+
+Prediction: cuDNN conv + min_bias_tanh2 (3.85 + 1.65 ms) -> fused conv+min+tanh WMMA kernel: 5.50 ms -> 3.3 ms; total 7.36 ms -> 4.3 ms; because the 2.1 GB FP32 conv-output write and read-back through DRAM, plus cuDNN's layout-conversion kernel, are eliminated.

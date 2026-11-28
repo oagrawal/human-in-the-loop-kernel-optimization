@@ -1,0 +1,38 @@
+## Plan: Convert the convolution to a Tensor Core GEMM (optimization 10)
+
+### Bottleneck
+
+The cuDNN convolution `implicit_convolve_sgemm` takes 21.61 ms, or 93% of GPU time. Nsight Compute shows it is SM-bound (80% SM, 1% tensor pipe), so it runs on the FP32 CUDA-core path. The 152.2 GFLOP of work at the FP32 peak of 18 TFLOP/s needs at least 8.5 ms, and the kernel is far from that. TF32 Tensor Cores peak at 129 TFLOP/s, which gives a floor of about 1.2 ms for the same FLOPs. The fused bias/min/tanh kernel is already DRAM-bound at 92% of peak, so it should stay as it is.
+
+### Change
+
+Replace `F.conv2d` with a custom im2col kernel followed by a TF32 GEMM, all in the existing `load_inline` extension. The reduction kernel is kept unchanged.
+
+1. **Add an im2col CUDA kernel** (`__global__`, in `cuda_sources`). Assume stride 1 and padding 0, matching the module's default `nn.Conv2d` construction.
+   - Input: `x[N, Cin, H, W]`. Output: `cols[N, K, P]`, where `K = Cin*KH*KW` and `P = OH*OW`.
+   - Map each thread to one element `(n, k, p)` with `k = (ci*KH + kh)*KW + kw` and `p = oh*OW + ow`.
+   - Read `x[n, ci, oh+kh, ow+kw]`. Consecutive threads along `p` (`ow` varies fastest) read consecutive addresses, so the loads coalesce.
+   - Use a grid-stride loop or a 2D grid over `(p, n*K)`, with 256-thread blocks.
+
+2. **Host function `conv_bias_min_tanh(x, weight, bias)`** in C++:
+   - Check that all tensors are contiguous, CUDA, and float32.
+   - Allocate `cols` with `torch::empty({N, K, P}, x.options())`.
+   - Launch the im2col kernel on `at::cuda::getCurrentCUDAStream()`.
+   - Enable TF32 for this call with `at::globalContext().setAllowTF32CuBLAS(true)`. Do this in C++ so the Python side has no extra setting.
+   - Compute `y = at::matmul(weight.view({Cout, K}), cols)`, which gives `[N, Cout, P]`. Call `.view({N, Cout, OH, OW})` on the result. This is a contiguous batched GEMM handled by cuBLAS.
+   - Call the existing `fused_bias_min_tanh` launcher on `y` and `bias`. It keeps the vec4 path and the `[N,1,H,W]` output.
+
+3. **Python `ModelNew.forward`**: call only `_fused_ext.conv_bias_min_tanh(x.contiguous(), self.conv.weight, self.conv.bias)`. Keep `self.conv` so the parameters match the original module.
+
+### Expected effect
+
+- The im2col write and the GEMM read add DRAM traffic on the order of `N*K*P` floats. At 1.38 TB/s this costs about 1 ms, which is small next to the current 21.6 ms.
+- cuBLAS TF32 GEMM at roughly 60% of the 129 TFLOP/s peak gives about 2 ms.
+- The reduction kernel stays at about 1.5 ms.
+
+### Risks
+
+- TF32 has a 10-bit mantissa, so per-product error is about 1e-3 relative. The reduction and the double tanh squash this to a small absolute error in the output. Check against the original with a tolerance around 1e-2.
+- `cols` can be large when `Cin*KH*KW` is big relative to `Cout`. If it does not fit comfortably, it can be processed in batch chunks, but do not add a fallback path to the original `conv2d`.
+
+Prediction: implicit_convolve_sgemm (cuDNN FP32 conv): 21.61 ms -> ~3.5 ms (im2col + TF32 GEMM); total 23.14 ms -> ~5.0 ms; because the FP32 SIMT sgemm path runs at about 18 TFLOP/s with the tensor pipe idle at 1%, while TF32 Tensor Cores offer about 129 TFLOP/s.

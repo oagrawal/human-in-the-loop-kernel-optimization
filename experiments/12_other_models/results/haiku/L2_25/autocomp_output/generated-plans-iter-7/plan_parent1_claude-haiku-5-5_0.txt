@@ -1,0 +1,35 @@
+## Plan: Merge the convolution, channel-min, and bias/tanh epilogue into one implicit-GEMM kernel (optimization 14, merge high-level operations)
+
+### What the profile shows
+
+- **The 2.1 GB intermediate `y` is the main waste.** The cuDNN conv writes all 64 output channels for every pixel, and `min_bias_tanh2_coalesced_kernel` reads them back (1.53 ms at 91% DRAM). The output is only one channel, so about 2 GB of traffic is spent on a tensor that is reduced immediately.
+- **Two layout passes run before the conv.** `aten::copy_` (0.99 ms) converts the NCHW input to channels_last, and `cudnn::convertTensor_kernel` (0.88 ms) is another layout conversion. Together they add 1.87 ms that do no useful arithmetic.
+- **The conv itself is at 26% tensor-pipe utilization** on a 152 GFLOP problem, so it is far from the TF32 roofline.
+
+The fix is to compute `out[n,0,h,w] = tanh(tanh(min_c(conv(x)[n,c,h,w] + b[c])))` in one kernel. The 64 output channels then never leave the SM, and the kernel reads the native NCHW input directly.
+
+### Kernel design (added to `fused_source`, built with `load_inline`)
+
+1. **Tiling.** Each block computes BM = 128 output pixels × BN = 64 output channels. Assign the 128 pixels a 4-row × 32-column tile of one image. The right edge (W_out = 254 = 7×32 + 30) is handled with a predicate. The grid has about 65K blocks, each with 256 threads (8 warps).
+2. **Implicit GEMM with TF32 WMMA.** Treat the conv as C[pixels, 64] = A[pixels, K] × B[K, 64], where K = 16 × 3 × 3 = 144. Use `nvcuda::wmma` fragments of shape m16n16k8 with `precision::tf32` inputs and float accumulators. Each warp owns 16 pixels × 64 channels, which is 4 accumulator fragments.
+3. **Shared memory.** Load the full weight matrix B (144 × 64 floats, 36 KB) once per block. Stage the input halo of (4+2) × (32+2) pixels × 16 channels (about 13 KB) in NCHW order, with the halo loads coalesced along the W dimension. Use one `__syncthreads()` after the staging load and one before the epilogue. Double-buffering with `cp.async` is optional and can come later.
+4. **Fused epilogue.** Store the four accumulator fragments into a 128 × 64 float shared tile (32 KB, reusing the weight buffer). Add `bias[c]`, then take the min over the 64 channels. Each pixel's 64 values are split across two threads, and the two partial mins are combined with one `__shfl_xor_sync(…, 1)`. Apply `tanhf` twice and write one float per pixel to `out[n,0,h,w]`.
+
+### Python changes
+
+- Remove the `channels_last` conversions, the `F.conv2d` call, the separate `y.contiguous(...)`, and the separate min kernel launch.
+- `forward` calls one function, `fused.conv_min_bias_tanh2_cuda(x, weight, bias)`, with `x` already contiguous NCHW.
+- Keep the shape checks as `TORCH_CHECK`s hard-coded to C_in = 16, C_out = 64, K = 3. Remove `cudnn.benchmark` and the TF32 flags, since they only affected the removed cuDNN path. Do not keep the old path as a fallback.
+
+### Numerical and correctness notes
+
+- TF32 WMMA matches the current `allow_tf32=True` cuDNN numerics. Accumulation stays in FP32, and the min/tanh operations are the same as before.
+- Validate against the original module on random inputs with the usual tolerance (about 1e-3 relative for TF32).
+
+### Expected effect
+
+- Removes the 2.1 GB `y` write and read, which is most of the 1.53 ms min kernel plus part of the conv's write traffic.
+- Removes the 1.87 ms of input layout passes.
+- Replaces the 3.40 ms cuDNN conv with a fused kernel that has to reach a useful fraction of TF32 peak to beat it. This is the main risk, and the next phase should focus on the pipelining needed to close that gap.
+
+Prediction: conv (cutlass tf32 fprop) + min_bias_tanh2_coalesced_kernel: 4.93 ms -> 2.6 ms; total 6.80 ms -> 2.6 ms; because the 2.1 GB intermediate `y` round trip and the two input layout passes (copy_ + convertTensor, 1.87 ms) are removed by fusing conv, channel-min, and tanh into one kernel that reads NCHW input directly

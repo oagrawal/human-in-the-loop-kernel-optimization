@@ -1,0 +1,90 @@
+## Diagnosis
+
+The current pipeline makes four full-tensor DRAM passes over the 1 GB fp32 conv output and the 1 GB `add`/`out` tensors:
+
+1. cuDNN dgrad writes the NDHWC conv output (1 GB) to DRAM.
+2. The epilogue reads that conv output back from DRAM (1 GB).
+3. The epilogue reads `add` (1 GB).
+4. The epilogue writes `out` (1 GB).
+
+The stated T_SOL of 1.60 ms (2215 MB) assumes only `x`, `add`, and `out` cross DRAM, so the conv intermediate round-trip (step 1 plus step 2) is the main gap. The epilogue already runs at 89% of DRAM peak with coalesced float4 accesses, so its access pattern is not the problem. Its traffic is.
+
+## Chosen optimization
+
+**Optimization 12: reduce the number of passes over global memory by restructuring the algorithm.** I am applying only this one. The change is to tile the transposed convolution over the batch dimension so each conv chunk stays L2-resident (A100 L2 is 40 MB) until the epilogue consumes it. The epilogue then reads the conv chunk from L2 instead of DRAM. The kernel's access pattern, the fusion of bias, add, and hardswish, and the NDHWC/NCDHW layouts stay as they are. The chunks run sequentially on the same stream, with no extra streams.
+
+## Changes
+
+**1. Kernel: separate local conv sample index from global output sample index.**
+
+```cpp
+__global__ void nhwc_to_nchw_epi_v4_kernel(const float* __restrict__ conv_nd,  // chunk, NDHWC
+                                           const float* __restrict__ bias,
+                                           const float* __restrict__ add,      // full, NCDHW
+                                           float* __restrict__ out,            // full, NCDHW
+                                           int64_t C, int64_t S, int64_t n_off) {
+    __shared__ float tile[32][33];
+    const int64_t nl = blockIdx.z;        // local sample within chunk (conv indexing)
+    const int64_t n  = nl + n_off;        // global sample (add/out indexing)
+    // Load phase: conv_nd + (nl * S + s) * C + c
+    // Store phase: idx = (n * C + c) * S + s, reading add[idx], writing out[idx]
+    // Math and float4 access pattern unchanged.
+}
+```
+
+**2. Wrapper: write into a preallocated `out` at a batch offset, so no concatenation pass is needed.**
+
+```cpp
+torch::Tensor fused_epi_chunk_cuda(torch::Tensor conv_chunk, torch::Tensor add,
+                                   torch::Tensor bias, torch::Tensor out, int64_t n_off) {
+    // Same checks as before, adapted:
+    //   conv_chunk: CUDA, float32, ChannelsLast3d, 5D; C and S match add/out
+    //   add, out: contiguous NCDHW, identical sizes
+    //   n_off + conv_chunk.size(0) <= add.size(0)
+    //   16-byte alignment of conv_chunk, add, out
+    dim3 block(8, 32);
+    dim3 grid((unsigned)((S + 31) / 32), (unsigned)((C + 31) / 32), (unsigned)conv_chunk.size(0));
+    nhwc_to_nchw_epi_v4_kernel<<<grid, block, 0, stream>>>(
+        conv_chunk.data_ptr<float>(), bias.data_ptr<float>(), add.data_ptr<float>(),
+        out.data_ptr<float>(), C, S, n_off);
+    return out;
+}
+```
+
+**3. ModelNew.forward: loop over batch chunks.**
+
+```python
+CHUNK = 2  # 2 samples -> 16 MB conv chunk, comfortably inside the 40 MB L2
+
+def forward(self, x, add_input):
+    x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+    add = add_input.contiguous()
+    bias = self.conv_transpose.bias.contiguous()
+    w = self.conv_transpose.weight
+    out = torch.empty_like(add)                       # contiguous NCDHW, allocated once
+    N = x_cl.size(0)
+    for n0 in range(0, N, CHUNK):
+        n1 = min(N, n0 + CHUNK)
+        conv = F.conv_transpose3d(x_cl[n0:n1], w, None,
+                                  self.conv_transpose.stride, self.conv_transpose.padding,
+                                  self.conv_transpose.output_padding)
+        conv = conv.contiguous(memory_format=torch.channels_last_3d)  # no-op if cuDNN returns NDHWC
+        fused_ext.fused_epi_chunk_cuda(conv, add, bias, out, n0)
+    return out
+```
+
+Notes:
+- Slicing `x_cl` along the batch dimension preserves channels-last-3d contiguity, so cuDNN still gets NDHWC input and produces NDHWC output.
+- The caching allocator reuses the same conv-chunk buffer each iteration, which keeps the conv chunk's address range hot in L2.
+- The bias parameter, the `add` layout, and the output semantics are unchanged.
+- Tune `CHUNK` over {2, 4}. Chunk 1 would add too much Python and launch overhead for 128 iterations. Larger chunks risk evicting the conv chunk before the epilogue reads it.
+
+## Expected effect
+
+- Conv read-back from DRAM (about 1 GB) is replaced by L2 hits, so total DRAM traffic drops from about 4 GB to about 3 GB.
+- The dgrad kernel should stay near 2.3 ms. Its output writes still reach DRAM through eviction, and smaller batches should not hurt its tensor-core utilization much.
+- The epilogue should drop from about 2.29 ms to about 1.7 ms. Its remaining DRAM work is the `add` read, the `out` write, and some deferred conv writeback.
+
+Risk: if the L2 eviction policy does not keep the 16 MB chunk resident, the gain shrinks. Verify with Nsight Compute by checking the epilogue's L2 hit rate on conv reads, which should rise well above the current 50%.
+
+Prediction: nhwc_to_nchw_epi_v4_kernel: 2.29 ms -> 1.7 ms; total 4.96 ms -> 4.3 ms; because the 1 GB conv intermediate is written by cuDNN and re-read from DRAM by the epilogue, and batch tiling keeps that re-read in L2.

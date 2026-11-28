@@ -1,0 +1,44 @@
+## Diagnosis
+
+Two costs dominate the current implementation:
+
+1. **The convolution (14.1 ms, 90%).** `F.conv2d` runs `implicit_convolve_sgemm`, a non-tensor-core FP32 kernel. The problem is 152.2 GFLOP, and FP32 CUDA-core peak is 18 TFLOP/s, so the convolution alone needs at least about 8.5 ms at peak. It is already near that limit (SM 80%, tensor pipe 1%), so the kernel itself can't be tuned much further.
+2. **The materialized intermediate (1.6 ms, plus the write that feeds it).** The conv writes the full `[128, 64, 254, 254]` FP32 tensor, about 2.1 GB, to DRAM. The epilogue kernel then reads all of it back. Almost all of that traffic exists only to feed a 64-to-1 channel min.
+
+The optimization is to replace `F.conv2d` and the epilogue kernel with one inline CUDA kernel. It computes the convolution as an implicit GEMM on TF32 tensor cores and applies bias, channel-min, and both tanh calls in the epilogue, so the 64-channel conv output never reaches DRAM.
+
+## Plan
+
+**Problem mapping.** Treat the convolution as a GEMM:
+- M = N·OH·OW = 128·254·254 output pixels
+- N_gemm = Cout = 64
+- K = Cin·3·3 = 144
+
+Use `nvcuda::wmma` with `precision::tf32`, shape m16n16k8, FP32 accumulators. All 64 output channels of a pixel stay in one block, so the channel-min can run in shared memory before anything is written out.
+
+**Kernel structure (`fused_conv_min_tanh_kernel`).**
+- **Block tile:** 64 consecutive output columns from one output row `(n, oh)`, with a guard for the last partial tile (254 = 3·64 + 62). Launch about 130k blocks of 128 threads (4 warps).
+- **Shared memory, staged once per block:**
+  - `sPatch[16][3][66]`: the input window for the 3 input rows and 66 columns needed by the tile. Loads are coalesced along `w`.
+  - `sA[64][148]`: the im2col tile, built from `sPatch` with `k = c*9 + kh*3 + kw`. The row stride of 148 is a multiple of 4, as WMMA requires, and avoids bank conflicts.
+  - `sB[144][64]`: the weights as a row-major `[K][Cout]` matrix. The host pre-transposes them, and each element is TF32-rounded (or left as float; WMMA rounds TF32 on load).
+  - `sBias[64]`.
+- **Compute:** Each warp owns 16 pixels (one A row-fragment) and all 64 channels, so it holds four 16×16 accumulators. Loop over 18 K-steps of 8, using `load_matrix_sync` on `sA` and `sB` and `mma_sync`.
+- **Epilogue:**
+  1. Store the 64×64 accumulator tile to shared memory. Reuse `sA`, since the K loop is finished.
+  2. Add bias.
+  3. Each of 64 threads takes one pixel and computes `m = min_c(acc[p][c] + bias[c])` over the 64 channels.
+  4. Compute `out = tanhf(tanhf(m))`.
+  5. Write `out[n*HW + oh*OW + ow]` coalesced along `ow`, with the guard for valid columns.
+
+**Host-side changes (`ModelNew.forward`).**
+- Remove `F.conv2d` and the separate epilogue call. Make one call to the new kernel with `x`, `self.conv.weight` (reshaped and transposed to `[144, 64]` contiguous), and `self.conv.bias`.
+- Keep `load_inline` with the C++ declaration in `cpp_sources` and the CUDA code in `cuda_sources`. Keep the `TORCH_CHECK`s for CUDA, float32, and the expected shapes (Cin=16, Cout=64, k=3). Launch on `at::cuda::getCurrentCUDAStream()`.
+- Delete `fused_bias_min_tanh_kernel`. Its work is now done in the epilogue, and no fallback to the old path should remain.
+
+**Numerical considerations.** TF32 keeps about 10 mantissa bits in the multiplies and accumulates in FP32, which is also PyTorch's default for cuDNN convolutions. The final `tanh(tanh(·))` has derivative at most 1, so the error does not grow through the epilogue. Check the output against the original reference with a tolerance around 1e-3 absolute. If the evaluator requires tighter agreement, the same kernel can use plain FP32 FMA. That path is roughly 8.5 ms at peak, so it would give a smaller gain, and it should replace the TF32 path rather than sit beside it.
+
+**Expected effect.**
+- The 14.1 ms cuDNN kernel and the 1.6 ms epilogue are replaced by a single kernel with tensor-core compute, about 1.2 ms at TF32 peak. Realistically this lands around 2–3 ms.
+- The roughly 2.1 GB intermediate write and read disappear. The only significant DRAM traffic left is the 134 MB input and the 33 MB output.
+- Target: about 2–3 ms total, down from 15.7 ms.

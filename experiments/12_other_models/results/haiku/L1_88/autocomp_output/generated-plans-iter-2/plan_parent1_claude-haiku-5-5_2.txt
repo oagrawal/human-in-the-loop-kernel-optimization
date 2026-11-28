@@ -1,0 +1,59 @@
+## Diagnosis
+
+The only listed optimization, converting the PyTorch op into inline CUDA C++, is already applied. The GELU runs in a custom `__global__` kernel loaded with `load_inline`, so there are no extra PyTorch elementwise launches to remove. The remaining gap is memory-system efficiency:
+
+- The kernel takes 0.40 ms against a 0.39 ms T_SOL. Its 537 MB of traffic (268 MB read, 268 MB write) already runs at 87% of peak DRAM bandwidth.
+- Compute is not the limit (SM 29%, tensor pipe 0%), and the tail kernel never launches because 8192 × 8192 is divisible by 4.
+- Each thread issues one 16-byte load, computes, and stores, so few loads are in flight per thread. The 62% L2 hit rate is unexpected for a streaming elementwise op, which suggests the store and load traffic is polluting L2 and causing write-allocate overhead.
+
+The plan is to keep the inline CUDA kernel and tune how it moves data. No new operation is converted.
+
+## Plan
+
+1. **Increase memory-level parallelism.** Make each thread process `U = 4` float4 chunks per iteration. Issue all four loads into registers first, then compute and store. This puts 64 bytes per thread in flight and reduces the stall between the load and store phases.
+
+2. **Use streaming cache hints.** Replace plain `in[i]` loads with `__ldcs` and stores with `__stcs`. These mark the data as evict-first, so the 537 MB stream does not displace useful L2 lines, and the stores avoid unnecessary L2 allocation.
+
+3. **Keep the grid bounded but size it to the work.** Keep the grid-stride loop and the 4096-block cap. Compute `blocks = min(ceil(n4 / (threads * U)), 4096)` so the grid still covers all data with fewer loop iterations per thread.
+
+4. **Leave the math and interface unchanged.** Keep the FP32 tanh-approximation GELU, the `float4` reinterpretation, the contiguity and dtype checks, and the scalar tail kernel for `numel % 4 != 0`. Outputs stay numerically identical to the current kernel.
+
+## Sketch of the changed kernel
+
+```cuda
+template <int U>
+__global__ void gelu_fwd_kernel(const float4* __restrict__ in,
+                                float4* __restrict__ out,
+                                int64_t n4) {
+    int64_t base   = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * U;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x * U;
+    for (int64_t i = base; i < n4; i += stride) {
+        float4 v[U];
+        #pragma unroll
+        for (int u = 0; u < U; ++u) {
+            int64_t j = i + u;
+            if (j < n4) v[u] = __ldcs(in + j);      // all loads issued first
+        }
+        #pragma unroll
+        for (int u = 0; u < U; ++u) {
+            int64_t j = i + u;
+            if (j < n4) {
+                float4 r;
+                r.x = gelu_f(v[u].x);
+                r.y = gelu_f(v[u].y);
+                r.z = gelu_f(v[u].z);
+                r.w = gelu_f(v[u].w);
+                __stcs(out + j, r);                 // streaming store
+            }
+        }
+    }
+}
+```
+
+The launch becomes `gelu_fwd_kernel<4><<<blocks, threads, 0, stream>>>(...)`, with `blocks = min((n4 + threads*4 - 1) / (threads*4), 4096)`.
+
+## Expected outcome and verification
+
+- The kernel should move from about 0.40 ms toward 0.36–0.37 ms, close to the 0.39 ms T_SOL. The DRAM-bound floor limits further gains.
+- Check with Nsight Compute that DRAM throughput rises above 87%, that L2 hit rate drops as expected for a streaming pattern, and that registers stay low enough to keep occupancy near 93%.
+- Compare outputs with the original kernel and the PyTorch reference `0.5 * x * (1 + tanh(...))` within a small FP32 tolerance (about 1e-6 relative). The math is unchanged, so differences should be at rounding level.

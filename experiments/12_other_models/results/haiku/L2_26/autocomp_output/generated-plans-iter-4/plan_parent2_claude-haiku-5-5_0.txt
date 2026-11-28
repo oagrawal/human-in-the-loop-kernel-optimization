@@ -1,0 +1,52 @@
+## Diagnosis
+
+The profile shows two kernels that together account for about 5 ms of the 5.36 ms GPU time, and the epilogue is already at its memory limit:
+
+- **`epi_ndhwc_tile_kernel`, 2.39 ms.** It reads the conv output (1.07 GB fp32), reads `add` (1.07 GB), and writes `out` (1.07 GB). That is about 3.2 GB, or roughly 2.3 ms at 1381 GB/s. It is already at the DRAM roofline, so making this kernel faster on its own gains almost nothing.
+- **The conv output round trip.** The cuDNN dgrad writes the 1.07 GB fp32 intermediate, and the epilogue reads it back. Neither the SOL estimate nor the epilogue can remove this traffic unless the conv and epilogue share a kernel.
+- **`sm80_xmma_dgrad...`, 2.58 ms.** It runs at 23% tensor pipe and 12% occupancy with 227 registers per thread. The 58 GFLOP at a practical TF32 rate of about 60% of 129 TFLOP/s would take roughly 0.75 ms.
+
+The largest gap is therefore the conv-plus-epilogue pair, about 4.97 ms against a target near 2 ms, which is set by the 2.4 GB of unavoidable traffic.
+
+## Chosen optimization: #8, convert the convolution to Tensor Core GEMMs, with the epilogue in the GEMM output stage
+
+Replace the cuDNN dgrad and the separate epilogue with one custom kernel. It computes the transposed convolution as an implicit TF32 GEMM using `nvcuda::wmma`, and it applies `t = acc + bias + add; out = t * hardswish(t)` directly to the accumulators before writing `out`. The conv intermediate never reaches DRAM.
+
+### Step 1: Decompose the transposed conv by output parity
+
+For stride 2, kernel 3, padding 1, and output_padding 1, each output coordinate is `o = 2*i - 1 + k` with `k` in {0,1,2} and input index `i` in [0,16). Per spatial dimension:
+
+- **Even `o`:** one tap, `k=1`, `i = o/2`.
+- **Odd `o`:** two taps, `k=0` with `i=(o+1)/2` (invalid when `i=16`, i.e. `o=31`), and `k=2` with `i=(o-1)/2`.
+
+So each output voxel has 1, 2, 4, or 8 valid taps, depending on the parity of `(od, oh, ow)`. Summed over all voxels this is exactly the 27 taps per input voxel, so the FLOP count stays at 58 GFLOP.
+
+### Step 2: Tile the work for the Tensor Cores
+
+- **Block = (n, od, oh)**, covering all 32 `ow` and all 64 output channels. That is 2048 outputs. Grid = (128 × 32 × 32) blocks.
+- **Split into two `ow`-parity sub-GEMMs.** Each has M = 16 output positions, N = 64 (`Cout`), and K = 32 × taps. Take `od` and `oh` parity fixed by the block, so the tap set depends only on `ow` parity.
+- **Use 4 warps (128 threads).** Warp `w` owns output columns `[16w, 16w+16)` and runs `wmma::mma_sync` with `m16n16k8`, using `wmma::precision::tf32` fragments with fp32 accumulators. This matches cuDNN's default TF32 numerics.
+- **Feed the A operand from NDHWC `x`.** Each input voxel's 32 channels are contiguous, so the K-chunks load coalesced. Out-of-range taps are zero-filled in shared memory.
+- **Feed the B operand from the ConvTranspose weight.** Read `W[ci, co, kd, kh, kw]` (221 KB total, L2-resident), permuted into `[tap][ci][co]` in shared memory per tap chunk. Keep the `nn.ConvTranspose3d` module as the weight holder so the parameter stays the same.
+
+### Step 3: Fused epilogue in the GEMM output stage
+
+- Store the accumulator fragments to a 64×32 fp32 shared-memory tile, indexed by `(ow, co)`.
+- Stage `add[n, :, od, oh, :]` into shared memory with coalesced reads along `ow`, since NCDHW has `ow` contiguous. Both `ow` parities are read in one pass, so no stride-2 gather is needed.
+- Each thread applies `t = acc + bias[co] + add`, then `out = t*t*clamp(t+3, 0, 6)/6`, and writes `out` in `ChannelsLast3d`, with channels contiguous, as before.
+
+### Step 4: Changes to `ModelNew`
+
+- Keep `x.contiguous(channels_last_3d)`. It is the 0.20 ms copy, which is cheap relative to what it saves.
+- Remove the call to `conv_transpose(...)`. Pass `conv_transpose.weight`, the bias, `add`, and `x` to the new kernel. Do not add a fallback path to the old code.
+- Keep `bias`, `S % 32`, and dtype checks in the C++ wrapper.
+
+### Expected effect
+
+- Fused kernel traffic: x read (≈0.27 GB, mostly L2 hits from the halo reuse), add read 1.07 GB, out write 1.07 GB. That is about 1.75 ms at DRAM peak. Compute at roughly 60% of TF32 peak takes about 0.75 ms and overlaps with the memory traffic, so the fused kernel should land near 2.0 ms.
+- Removed: dgrad 2.58 ms, its stage helper kernels 0.05 ms, `convertTensor` 0.12 ms, and the separate epilogue 2.39 ms.
+- Remaining: the 0.20 ms layout copy and small launch overhead.
+
+Validate against a reference of `ConvTranspose3d` followed by the original elementwise epilogue, with tolerance around 1e-3 relative, because TF32 accumulation may differ slightly from cuDNN's order of operations.
+
+Prediction: fused transposed conv + epilogue (replaces `sm80_xmma_dgrad` 2.58 ms + `epi_ndhwc_tile_kernel` 2.39 ms): 4.97 ms -> ~2.0 ms; total 5.36 ms -> ~2.4 ms; because the 1.07 GB fp32 conv intermediate is written by the dgrad and re-read by the epilogue through DRAM, and the dgrad runs at 23% tensor pipe with 12% occupancy.

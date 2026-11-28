@@ -1,0 +1,33 @@
+## Plan: Reduce PyTorch launch overhead (optimization 1)
+
+### Where the time goes
+
+- **Conv (cuDNN/cutlass TF32 kernel):** 3.4-3.9 ms, about 50% of GPU time. It is already NHWC and TF32, and changing its tiling is outside cuDNN's control, so this phase cannot address it.
+- **Fused bias-min-tanh reduction:** 1.65 ms at 85% DRAM. It is bandwidth-bound on the conv output, so it cannot shrink without changing the conv's output format.
+- **Pad/transpose kernel and cuDNN `convertTensor`:** 0.81 ms and 0.88 ms, both bandwidth-bound.
+- **Host-side gap:** measured latency is 7.21 ms against 6.74 ms of GPU kernel time, leaving about 0.47 ms of CPU-side gap per call.
+
+The host-side gap is the only remaining item this phase can address. Each forward call currently performs extra host work that produces no useful GPU work:
+- `torch.zeros(...)` allocates and fills the padded weight every call.
+- `w_nhwc[..., :Cin] = w.permute(0, 2, 3, 1)` launches a copy every call.
+- `permute` views, `.contiguous()` calls, and `self.conv.bias.contiguous()` add Python dispatch on every call.
+
+The profile shows `aten::fill_` and `aten::copy_` at 0.00 ms GPU time, so their cost is CPU dispatch and launch latency, not GPU time.
+
+### Why not CUDA graph capture
+
+The input `x` is about 0.4-0.5 GB, inferred from the pad kernel's 0.94 GB of traffic at 84% of DRAM peak. A CUDA graph needs a static input buffer, so each call would copy `x` into it. That copy reads and writes about 0.9 GB, roughly 0.6-0.7 ms at 1381 GB/s. That is more than the 0.47 ms gap it would remove, so graph capture would make this code slower.
+
+### Changes
+
+1. **Cache the padded NHWC weight and its channels-last view.** In `__init__`, add `self._w_nhwc = None`, `self._w_ver = -1`, and `self._w_view = None`. These are plain attributes, not `nn.Parameter`s. In `forward`, rebuild them only when `self.conv.weight._version != self._w_ver`. The rebuild keeps the zero-padded layout, so the cache stays correct if the weight is updated during training. In steady-state inference this removes the `zeros`, slice `copy_`, and `permute` dispatches from every call.
+
+2. **Cache the contiguous bias.** Store `self._bias = self.conv.bias.contiguous()` once in `__init__`. The bias is a fixed parameter in this inference path, so reusing the cached tensor is safe. This removes a Python-side dispatch from each call.
+
+3. **Drop redundant host calls on the hot path.** Pass `x` directly to the extension when it is already contiguous, rather than calling `.contiguous()` and creating another Python-level op. The C++ `TORCH_CHECK` still rejects non-contiguous input, so correctness is preserved.
+
+4. **Keep the existing kernels unchanged.** `nchw_to_nhwc_pad_kernel` and `fused_bias_min_tanh_cl_kernel` stay as written. The conv call still uses `F.conv2d` with the cached channels-last views. The `y.contiguous(memory_format=channels_last)` call stays as a guard, since it is a no-op on the current profile.
+
+Expected effect: the removed dispatches are roughly 3-5 small CPU operations per call, about 0.3-0.4 ms of the 0.47 ms gap. GPU kernel time is unchanged.
+
+Prediction: host-side per-call prep (`aten::fill_` + `aten::copy_` + weight permute/contiguous dispatch): 0.47 ms gap -> ~0.1 ms; total 7.21 ms -> ~6.8 ms; because per-call CPU dispatch and weight re-padding add latency that the GPU cannot hide.

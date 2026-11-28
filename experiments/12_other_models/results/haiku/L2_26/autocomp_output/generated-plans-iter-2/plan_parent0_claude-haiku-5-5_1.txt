@@ -1,0 +1,46 @@
+## Diagnosis
+
+The profile shows three separate costs, all caused by the split between cuDNN and the elementwise kernel:
+
+1. **`fused_bias_hardswish_mul_kernel`, 5.59 ms (54%).** This is a pure memory-bound pass over 268M floats. It reads the full conv output (1 GB), reads `add_input` (1 GB), and writes `out` (1 GB). The conv output round trip exists only because cuDNN produces it as a separate tensor. The kernel also computes `(i / DHW) % C` with 64-bit integer division for every element, which adds integer-ALU cost on top of the traffic.
+2. **Layout conversions, 1.67 ms (~16%).** `nhwcToNchwKernel` (1.54 ms) and `nchwToNhwcKernel` (0.13 ms) exist because cuDNN's TF32 dgrad kernel runs in NHWC, while the model's tensors are NCDHW. These are pure data movement with no arithmetic.
+3. **`cudnn_convolution_transpose`, 4.69 ms.** This includes the dgrad GEMM (2.96 ms, 23% tensor-pipe use, 12% occupancy from 227 registers/thread) and the layout kernels above.
+
+Taken together, the memory traffic is roughly 2 GB of conv-output round trips and layout passes beyond the mandatory input, output, and `add_input` traffic. That explains the 4.3× gap to T_SOL.
+
+## Chosen optimization: convert `F.conv_transpose3d` into inline CUDA, with the epilogue fused
+
+Replace the cuDNN call and the separate elementwise kernel with one custom `__global__` kernel. It reads `x`, the weight, and `add_input` in NCDHW, computes the transposed convolution on tensor cores, and applies `t = acc + bias[c] + add_input`, then `out = t * hardswish(t)` in registers before a single write of `out`. The conv output is never materialized, and no layout transposes are needed.
+
+### Kernel design
+
+**Exact decomposition for this configuration (stride 2, kernel 3, pad 1, output_pad 1).** Output index `o = 2i − 1 + k` with input `i ∈ [0,16)` and tap `k ∈ {0,1,2}`, which gives per spatial dimension:
+- even output `o = 2m`: one tap, `(i=m, k=1)`
+- odd output `o = 2m+1`: two taps, `(i=m+1, k=0)` and `(i=m, k=2)`, with bounds checks
+
+So the 32³ output splits into 8 parity phases `(pd,ph,pw) ∈ {0,1}³`. Each phase is a small dense GEMM, with M = output positions in that phase, N = 64 output channels, and K = 32 input channels × (1 to 8) taps. The taps total 27 across phases. This removes the integer division and the generic modulo test from the inner loop.
+
+**Tiling and mapping (suggested starting point):**
+- Block = one batch index `n` × one 8×8×8 output tile (64 blocks per sample, 8192 blocks total). Each tile contains 2×2×2 phases of 4×4×4 positions each.
+- The input halo for the tile is 5×5×5 positions × 32 input channels, about 16 KB. Stage it in shared memory once.
+- Weights are re-laid out so each tap is a contiguous `[cout][cin]` 64×32 tile (8 KB). Stage one tap at a time in shared memory, since all 27 taps together (~216 KB) do not fit.
+- Use `nvcuda::wmma` with TF32 inputs and FP32 accumulators (16×16×8 fragments). Each phase is 4 M-tiles × 4 N-tiles of accumulators, distributed across the block's warps. TF32 matches what cuDNN already uses for this model, so numerical behavior is comparable.
+
+**Epilogue:**
+- After a phase's K-loop finishes, write accumulators to shared memory in `[c][d][h][w]` order.
+- For each output element, the bias index `c` comes directly from the N-column of the fragment, so no integer division is needed.
+- Read `add_input` and write `out` with coalesced accesses along W, applying the hardswish-multiply formula from the original kernel.
+
+### Changes to `ModelNew`
+
+- Remove the `F.conv_transpose3d` call and the `.contiguous()` calls, since the new kernel handles the NCDHW layout directly.
+- Pass `x`, `self.conv_transpose.weight`, `self.conv_transpose.bias`, and `add_input` to a single exported function. Keep `self.bias` registered so the state dict is unchanged, even though `forward` does not use it, as in the original code.
+- Keep the `load_inline` structure with the C++ prototype in `cpp_sources` and the kernel in `cuda_sources`. Add `-O3` to `extra_cuda_cflags`.
+- Keep the TORCH_CHECKs for dtype, device, and shape. Do not add a fallback path to the original code.
+
+## Expected outcome and risks
+
+- **Traffic savings:** the 1 GB conv-output round trip and the two layout kernels (~1.67 ms) disappear. The remaining mandatory traffic is about 2.2 GB (read `x`, read `add_input`, write `out`), which is near the 1.6 ms T_SOL.
+- **Compute:** 58 GFLOP on tensor cores at TF32 is well under 1 ms of math at achievable rates, so the kernel should be memory-bound and close to the bandwidth floor if the staging is coalesced.
+- **Target:** roughly 2–2.5 ms, down from 6.95 ms.
+- **Risks:** the hand-written WMMA path is the most error-prone part. Verify each phase against `F.conv_transpose3d` on random inputs before benchmarking. The main pitfalls are the parity index mapping at the boundaries (`i = m+1 = 16` must be skipped) and the shared-memory halo indexing.

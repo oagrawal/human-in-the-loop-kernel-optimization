@@ -1,0 +1,75 @@
+## Plan: overlap the convolution and the epilogue with multiple CUDA streams (optimization 4)
+
+### What the profile shows
+
+- **Serialized pipeline.** The default stream runs the whole `conv_transpose3d` (2.49 ms, about 48% of GPU time), then the epilogue (2.29 ms, about 44%). The epilogue cannot start until the entire conv output exists.
+- **Different bottlenecks in each kernel.**
+  - The dgrad conv has 227 registers per thread, 12% occupancy, and 23% tensor-pipe utilization. It is latency- and occupancy-limited and leaves about 37% of DRAM bandwidth idle.
+  - The epilogue is at 89% of DRAM peak. It is already close to its memory-traffic limit (roughly 3.2 GB read and written at about 1.38 TB/s, about 2.3 ms), so making its kernel faster has little room.
+- **Idle resources.** While the epilogue runs, the tensor cores and most SMs are idle. While the conv runs, DRAM is partly idle. Running the two concurrently on different batch slices uses both resources.
+
+The largest recoverable gap is the serialization between these two kernels, so the optimization is to pipeline them.
+
+### Changes
+
+**1. Split the batch into G = 4 chunks (32 samples each).** The conv and epilogue are both independent per sample, so chunking along N is exact. With N = 128, each chunk still has a large enough grid for the epilogue (S = 32768, so the S-tiles per chunk are many) and for the conv.
+
+**2. Use two streams.** Create `self.epi_stream = torch.cuda.Stream()` once in `__init__`. The default stream runs the convs, and `epi_stream` runs the epilogues. Each conv for chunk g+1 can then run while the epilogue for chunk g runs.
+
+**3. Make the epilogue launch explicit about its stream.** Change the C++ wrapper so it takes the output tensor and a stream handle instead of allocating its own output:
+
+```cpp
+torch::Tensor fused_nhwc_epi_cuda(torch::Tensor conv, torch::Tensor add,
+                                  torch::Tensor bias, torch::Tensor out,
+                                  int64_t stream_handle) {
+    // same TORCH_CHECKs as before, validating out (contiguous NCDHW, same sizes)
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream_handle);
+    nhwc_to_nchw_epi_vec_kernel<<<grid, block, 0, s>>>(
+        conv.data_ptr<float>(), bias.data_ptr<float>(),
+        add.data_ptr<float>(), out.data_ptr<float>(), C, S);
+    return out;
+}
+```
+
+The kernel body is unchanged. `blockIdx.z` indexes samples within the chunk, and each chunk tensor is its own contiguous buffer.
+
+**4. Restructure `forward` with events and `record_stream`.**
+
+```python
+def forward(self, x, add_input):
+    compute = torch.cuda.current_stream()
+    epi = self.epi_stream
+    x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+    add_c = add_input.contiguous()                 # already contiguous: no copy
+    bias = self.conv_transpose.bias.contiguous()
+    out = torch.empty(add_c.shape, dtype=torch.float32, device=x.device)  # NCDHW
+    epi.wait_stream(compute)                       # inputs and out are ready
+    chunk = x_cl.size(0) // self.G
+    for g in range(self.G):
+        s = g * chunk
+        conv_g = F.conv_transpose3d(x_cl[s:s+chunk], self.conv_transpose.weight, None,
+                                    self.conv_transpose.stride, self.conv_transpose.padding,
+                                    self.conv_transpose.output_padding)
+        conv_g = conv_g.contiguous(memory_format=torch.channels_last_3d)
+        ready = torch.cuda.Event()
+        ready.record(compute)
+        conv_g.record_stream(epi)                  # allocator must not reuse it early
+        epi.wait_event(ready)
+        fused_ext.fused_nhwc_epi_cuda(conv_g, add_c[s:s+chunk], bias,
+                                      out[s:s+chunk], epi.cuda_stream)
+    compute.wait_stream(epi)                       # caller sees finished results
+    return out
+```
+
+Notes:
+- `out[s:s+chunk]` is a contiguous slice along the batch dimension, so the kernel writes directly into the final result with no extra copy.
+- `add_c[s:s+chunk]` and `x_cl[s:s+chunk]` are views of caller-owned or already-live tensors, so they need no `record_stream`.
+- The conv call is unchanged (same weight, stride, padding, output_padding), so the math is identical up to float rounding.
+- The only new CUDA concepts are the second stream, one event per chunk, and `record_stream`. There are no fallback paths and no change to the epilogue arithmetic or memory layout.
+
+### Expected effect
+
+- The conv's low-occupancy tensor phase overlaps the epilogue's DRAM-bound phase. The epilogue still moves the same bytes, so its own time stays about 2.3 ms, but a large share of it now hides under the conv.
+- Exposed time is roughly the first chunk's conv plus the last chunk's epilogue, plus contention on DRAM. Shared DRAM bandwidth limits how much can be hidden, so the saving is well below the full overlap.
+
+Prediction: nhwc_to_nchw_epi_vec_kernel: 2.29 ms -> 2.3 ms (same bytes, now overlapped with the conv under DRAM contention); total 4.4 ms -> 3.6 ms; because the epilogue and the dgrad conv run back-to-back on one stream, so the conv's idle DRAM and tensor capacity and the epilogue's idle SMs are never used at the same time.

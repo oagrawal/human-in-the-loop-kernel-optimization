@@ -1,0 +1,57 @@
+## Plan: Minimize data movement in the channel-min kernel (NHWC, coalesced, no extra copies)
+
+**Chosen optimization:** #8, Minimize data movement. Only the reduction stage changes. The conv, the TF32 settings, and the output shape stay the same.
+
+### Inefficiency
+
+The min kernel is the second-largest cost (1.61 ms, 22%). Its access pattern is the cause:
+
+- Each thread walks its own 256-byte pixel row (`row + k` for k in 0..15). Across a warp, consecutive threads are 256 B apart, so each load instruction touches 32 different 128-byte lines and uses only 16 bytes from each.
+- Most of the sector traffic is therefore wasted and must be recovered through L1 (L1 hit rate is only 50%). The kernel reaches about 0.66 TB/s on 1.06 GB, well below the A100's ~1.38 TB/s.
+- The `.permute(0,2,3,1).contiguous()` call adds a second read/write pass over the 1.06 GB tensor if the layout check ever fails. The profile's `aten::copy_` (0.99 ms) shows that layout work is still being paid for.
+
+### Changes
+
+1. **Remove the redundant copy in `forward`.** The conv output is channels_last, so `y.permute(0,2,3,1)` is already a contiguous `[N,H,W,C]` buffer. Drop `.contiguous()` and rely on the kernel's `TORCH_CHECK(y.is_contiguous())` to enforce this. Do not add a fallback path.
+
+2. **Rewrite the kernel so each pixel's 16 float4 chunks are read by 8 adjacent threads, with a coalesced 128-byte pattern.** The thread layout is:
+   - 8 threads per pixel, with `g = threadIdx.x & 7`.
+   - Thread `g` loads float4 chunks `g` and `g+8` of its pixel. Within a group of 8 lanes, each load instruction reads 128 contiguous bytes.
+   - Bias float4s `bias4[g]` and `bias4[g+8]` are loaded once into registers, which removes the shared-memory staging.
+   - A warp covers 4 pixels, so each load instruction is 4 full 128-byte lines.
+   - The 8 partial minima are combined with `__shfl_xor_sync` at offsets 4, 2, 1. This stays within each 8-lane group.
+   - Use `__ldcs` (streaming, evict-first) because each input element is read exactly once.
+   - Invalid trailing pixels are clamped for the loads and masked only at the store. This keeps the full-warp shuffle mask valid.
+
+```cuda
+__global__ void min_bias_tanh2_nhwc_v2(const float4* __restrict__ y,
+                                       const float4* __restrict__ bias4,
+                                       float* __restrict__ out, int npix) {
+    const int g   = threadIdx.x & 7;                       // lane within pixel group
+    const int pix = blockIdx.x * (blockDim.x >> 3) + (threadIdx.x >> 3);
+    const int pixc = pix < npix ? pix : npix - 1;          // clamp, keep warp converged
+
+    const float4 b0 = __ldg(bias4 + g);
+    const float4 b1 = __ldg(bias4 + g + 8);
+    const float4* row = y + (size_t)pixc * 16;             // C = 64 -> 16 float4
+    const float4 v0 = __ldcs(row + g);
+    const float4 v1 = __ldcs(row + g + 8);
+
+    float m = fminf(fminf(fminf(v0.x + b0.x, v0.y + b0.y), fminf(v0.z + b0.z, v0.w + b0.w)),
+                    fminf(fminf(v1.x + b1.x, v1.y + b1.y), fminf(v1.z + b1.z, v1.w + b1.w)));
+    m = fminf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+    m = fminf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    m = fminf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+
+    if (g == 0 && pix < npix) out[pix] = tanhf(tanhf(m));
+}
+```
+
+Host side: block = 256 (so 32 pixels per block), grid = `(npix + 31) / 32`, with the same `reinterpret_cast`/stream launch as before. Keep the existing checks, and add `TORCH_CHECK(C == 64)` since the thread mapping is specialized to 16 float4 per pixel. The rest of `ModelNew` (TF32 flags, `load_inline` setup, `F.conv2d` with `bias=None`) is unchanged.
+
+### Expected effect
+
+- The min kernel's traffic becomes about 1.06 GB of fully coalesced reads plus 8 MB of writes. That is roughly 0.8–0.9 ms at realistic DRAM bandwidth, down from 1.61 ms.
+- Dropping the `.contiguous()` call removes any extra permute copy. The `aten::copy_` input-layout conversion (`x.contiguous(channels_last)`) is not touched in this phase, and it should be the next target.
+
+Prediction: min_bias_tanh2_nhwc_kernel: 1.61 ms -> 0.85 ms; total 7.29 ms -> 6.5 ms; because the kernel's uncoalesced per-thread 256-byte row reads waste most of each DRAM sector and cap effective bandwidth at about 48% of peak.

@@ -1,0 +1,28 @@
+## Selected optimization: #13, reorder/block the computation (batch-chunked producer-consumer blocking)
+
+### Diagnosis
+
+- **`bias_hardswish_mul_tiled_kernel` (2.27 ms, DRAM 89%)** is already at the bandwidth roofline for the traffic it generates. Per call it reads `conv` (1.07 GB), reads `add_input` (1.07 GB), and writes `out` (1.07 GB), about 3.2 GB in total. At 1381 GB/s that is roughly 2.3 ms. Coalescing and occupancy are already fine, so the kernel cannot get faster without moving fewer bytes.
+- **The extra bytes come from the intermediate.** The full `conv` tensor (128×64×32³ fp32 = 1.07 GB) is produced by cuDNN, fully written to DRAM, and then fully read back. The conv output is about 170× larger than A100's 40 MB L2, so every byte makes a round trip through DRAM.
+- **The schedule is whole-batch.** cuDNN produces all 128 samples before the epilogue starts, so the producer and consumer never overlap in cache.
+
+### Change
+
+1. **Block over the batch dimension.** The NDHWC conv input/output and the NCDHW `add_input`/`out` all have N as the outermost index, so a batch slice `[i0:i0+CHUNK]` is a contiguous memory range in every tensor. Use `CHUNK = 2` (conv output per chunk = 2×64×32768×4 B ≈ 16.8 MB, which fits in L2). `N % CHUNK == 0` holds for N = 128.
+2. **Loop on the host.** Keep the single `x.contiguous(channels_last_3d)` and weight conversion outside the loop. Inside the loop:
+   - `conv_i = F.conv_transpose3d(x_cl[i0:i1], weight, None, stride, padding, output_padding)`
+   - launch `fused_bias_hardswish_mul_cuda` on `conv_i`, `add_input[i0:i1]`, and `bias`, writing into `out[i0:i1]`.
+   - Allocate `out` once with `torch.empty(..., memory_format=Contiguous)` before the loop.
+3. **Adapt the kernel's host wrapper, not its math.** Add a `CHUNK`-sized N argument. Pass the sliced pointers (`add_input[i0:i1].data_ptr()`, `out[i0:i1].data_ptr()`) and keep the existing `blockIdx.z = n` indexing, since the slices are contiguous and start at sample 0. The arithmetic stays identical.
+4. **Let the caching allocator reuse the conv buffer.** Each iteration's conv output is freed and reallocated at the same size, so it should land on the same address. A rewrite of that address while its dirty lines are still in L2 should avoid most DRAM write-backs, and the fused kernel's read of `conv_i` should hit L2 instead of DRAM. Verify this by checking that `conv_i.data_ptr()` is stable across iterations.
+
+Nothing else changes: no new persistence/access-policy API, no new kernel, and the convolution algorithm stays the same. Only the schedule is reordered.
+
+### Expected effect and checks
+
+- Fused-kernel DRAM traffic drops from about 3.2 GB to about 2.2 GB (add_input read + out write, plus whatever conv write-back is not absorbed), so its floor falls from about 2.3 ms to about 1.6 ms. Expect about 1.8 ms achieved.
+- Conv runtime should stay near 1.6 ms. Its launch count rises from 1 to 64, so confirm the CPU enqueue time stays below the GPU time per chunk (about 25 µs per chunk). If it doesn't, raise `CHUNK` to 4 and re-check the L2 fit.
+- Profile check: the fused kernel's L2 hit rate should rise well above 50%, and its DRAM % of peak should fall because bytes moved drop, not because bandwidth is less used.
+- Numerics are unchanged, since each element is computed with the same expression in the same order.
+
+Prediction: bias_hardswish_mul_tiled_kernel: 2.27 ms -> 1.8 ms; total 5.14 ms -> 4.7 ms; because the conv output round-trips through DRAM (about 2.1 GB of avoidable traffic) between cuDNN and the epilogue kernel.

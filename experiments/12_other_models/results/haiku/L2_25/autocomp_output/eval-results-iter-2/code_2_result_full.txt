@@ -1,0 +1,686 @@
+{'correct': False}
+Prev latency: 14.4
+New latency: N/A
+Plan: ## Diagnosis
+
+- **Compute path:** The 152.2 GFLOP of work runs as scalar FP32 FMAs on CUDA cores. The FP32 peak is 18 TFLOP/s, so the FP32 floor is about 8.5 ms. The kernel takes 13.9 ms, roughly 11 TFLOP/s or 61% of that peak. The tensor pipe is at 0%, while TF32 peak is 129 TFLOP/s. Staying on FP32 cores caps the speedup.
+- **Occupancy:** The 16×34×34 float halo is 74 KB of dynamic shared memory. That allows only 2 blocks per SM, which gives 16 of 64 warps (25%). The 2×2-per-thread scalar tiling then leaves too little latency hiding.
+- **Epilogue:** The `tanh(tanh(min))` epilogue is cheap. The bottleneck is the conv arithmetic.
+
+## Chosen optimization
+
+**Convert the conv to inline CUDA C++ that runs on tensor cores.** The current kernel already runs as inline CUDA, but its conv arithmetic is a hand-written scalar loop. I'll replace that loop with an implicit GEMM using WMMA (`m16n16k8`, TF32 inputs, FP32 accumulate), and keep the min and double-tanh fused in the same kernel. Nothing else changes.
+
+## Concrete changes
+
+**1. Reformulate the conv as an implicit GEMM.**
+- Pixels form the M dimension, the 64 output channels form N, and the reduction K = 9 taps × 16 channels = 144.
+- Reorder K as `k = tap*16 + c`, with `tap = ky*3 + kx`. Then each K-step of 8 is 8 consecutive channels for one tap, so an A fragment is a contiguous 8-float run per pixel.
+
+**2. Tiling and block shape.**
+- Block: 256 threads = 8 warps. Each block computes an 8-row × 32-column output tile for one image. Warp `w` owns output row `oy0 + w`.
+- Each warp has 2 M-fragments (16 pixels each, covering 32 columns) and 4 N-fragments (16 channels each). That is 8 FP32 accumulator fragments, about 64 registers.
+- Grid: `(ceil(254/32), ceil(254/8), N)`.
+
+**3. Shared-memory halo in channel-last layout.**
+- Stage the input halo as `s_halo[10][34][16]`, which is 21.8 KB. Use channel-last order so that the 8 channels of one pixel are contiguous.
+- Apply `__float_to_tf32` while staging, and zero-fill out-of-range halo entries.
+- Because the total is under 48 KB, use static `__shared__` and drop the `cudaFuncSetAttribute` call. Expected occupancy is 4 or more blocks per SM, instead of 2.
+
+**4. Load fragments directly from shared memory, with no im2col buffer.**
+- For tap `(ky,kx)` and channel half `c0 ∈ {0, 8}`, the A fragment for M-fragment `mf` is:
+  `ptr = s_halo + ((w + ky)*34 + mf*16 + kx)*16 + c0`, with `ldm = 16`, `row_major`.
+- Pointers are 32-byte aligned because every offset is a multiple of 8 floats, which WMMA requires.
+- Pack the weights into a `[144][64]` row-major TF32 matrix `wT[(tap*16+c)*64 + n] = w[n][c][ky][kx]`. A tiny inline `pack_weights` kernel can run each forward. It moves about 37 KB, so its cost is negligible. Its output is the B fragment, loaded with `ldm = 64`, `row_major`, directly from global memory, where it stays L1/L2-resident.
+
+**5. Main loop order.**
+- Loop over `tap` (9) and `c0` (2) on the outside. For each pair, load 2 A fragments and 4 B fragments, then issue 8 `mma_sync` calls. This gives 18 K-steps in total.
+- Keep all 8 accumulators live across the whole K loop.
+
+**6. Min over channels and epilogue.**
+- For each accumulator fragment, `store_matrix_sync` it into a warp-private 16×16 scratch tile (1 KB per warp), with rows = pixels and columns = channels.
+- Add the bias when reading the scratch: `v = scratch[p*16+j] + bias[nf*16+j]`. The bias must be added before the min, since it varies per channel.
+- Lane `l` takes pixel `p = l>>1` and channel half `h = l&1`. It reduces 8 channels, then `__shfl_xor(…, 1)` combines the two halves. Fold the result into the running per-pixel min `mn[mf]`.
+- After all fragments: lanes with `h == 0` write `tanhf(tanhf(mn[mf]))` to `out[n][0][oy][ox]`, guarded by `oy < OH` and `ox < OW`. Since 254 is not a multiple of 8 or 32, the guards are required.
+
+## Expected outcome
+
+- The FP32-core floor of 8.5 ms is replaced by the TF32 tensor-core path, with a peak of 129 TFLOP/s. Realistic throughput of 40–60 TFLOP/s would bring the kernel to roughly 2.5–4 ms, down from 13.9 ms.
+- Occupancy should rise from 25% to about 50% or more.
+
+## Validation
+
+- Compare against the reference `conv2d → min → tanh → tanh` in FP32, with about `atol=1e-2`. TF32 rounds inputs to a 10-bit mantissa. Over 144 products of values near 0.5, the error is well below that tolerance, but check it on the real data.
+- Confirm that the output shape is `[128, 1, 254, 254]` and that edge tiles are correct.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, applies minimum operation, Tanh, and another Tanh.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = torch.min(x, dim=1, keepdim=True)[0] # Apply minimum operation along the channel dimension
+        x = torch.tanh(x)
+        x = torch.tanh(x)
+        return x
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]''',
+score=23.1,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 23.05 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 17.17 ms (74%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 3.72 ms (16%); void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::MinOps<float>, unsigned int,... 2.07 ms (9%); void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{l... 0.09 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 17.17 ms (74%); aten::add_ 3.72 ms (16%); aten::min 2.07 ms (9%); aten::tanh 0.09 ms (0%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, 0, 0, 1>(int, in...: 13.82 ms, DRAM 15% of peak, SM 80%, occupancy 37%, tensor pipe 1%, L1 hit 77%, L2 hit 92%, 80 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 3.11 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread', 'void at::reduce_kernel<128, 4, at::ReduceOp<float, at::MinOps<float>, unsigned int, flo...: 1.79 ms, DRAM 80% of peak, SM 50%, occupancy 36%, tensor pipe 0%, L1 hit 12%, L2 hit 33%, 80 registers/thread', 'void at::vectorized_elementwise_kernel<4, at::tanh_kernel_cuda(at::TensorIteratorBase &...: 0.05 ms, DRAM 84% of peak, SM 16%, occupancy 81%, tensor pipe 0%, L1 hit 0%, L2 hit 60%, 31 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''## Plan: Fuse conv + bias + channel-min + double tanh into one inline CUDA kernel
+
+**Optimization applied:** Convert PyTorch operations to inline CUDA C++ (`load_inline`).
+
+### Inefficiencies in the current code
+
+| Stage | Time | Problem |
+|---|---|---|
+| `cudnn_convolution` | 17.2 ms (74%) | Writes a full `[128, 64, 254, 254]` fp32 tensor (about 1.06 GB). |
+| `aten::add_` | 3.7 ms (16%) | Separate bias-add pass that re-reads and re-writes the 1 GB intermediate. |
+| `aten::min` | 2.1 ms (9%) | Separate reduction pass that re-reads the 1 GB intermediate to produce a single channel. |
+| `aten::tanh` x2 | 0.09 ms | Negligible, but each is a separate launch on a tiny tensor. |
+
+Only one output channel survives the `min`, yet the code materializes all 64 conv output channels in DRAM and reads them back twice. The intermediate traffic is the main waste. The arithmetic (about 152 GFLOP) must still be done.
+
+### Proposed change
+
+Write one fused kernel that, for each output pixel `(n, y, x)`:
+1. Computes all 64 output channels of the 3x3 conv (16 input channels, bias included) in registers.
+2. Tracks the running minimum over the 64 channels.
+3. Applies `tanh(tanh(min))` and writes one float.
+
+The 1 GB intermediate never touches DRAM. The `add_` and `min` kernels disappear.
+
+### Implementation details
+
+- **Keep parameters in `nn.Conv2d`.** `self.conv` still owns `weight` and `bias`, so the state dict and initialization are unchanged. `forward` passes `self.conv.weight` and `self.conv.bias` to the custom kernel.
+- **Launch geometry.** Use 16x16 thread blocks, each covering a 16x16 output tile of one image. Grid is `(ceil(254/16), ceil(254/16), 128)`. Threads outside 254x254 return after the shared-memory `__syncthreads()`.
+- **Input staging.** Each block loads its 16-channel, 18x18 input halo (about 20 KB) into shared memory with coalesced loads. This gives reuse across the 9 kernel taps and across neighboring threads.
+- **Weights.** The full weight tensor is 64x16x3x3 = 9216 floats (36 KB). Place it in `__constant__` memory and copy it with `cudaMemcpyToSymbolAsync` on the current stream. All threads in a warp read the same weight at the same step, so constant-cache broadcast serves it efficiently.
+- **Inner loop.** For `k` in 0..63: `acc = bias[k]`, then accumulate 144 FMAs over `(c, ky, kx)`, then `mn = fminf(mn, acc)`. Unroll the 3x3 taps with `#pragma unroll`. Optionally have each thread compute two horizontally adjacent outputs to reuse loaded input values.
+- **Epilogue.** `out = tanhf(tanhf(mn))`, written to a `[128, 1, 254, 254]` fp32 tensor. This matches `keepdim=True` and the two `tanh` calls.
+- **Wiring.** Put the kernel source in `cuda_sources` and the C++ prototype in `cpp_sources`. Build with `load_inline`, and call it from `ModelNew.forward`.
+
+### Expected effect
+
+- Removes about 3.7 ms (`add_`), about 2.1 ms (`min`), and roughly 2 GB of intermediate DRAM traffic.
+- The convolution work remains at FP32 CUDA-core speed. The FP32 peak is 18 TFLOPS, so the floor is about 8.5 ms. A well-tiled direct kernel should reach about 12–15 ms total, down from 23 ms, a speedup of roughly 1.5–1.9x.
+- Numerical results differ from cuDNN only by fp32 summation order, which is within tolerance.
+
+### Scope limits
+
+- Do not switch to TF32 or FP16 tensor cores, and do not change cuDNN flags. Those are separate optimizations.
+- Do not keep a fallback to the PyTorch path. `ModelNew.forward` should call only the fused kernel.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# Fused kernel: 3x3 valid conv (16 -> 64 channels, with bias) + min over channels
+# + tanh + tanh. The 64-channel intermediate never leaves registers.
+#
+# Tiling: each block computes a 32x32 output tile for one image. Its 16-channel
+# 34x34 input halo is staged in shared memory. Each thread (16x16 threads) owns a
+# 2x2 output patch, so every input value loaded from shared memory is reused by
+# several FMAs. For each output channel k, the thread accumulates 2x2 values over
+# (c, ky, kx), folds them into a running per-pixel minimum, and applies the
+# double tanh in the epilogue.
+
+fused_src = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <ATen/cuda/CUDAContext.h>
+
+#define CIN   16
+#define KOUT  64
+#define KS    3
+#define TILE  32
+#define BX    16
+#define BY    16
+#define IT    (TILE + KS - 1)   // 34
+
+__global__ void __launch_bounds__(BX * BY)
+fused_conv_min_tanh_kernel(const float* __restrict__ x,
+                           const float* __restrict__ w,
+                           const float* __restrict__ bias,
+                           float* __restrict__ out,
+                           int H, int W)
+{
+    extern __shared__ float s_in[];   // [CIN][IT][IT]
+
+    const int OH = H - KS + 1;
+    const int OW = W - KS + 1;
+    const int n  = blockIdx.z;
+    const int oy0 = blockIdx.y * TILE;
+    const int ox0 = blockIdx.x * TILE;
+    const int tx  = threadIdx.x;
+    const int ty  = threadIdx.y;
+    const int tid = ty * BX + tx;
+
+    // ---- Stage the 16-channel 34x34 input halo into shared memory ----
+    const float* xn = x + (size_t)n * CIN * H * W;
+    const int total = CIN * IT * IT;
+    for (int i = tid; i < total; i += BX * BY) {
+        const int c  = i / (IT * IT);
+        const int r  = i - c * IT * IT;
+        const int iy = r / IT;
+        const int ix = r - iy * IT;
+        const int gy = oy0 + iy;
+        const int gx = ox0 + ix;
+        float v = 0.f;
+        if (gy < H && gx < W) v = xn[((size_t)c * H + gy) * W + gx];
+        s_in[i] = v;
+    }
+    __syncthreads();
+
+    // ---- Each thread computes a 2x2 patch of outputs ----
+    const int lr = 2 * ty;
+    const int lc = 2 * tx;
+    const float INF = __int_as_float(0x7f800000);
+    float mn[2][2] = {{INF, INF}, {INF, INF}};
+
+    for (int k = 0; k < KOUT; ++k) {
+        const float b = __ldg(bias + k);
+        float a[2][2] = {{b, b}, {b, b}};
+        const float* wk = w + k * CIN * KS * KS;
+
+        #pragma unroll 4
+        for (int c = 0; c < CIN; ++c) {
+            const float* sc = s_in + c * IT * IT + lr * IT + lc;
+
+            // 4x4 input window for this channel (2x2 outputs + 3x3 taps)
+            float in[4][4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float2 p = *reinterpret_cast<const float2*>(sc + r * IT);
+                const float2 q = *reinterpret_cast<const float2*>(sc + r * IT + 2);
+                in[r][0] = p.x; in[r][1] = p.y;
+                in[r][2] = q.x; in[r][3] = q.y;
+            }
+
+            const float* wc = wk + c * KS * KS;
+            #pragma unroll
+            for (int ky = 0; ky < KS; ++ky) {
+                #pragma unroll
+                for (int kx = 0; kx < KS; ++kx) {
+                    const float wv = __ldg(wc + ky * KS + kx);   // warp-uniform broadcast
+                    #pragma unroll
+                    for (int py = 0; py < 2; ++py) {
+                        #pragma unroll
+                        for (int px = 0; px < 2; ++px) {
+                            a[py][px] = fmaf(wv, in[py + ky][px + kx], a[py][px]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Running min over output channels
+        #pragma unroll
+        for (int py = 0; py < 2; ++py)
+            #pragma unroll
+            for (int px = 0; px < 2; ++px)
+                mn[py][px] = fminf(mn[py][px], a[py][px]);
+    }
+
+    // ---- Epilogue: tanh(tanh(min)) and store ----
+    #pragma unroll
+    for (int py = 0; py < 2; ++py) {
+        #pragma unroll
+        for (int px = 0; px < 2; ++px) {
+            const int gy = oy0 + lr + py;
+            const int gx = ox0 + lc + px;
+            if (gy < OH && gx < OW) {
+                out[((size_t)n * OH + gy) * OW + gx] = tanhf(tanhf(mn[py][px]));
+            }
+        }
+    }
+}
+
+torch::Tensor fused_conv_min_tanh_cuda(torch::Tensor x,
+                                       torch::Tensor weight,
+                                       torch::Tensor bias)
+{
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(weight.is_cuda(), "weight must be a CUDA tensor");
+    TORCH_CHECK(bias.is_cuda(), "bias must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32, "x must be float32");
+    TORCH_CHECK(weight.scalar_type() == torch::kFloat32, "weight must be float32");
+    TORCH_CHECK(bias.scalar_type() == torch::kFloat32, "bias must be float32");
+
+    x = x.contiguous();
+    weight = weight.contiguous();
+    bias = bias.contiguous();
+
+    TORCH_CHECK(x.dim() == 4 && x.size(1) == CIN, "x must be [N, 16, H, W]");
+    TORCH_CHECK(weight.size(0) == KOUT && weight.size(1) == CIN &&
+                weight.size(2) == KS && weight.size(3) == KS,
+                "weight must be [64, 16, 3, 3]");
+    TORCH_CHECK(bias.size(0) == KOUT, "bias must be [64]");
+
+    const int N  = x.size(0);
+    const int H  = x.size(2);
+    const int W  = x.size(3);
+    const int OH = H - KS + 1;
+    const int OW = W - KS + 1;
+
+    auto out = torch::empty({N, 1, OH, OW}, x.options());
+
+    dim3 block(BX, BY);
+    dim3 grid((OW + TILE - 1) / TILE, (OH + TILE - 1) / TILE, N);
+    const size_t smem_bytes = (size_t)CIN * IT * IT * sizeof(float);
+
+    cudaFuncSetAttribute(fused_conv_min_tanh_kernel,
+                         cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         (int)smem_bytes);
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    fused_conv_min_tanh_kernel<<<grid, block, smem_bytes, stream>>>(
+        x.data_ptr<float>(),
+        weight.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        H, W);
+
+    return out;
+}
+"""
+
+fused_cpp_src = (
+    "torch::Tensor fused_conv_min_tanh_cuda(torch::Tensor x, "
+    "torch::Tensor weight, torch::Tensor bias);"
+)
+
+fused_ext = load_inline(
+    name="fused_conv_min_tanh_ext",
+    cpp_sources=fused_cpp_src,
+    cuda_sources=fused_src,
+    functions=["fused_conv_min_tanh_cuda"],
+    verbose=False,
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Conv2d -> channel-wise min (keepdim) -> tanh -> tanh,
+    fused into a single custom CUDA kernel. The conv parameters
+    stay in nn.Conv2d so the state dict and initialization are unchanged.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        return fused_ext.fused_conv_min_tanh_cuda(x, self.conv.weight, self.conv.bias)
+
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]
+''',
+score=14.4,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 19.24 ms):', 'GPU kernels: fused_conv_min_tanh_kernel(float const*, float const*, float const*, float*, int, int) 19.23 ms (100%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'fused_conv_min_tanh_kernel(const float *, const float *, const float *, float *, int, int): 13.94 ms, DRAM 3% of peak, SM 59%, occupancy 25%, tensor pipe 0%, L1 hit 96%, L2 hit 55%, 32 registers/thread'],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None),
+plan='''## Diagnosis
+
+- **Compute path:** The 152.2 GFLOP of work runs as scalar FP32 FMAs on CUDA cores. The FP32 peak is 18 TFLOP/s, so the FP32 floor is about 8.5 ms. The kernel takes 13.9 ms, roughly 11 TFLOP/s or 61% of that peak. The tensor pipe is at 0%, while TF32 peak is 129 TFLOP/s. Staying on FP32 cores caps the speedup.
+- **Occupancy:** The 16×34×34 float halo is 74 KB of dynamic shared memory. That allows only 2 blocks per SM, which gives 16 of 64 warps (25%). The 2×2-per-thread scalar tiling then leaves too little latency hiding.
+- **Epilogue:** The `tanh(tanh(min))` epilogue is cheap. The bottleneck is the conv arithmetic.
+
+## Chosen optimization
+
+**Convert the conv to inline CUDA C++ that runs on tensor cores.** The current kernel already runs as inline CUDA, but its conv arithmetic is a hand-written scalar loop. I\'ll replace that loop with an implicit GEMM using WMMA (`m16n16k8`, TF32 inputs, FP32 accumulate), and keep the min and double-tanh fused in the same kernel. Nothing else changes.
+
+## Concrete changes
+
+**1. Reformulate the conv as an implicit GEMM.**
+- Pixels form the M dimension, the 64 output channels form N, and the reduction K = 9 taps × 16 channels = 144.
+- Reorder K as `k = tap*16 + c`, with `tap = ky*3 + kx`. Then each K-step of 8 is 8 consecutive channels for one tap, so an A fragment is a contiguous 8-float run per pixel.
+
+**2. Tiling and block shape.**
+- Block: 256 threads = 8 warps. Each block computes an 8-row × 32-column output tile for one image. Warp `w` owns output row `oy0 + w`.
+- Each warp has 2 M-fragments (16 pixels each, covering 32 columns) and 4 N-fragments (16 channels each). That is 8 FP32 accumulator fragments, about 64 registers.
+- Grid: `(ceil(254/32), ceil(254/8), N)`.
+
+**3. Shared-memory halo in channel-last layout.**
+- Stage the input halo as `s_halo[10][34][16]`, which is 21.8 KB. Use channel-last order so that the 8 channels of one pixel are contiguous.
+- Apply `__float_to_tf32` while staging, and zero-fill out-of-range halo entries.
+- Because the total is under 48 KB, use static `__shared__` and drop the `cudaFuncSetAttribute` call. Expected occupancy is 4 or more blocks per SM, instead of 2.
+
+**4. Load fragments directly from shared memory, with no im2col buffer.**
+- For tap `(ky,kx)` and channel half `c0 ∈ {0, 8}`, the A fragment for M-fragment `mf` is:
+  `ptr = s_halo + ((w + ky)*34 + mf*16 + kx)*16 + c0`, with `ldm = 16`, `row_major`.
+- Pointers are 32-byte aligned because every offset is a multiple of 8 floats, which WMMA requires.
+- Pack the weights into a `[144][64]` row-major TF32 matrix `wT[(tap*16+c)*64 + n] = w[n][c][ky][kx]`. A tiny inline `pack_weights` kernel can run each forward. It moves about 37 KB, so its cost is negligible. Its output is the B fragment, loaded with `ldm = 64`, `row_major`, directly from global memory, where it stays L1/L2-resident.
+
+**5. Main loop order.**
+- Loop over `tap` (9) and `c0` (2) on the outside. For each pair, load 2 A fragments and 4 B fragments, then issue 8 `mma_sync` calls. This gives 18 K-steps in total.
+- Keep all 8 accumulators live across the whole K loop.
+
+**6. Min over channels and epilogue.**
+- For each accumulator fragment, `store_matrix_sync` it into a warp-private 16×16 scratch tile (1 KB per warp), with rows = pixels and columns = channels.
+- Add the bias when reading the scratch: `v = scratch[p*16+j] + bias[nf*16+j]`. The bias must be added before the min, since it varies per channel.
+- Lane `l` takes pixel `p = l>>1` and channel half `h = l&1`. It reduces 8 channels, then `__shfl_xor(…, 1)` combines the two halves. Fold the result into the running per-pixel min `mn[mf]`.
+- After all fragments: lanes with `h == 0` write `tanhf(tanhf(mn[mf]))` to `out[n][0][oy][ox]`, guarded by `oy < OH` and `ox < OW`. Since 254 is not a multiple of 8 or 32, the guards are required.
+
+## Expected outcome
+
+- The FP32-core floor of 8.5 ms is replaced by the TF32 tensor-core path, with a peak of 129 TFLOP/s. Realistic throughput of 40–60 TFLOP/s would bring the kernel to roughly 2.5–4 ms, down from 13.9 ms.
+- Occupancy should rise from 25% to about 50% or more.
+
+## Validation
+
+- Compare against the reference `conv2d → min → tanh → tanh` in FP32, with about `atol=1e-2`. TF32 rounds inputs to a 10-bit mantissa. Over 144 products of values near 0.5, the error is well below that tolerance, but check it on the real data.
+- Confirm that the output shape is `[128, 1, 254, 254]` and that edge tiles are correct.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# Fused kernel: 3x3 valid conv (16 -> 64 channels, with bias) + min over channels
+# + tanh + tanh.
+#
+# The conv is an implicit GEMM on tensor cores (WMMA m16n16k8, TF32 inputs, FP32
+# accumulate). Pixels are M, the 64 output channels are N, and K = 9 taps x 16
+# channels = 144, ordered as k = tap*16 + c.
+#
+# Block: 256 threads = 8 warps, one image, an 8-row x 32-column output tile.
+# Warp w owns output row oy0 + w. Each warp has 2 M-fragments (16 pixels each)
+# and 4 N-fragments (16 channels each), so 8 FP32 accumulator fragments live in
+# registers across the whole K loop.
+#
+# The 10x34x16 input halo is staged in channel-last shared memory, already
+# rounded to TF32. A fragments are read straight from shared memory, and B
+# fragments come from a [144][64] TF32 weight matrix packed each forward.
+# The per-channel bias is added, then the min over channels is taken per
+# pixel, and tanh(tanh(.)) is applied in the epilogue. The 64-channel
+# intermediate never goes to global memory.
+
+fused_src = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <mma.h>
+
+using namespace nvcuda;
+
+#define CIN 16
+#define KOUT 64
+#define KS 3
+#define KTOT (CIN * KS * KS)          // 144
+#define TILE_W 32
+#define TILE_H 8
+#define HALO_W (TILE_W + KS - 1)      // 34
+#define HALO_H (TILE_H + KS - 1)      // 10
+#define NTHREADS 256
+#define NWARPS (NTHREADS / 32)        // 8
+#define SCR_LD 20                     // padded leading dim of per-warp scratch
+
+// Round-to-nearest truncation of FP32 mantissa to TF32 (10-bit mantissa).
+__device__ __forceinline__ float to_tf32(float x) {
+    unsigned int u = __float_as_uint(x);
+    u = (u + 0x1000u) & 0xFFFFE000u;
+    return __uint_as_float(u);
+}
+
+// Pack weights [64][16][3][3] -> wT[144][64] (row-major, TF32),
+// with wT[(tap*16 + c)*64 + n] = w[n][c][ky][kx], tap = ky*3 + kx.
+__global__ void pack_weights_tf32_kernel(const float* __restrict__ w,
+                                         float* __restrict__ wT)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;   // i = k*64 + n
+    if (i >= KTOT * KOUT) return;
+    const int n   = i % KOUT;
+    const int k   = i / KOUT;
+    const int tap = k / CIN;
+    const int c   = k % CIN;
+    wT[i] = to_tf32(w[(n * CIN + c) * (KS * KS) + tap]);
+}
+
+__global__ void __launch_bounds__(NTHREADS)
+fused_conv_min_tanh_wmma_kernel(const float* __restrict__ x,
+                                const float* __restrict__ wT,
+                                const float* __restrict__ bias,
+                                float* __restrict__ out,
+                                int H, int W, int OH, int OW)
+{
+    // Channel-last halo: s_halo[row][col][c], TF32-rounded, zero outside the image.
+    __shared__ __align__(128) float s_halo[HALO_H * HALO_W * CIN];
+    // Per-warp 16x16 scratch (padded ld) for accumulator spill during the epilogue.
+    __shared__ __align__(128) float s_scr[NWARPS][16 * SCR_LD];
+
+    const int n   = blockIdx.z;
+    const int oy0 = blockIdx.y * TILE_H;
+    const int ox0 = blockIdx.x * TILE_W;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // ---- Stage halo: consecutive threads take consecutive channels of the same pixel ----
+    const float* xn = x + (size_t)n * CIN * H * W;
+    for (int i = tid; i < HALO_H * HALO_W * CIN; i += NTHREADS) {
+        const int c   = i % CIN;
+        const int pix = i / CIN;
+        const int r   = pix / HALO_W;
+        const int col = pix - r * HALO_W;
+        const int gy  = oy0 + r;
+        const int gx  = ox0 + col;
+        float v = 0.f;
+        if (gy < H && gx < W) v = xn[((size_t)c * H + gy) * W + gx];
+        s_halo[i] = to_tf32(v);
+    }
+    __syncthreads();
+
+    // ---- Implicit GEMM: 8 accumulator fragments per warp ----
+    wmma::fragment<wmma::accumulator, 16, 16, 8, float> acc[2][4];
+#pragma unroll
+    for (int mf = 0; mf < 2; ++mf)
+#pragma unroll
+        for (int nf = 0; nf < 4; ++nf)
+            wmma::fill_fragment(acc[mf][nf], 0.f);
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> a[2];
+    wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major> b[4];
+
+#pragma unroll
+    for (int tap = 0; tap < KS * KS; ++tap) {
+        const int ky = tap / KS;
+        const int kx = tap - ky * KS;
+#pragma unroll
+        for (int c0 = 0; c0 < CIN; c0 += 8) {
+            // A: pixels (M) x 8 channels (K) for this tap; pixel stride = CIN floats.
+#pragma unroll
+            for (int mf = 0; mf < 2; ++mf) {
+                const float* ptr = s_halo + ((warp + ky) * HALO_W + mf * 16 + kx) * CIN + c0;
+                wmma::load_matrix_sync(a[mf], ptr, CIN);
+            }
+            // B: 8 channels (K) x 16 output channels (N); row stride = KOUT floats.
+#pragma unroll
+            for (int nf = 0; nf < 4; ++nf) {
+                const float* ptr = wT + (tap * CIN + c0) * KOUT + nf * 16;
+                wmma::load_matrix_sync(b[nf], ptr, KOUT);
+            }
+#pragma unroll
+            for (int mf = 0; mf < 2; ++mf)
+#pragma unroll
+                for (int nf = 0; nf < 4; ++nf)
+                    wmma::mma_sync(acc[mf][nf], a[mf], b[nf], acc[mf][nf]);
+        }
+    }
+
+    // ---- Epilogue: bias, min over channels, double tanh ----
+    // Lane l handles pixel p = l>>1 and channel half h = l&1 (8 channels per fragment).
+    const int lane_p = lane >> 1;
+    const int lane_h = lane & 1;
+    const int oy = oy0 + warp;
+    float* scr = s_scr[warp];
+    const float INF = __int_as_float(0x7f800000);
+
+#pragma unroll
+    for (int mf = 0; mf < 2; ++mf) {
+        float m = INF;
+#pragma unroll
+        for (int nf = 0; nf < 4; ++nf) {
+            wmma::store_matrix_sync(scr, acc[mf][nf], SCR_LD, wmma::mem_row_major);
+            __syncwarp();
+            const float* br = bias + nf * 16 + lane_h * 8;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                // Bias must be added before the min, since it varies per channel.
+                m = fminf(m, scr[lane_p * SCR_LD + lane_h * 8 + j] + __ldg(br + j));
+            }
+            __syncwarp();
+        }
+        // Combine the two channel halves of each pixel.
+        m = fminf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+        if (lane_h == 0) {
+            const int ox = ox0 + mf * 16 + lane_p;
+            if (oy < OH && ox < OW) {
+                out[((size_t)n * OH + oy) * OW + ox] = tanhf(tanhf(m));
+            }
+        }
+    }
+}
+
+torch::Tensor fused_conv_min_tanh_cuda(torch::Tensor x,
+                                       torch::Tensor weight,
+                                       torch::Tensor bias)
+{
+    TORCH_CHECK(x.is_cuda(), "x must be a CUDA tensor");
+    TORCH_CHECK(weight.is_cuda(), "weight must be a CUDA tensor");
+    TORCH_CHECK(bias.is_cuda(), "bias must be a CUDA tensor");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat32, "x must be float32");
+    TORCH_CHECK(weight.scalar_type() == torch::kFloat32, "weight must be float32");
+    TORCH_CHECK(bias.scalar_type() == torch::kFloat32, "bias must be float32");
+
+    x = x.contiguous();
+    weight = weight.contiguous();
+    bias = bias.contiguous();
+
+    TORCH_CHECK(x.dim() == 4 && x.size(1) == CIN, "x must be [N, 16, H, W]");
+    TORCH_CHECK(weight.size(0) == KOUT && weight.size(1) == CIN &&
+                weight.size(2) == KS && weight.size(3) == KS,
+                "weight must be [64, 16, 3, 3]");
+    TORCH_CHECK(bias.size(0) == KOUT, "bias must be [64]");
+
+    const int N  = x.size(0);
+    const int H  = x.size(2);
+    const int W  = x.size(3);
+    const int OH = H - KS + 1;
+    const int OW = W - KS + 1;
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    // Pack weights into TF32 [144][64] matrix (about 37 KB, negligible cost).
+    auto wT = torch::empty({KTOT, KOUT}, weight.options());
+    const int pack_threads = 256;
+    const int pack_blocks = (KTOT * KOUT + pack_threads - 1) / pack_threads;
+    pack_weights_tf32_kernel<<<pack_blocks, pack_threads, 0, stream>>>(
+        weight.data_ptr<float>(), wT.data_ptr<float>());
+
+    auto out = torch::empty({N, 1, OH, OW}, x.options());
+
+    dim3 grid((OW + TILE_W - 1) / TILE_W, (OH + TILE_H - 1) / TILE_H, N);
+    dim3 block(NTHREADS);
+
+    fused_conv_min_tanh_wmma_kernel<<<grid, block, 0, stream>>>(
+        x.data_ptr<float>(),
+        wT.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        H, W, OH, OW);
+
+    return out;
+}
+"""
+
+fused_cpp_src = (
+    "torch::Tensor fused_conv_min_tanh_cuda(torch::Tensor x, "
+    "torch::Tensor weight, torch::Tensor bias);"
+)
+
+fused_ext = load_inline(
+    name="fused_conv_min_tanh_wmma_ext",
+    cpp_sources=fused_cpp_src,
+    cuda_sources=fused_src,
+    functions=["fused_conv_min_tanh_cuda"],
+    verbose=False,
+    extra_cflags=["-O3"],
+    extra_cuda_cflags=["-O3"],
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Conv2d -> channel-wise min (keepdim) -> tanh -> tanh, fused into one
+    custom CUDA kernel. The conv runs as an implicit GEMM on tensor cores
+    (TF32 inputs, FP32 accumulate). The conv parameters stay in nn.Conv2d so
+    the state dict and initialization are unchanged.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        return fused_ext.fused_conv_min_tanh_cuda(x, self.conv.weight, self.conv.bias)
+
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width).cuda()]
+
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None)

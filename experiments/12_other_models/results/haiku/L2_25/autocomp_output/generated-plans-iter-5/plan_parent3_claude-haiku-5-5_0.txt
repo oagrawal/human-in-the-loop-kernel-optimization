@@ -1,0 +1,46 @@
+## Diagnosis
+
+The profile breaks down as follows:
+
+- **cuDNN fprop (TF32, NHWC):** 6.74 ms, 52%. This is the largest cost, but it is the conv itself and the code already uses the right path, so I'm leaving it alone.
+- **`fused_bias_min_tanh_nhwc_kernel`:** 3.16 ms, 24%. It runs at 69% of DRAM peak, but only 25% occupancy, with 30 registers per thread. Its shared-memory tile limits how many blocks fit on an SM.
+- **Layout copies (`direct_copy` + cuDNN `convertTensor`):** about 3.1 ms combined. These come from the NCHW→NHWC conversion of the input and are a separate issue.
+
+The fused kernel is the target for this phase. The channels-last layout already makes each pixel's C channels contiguous in memory. The kernel therefore doesn't need shared memory to get coalesced access. Staging through shared memory costs occupancy, adds a `__syncthreads`, and pads the tile. The kernel's 25% occupancy is the sign of that cost.
+
+## Plan: Maximize occupancy (optimization 5)
+
+1. **Remove the shared-memory tile.** In NHWC, pixel `pix = n*HW + p` occupies `y[pix*C .. pix*C + C-1]`. Each thread can read its own pixel directly. Adjacent threads read addresses C floats apart, and each thread consumes complete 128-byte lines across its unrolled loop, so the L1/L2 traffic stays efficient without staging.
+
+2. **Use one thread per pixel with a 1-D grid.** Launch `ceil(N*HW / 256)` blocks of 256 threads. Add `__launch_bounds__(256, 8)` so the compiler keeps registers at or below 32. That allows 8 blocks (2048 threads, 100% theoretical occupancy) per A100 SM.
+
+3. **Load bias through the read-only cache.** Each `bias[c]` is uniform across the warp, so `__ldg` broadcasts it. The loop stays as `fminf` over C with an unroll pragma for ILP. The `tanh2` epilogue is unchanged.
+
+4. **Update the host wrapper.** Drop the shared-memory size computation, the `pix` halving loop, and the `smem` launch argument. Keep the existing checks, the channels-last requirement, and the output allocation. The conv call and cuDNN settings stay the same.
+
+Sketch of the new kernel:
+
+```cuda
+__global__ void __launch_bounds__(256, 8)
+fused_bias_min_tanh_nhwc_kernel(const float* __restrict__ y,
+                                const float* __restrict__ bias,
+                                float* __restrict__ out,
+                                int C, int total_pix) {
+    const int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= total_pix) return;
+    const float* row = y + (size_t)pix * C;   // NHWC: this pixel's channels are contiguous
+    float m = INFINITY;
+    #pragma unroll 8
+    for (int c = 0; c < C; ++c)
+        m = fminf(m, __ldg(row + c) + __ldg(bias + c));
+    out[pix] = tanh2(m);                      // out is [N,1,H,W], so index == pix
+}
+```
+
+Host side: `total_pix = N*HW`, `grid = (total_pix + 255) / 256`, `block = 256`, no dynamic shared memory.
+
+**Expected effect:** The kernel is already close to DRAM-bound (69%). Doubling resident warps should let it hide more load latency and push DRAM utilization toward about 85%. That should cut the kernel from about 3.2 ms to about 2.5 ms. The cuDNN conv and the layout copies are unchanged, so the rest of the timeline should stay the same.
+
+**Check:** Profile with Nsight Compute. If L1 hit rate drops sharply and DRAM throughput does not improve, the per-thread strided access is causing L1 thrashing, and the next step would be a warp-per-pixel-group variant.
+
+Prediction: fused_bias_min_tanh_nhwc_kernel: 3.16 ms -> 2.5 ms; total 13.03 ms -> 12.4 ms; because the kernel is limited by shared-memory-bound occupancy (25%) rather than by DRAM bandwidth, so removing the tile raises resident warps and memory-level parallelism.

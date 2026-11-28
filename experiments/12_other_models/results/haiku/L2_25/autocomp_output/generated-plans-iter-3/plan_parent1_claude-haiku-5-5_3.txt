@@ -1,0 +1,37 @@
+## Diagnosis
+
+The 14.12 ms `implicit_convolve_sgemm` kernel is 90% of GPU time. It runs on the FP32 CUDA-core pipe: tensor pipe 1%, SM 80%, occupancy 37%. The convolution is 152.2 GFLOP. At the FP32 peak of 18 TFLOP/s, that is at least 8.5 ms even with perfect efficiency, so the current kernel is far from the hardware limit. The tensor cores (TF32 at 129 TFLOP/s) are unused. The epilogue kernel (1.61 ms, DRAM-bound) is secondary and is not addressed in this phase.
+
+The convolution has a GEMM shape of M = 128·254·254 ≈ 8.26M pixels, N = 64 output channels, K = 16·9 = 144. This is a skinny, tap-structured implicit GEMM that maps well onto `wmma` TF32 fragments.
+
+## Selected optimization
+
+**Convert an operation to optimized CUDA C++ code (optimization 1).** Replace `F.conv2d` with a hand-written CUDA implicit-GEMM convolution that uses TF32 tensor cores (`nvcuda::wmma`). The existing `fused_bias_min_tanh_kernel` and its interface stay unchanged.
+
+## Plan
+
+1. **Weight layout (host, in `forward`).** Permute `self.conv.weight` from `[Cout, Cin, 3, 3]` to `[kh, kw, Cin, Cout]` and reshape to `Wt[144][64]` with row index `tap*16 + cin`. Make it contiguous. This is a 36 KB tensor, so the cost is negligible. Keep `self.conv.weight` as the `nn.Parameter` so training and state_dict behavior are unchanged.
+
+2. **Block mapping.** One block handles one output row `oh` of one image `n`, for 64 consecutive output columns `ow0`. Grid = (N·OH, ceil(OW/64)) = (128·254, 4), with 128 threads (4 warps). Each warp owns 16 output pixels and all 64 output channels, which is 4 accumulator fragments `16×16` (32 floats per thread, well under the register limit).
+
+3. **Shared memory.**
+   - Weight tile `Wt[144][64]` as floats, about 36 KB. Load it once per block with coalesced reads.
+   - Input halo tile `in_s[16][3][66]` for rows `oh..oh+2` and columns `ow0..ow0+65`, about 12.7 KB. Out-of-range columns (`>= W`) are zero-filled.
+   - Total is about 50 KB, so use dynamic shared memory and opt in with `cudaFuncSetAttribute(..., cudaFuncAttributeMaxDynamicSharedMemorySize, ...)`.
+   - Convert values to TF32 with `wmma::__float_to_tf32` when staging.
+
+4. **Main loop.** K = 144 splits into 18 steps of K=8: for each tap `(kh, kw)` there are two steps, covering `cin 0–7` and `cin 8–15`. For each step:
+   - Each warp gathers its A fragment (16 pixels × 8 channels) from `in_s` into a small per-warp, 32-byte-aligned staging buffer. The gather is needed because the `kw` shift breaks the alignment that `load_matrix_sync` requires.
+   - Load the B fragments from `Wt` (row-major, ldm = 64, 16-float offsets are aligned).
+   - Issue 4 `mma_sync` operations, one per 16-channel output fragment, into the float accumulators.
+   - Total: 72 MMA operations per warp.
+
+5. **Epilogue and store.** Use `wmma::store_matrix_sync` to write the accumulators into a per-block shared tile laid out as `[64 cout][64 pixels]` (padded). Then copy it to the NCHW output `y[N, 64, 254, 254]` with coalesced writes. Mask the last column tile where `ow >= 254`. Keep `y` materialized so the existing epilogue kernel works as before.
+
+6. **Launch and interface.** Launch on `at::cuda::getCurrentCUDAStream()`. Add `TORCH_CHECK`s for float32, contiguity, and 4D shape. Keep `fused_min_tanh_cuda` and its `load_inline` setup as they are. Only the convolution call in `forward` changes: `y = conv_tf32_cuda(x, Wt)`, then `fused_min_tanh_cuda(y, self.conv.bias)`.
+
+7. **Validation.** Compare against `F.conv2d` in FP32 with a tolerance of about 1e-2 on the final `tanh(tanh(min))` output. TF32 rounding (about 5e-4 relative per product) over 144 terms is well inside that after the bounded tanh outputs.
+
+Out of scope for this phase: fusing the epilogue into the convolution, cp.async pipelining, and FP16 paths.
+
+Prediction: implicit_convolve_sgemm (cuDNN FP32 conv): 14.12 ms -> ~4.0 ms; total 15.73 ms -> ~5.6 ms; because the convolution runs on the FP32 CUDA-core pipe at 1% tensor utilization, and TF32 wmma tensor cores remove that bottleneck.

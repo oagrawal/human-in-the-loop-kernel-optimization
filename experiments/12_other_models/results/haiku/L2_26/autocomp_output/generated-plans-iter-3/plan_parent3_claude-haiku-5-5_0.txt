@@ -1,0 +1,36 @@
+## Plan: Switch the conv output and epilogue to channels_last_3d (NDHWC)
+
+**Optimization applied: #21, change tensor memory layout to channels_last_3d.**
+
+### Bottleneck
+
+The profile shows that about 1.65 ms (29%) of the 5.69 ms is spent on layout conversions, not math or useful memory traffic:
+- `nhwcToNchwKernel` (1.54 ms) converts cuDNN's NHWC output of the transposed convolution back to the NCDHW layout that PyTorch uses by default.
+- `nchwToNhwcKernel` (0.11 ms) converts the input going into the dgrad kernel.
+
+cuDNN's dgrad kernel is already an NHWC implicit-GEMM (`nhwckrsc_nhwc`). Each conversion reads and writes about 1 GB of activations. Removing them leaves the epilogue and the dgrad kernel as the only real work.
+
+### Changes
+
+1. **Inputs and conv:** in `forward`, convert the input to channels_last_3d before the transposed convolution:
+   `x = self.conv_transpose(x.contiguous(memory_format=torch.channels_last_3d))`.
+   The conv output is then NDHWC, so cuDNN writes it directly with no `nhwcToNchw` pass. The input conversion is small (about 134 MB) and is the only layout change left on that side.
+
+2. **Output allocation:** in the C++ wrapper, allocate `out` with `conv.options().memory_format(at::MemoryFormat::ChannelsLast3d)`. Check `conv.is_contiguous(at::MemoryFormat::ChannelsLast3d)` with `TORCH_CHECK`. The returned tensor has the same logical NCDHW shape and values, so it is semantically equivalent.
+
+3. **Epilogue indexing for NDHWC:** the conv and output are now indexed as `[n][s][c]`, where `s = d*H*W + h*W + w` and `c` is the fastest-varying index. The bias index becomes `ch = i % C` with no division, and both conv reads and output writes stay coalesced.
+
+4. **Add tensor stays NCDHW:** do not convert `add_input` to channels_last_3d. That copy would cost about 2 GB of traffic (about 1.7 ms), which would cancel the gain. Instead, the kernel loads `add` through a shared-memory tile transpose. Each block takes a tile of 32 spatial positions by 64 channels for one `n`:
+   - Read `add` along `s` (contiguous in NCDHW) into `smem[c][s]`, padded by one column to avoid bank conflicts.
+   - Read `conv` along `c` (contiguous in NDHWC) and fetch `add` from `smem[c][s]`.
+   - Compute the fused epilogue and write `out` along `c`.
+
+   Each tensor is still read or written once and every global access is coalesced. Add a `TORCH_CHECK` that `S % 32 == 0` and `C == 64`, or handle the tails explicitly.
+
+5. **Unchanged:** the `ModelNew` interface, the bias folding, the float32 checks, and the fused math `t * hardswish(t)` stay the same.
+
+### Expected effect
+
+The epilogue still moves the same bytes at about 88% of DRAM peak, so it stays near 2.35 ms. The dgrad kernel may run slightly differently with NDHWC activations, roughly 1.6 to 1.7 ms. The 1.54 ms NCHW conversion and most of the 0.11 ms conversion disappear.
+
+Prediction: nhwcToNchwKernel (NCHW conversion after conv_transpose): 1.54 ms -> 0 ms; total 5.69 ms -> ~4.1 ms; because the conv output is NCDHW while cuDNN computes in NHWC, forcing a full 1 GB read and write transpose that the channels_last_3d layout eliminates.

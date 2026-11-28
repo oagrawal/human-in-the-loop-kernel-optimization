@@ -1,0 +1,48 @@
+## Plan: Convert the convolution to a fused Tensor Core implicit GEMM (optimization 7)
+
+### What the profile says
+
+- **The conv output is a 2.1 GB fp32 intermediate.** The cuDNN conv writes `[128, 64, 254, 254]` (about 2.1 GB), and `min_bias_tanh2_nhwc_kernel` reads all of it back (1.61 ms at 87% of DRAM peak) to produce a single channel. Almost all of that traffic is wasted: the output is 33 MB.
+- **Layout conversions add about 1.9 ms.** `x.contiguous(channels_last)` on the NCHW input is the `direct_copy` kernel (0.99 ms), and cuDNN's `convertTensor_kernel` adds another 0.88 ms. Both exist only to feed cuDNN's NHWC TF32 kernel.
+- **The conv kernel is inefficient.** The cutlass TF32 kernels run at about 59% tensor-pipe utilization with 12% occupancy and 244 registers per thread, so cuDNN is not reaching TF32 peak here.
+
+### Why this optimization
+
+The convolution is an implicit GEMM with M = 128·254·254 ≈ 8.26M pixels, N = 64 output channels, and K = 16·3·3 = 144. Because N = 64 fits in one tile, the channel-wise min, bias add, and double tanh can run as a register/shared-memory epilogue. That removes the 2.1 GB round trip and both layout copies. The input is read directly in NCHW, so no layout conversion is needed.
+
+### Concrete changes
+
+1. **Kernel structure (one `__global__` in `load_inline`).**
+   - Block = 128 threads (4 warps), tile = BM = 64 consecutive flattened output pixels `p` in `[N·Ho·Wo]`. Each pixel decodes to `(n, oh, ow)`, and out-of-range pixels are masked.
+   - Pixels are contiguous along `ow`, so loads of `x[n, ci, oh+kh, ow+kw]` for a fixed `(ci, kh, kw)` are coalesced.
+
+2. **Stage operands in shared memory as TF32.**
+   - `sA[64][148]`: the full im2col tile. Row `p` holds `x` values for `k = ci*9 + kh*3 + kw`, padded to 148 for `wmma` alignment.
+   - `sB[144][68]`: the weights, transposed from `[Co][Ci·9]` to `[K][Co]` on the host with `.t().contiguous()`, and stored with `wmma::__float_to_tf32`.
+   - Total shared memory is about 73 KB, which fits on A100.
+   - Each thread gathers its share of `sA` with a loop over `k` and writes it once. This is the only read of `x` from DRAM apart from L2/L1 reuse across the 9 taps.
+
+3. **Tensor Core compute.**
+   - Use `nvcuda::wmma` with `precision::tf32`, fragments `m16n16k8`, and float accumulators.
+   - Each warp owns 16 pixels × 64 channels, so it issues 4 accumulator fragments.
+   - The K loop runs 144/8 = 18 steps. Each step loads one A fragment and four B fragments, then issues four `mma_sync` calls.
+   - Store accumulators to `sC[64][68]`, then `__syncthreads()`.
+
+4. **Fused epilogue.**
+   - Two threads per pixel each take 32 channels of `sC + bias`, combine partial minima with `__shfl_xor_sync`, and apply `tanhf(tanhf(m))`.
+   - Write `out[n, 0, oh, ow]` as fp32. The output is only 33 MB.
+
+5. **Python side (`ModelNew`).**
+   - Keep `nn.Conv2d` only as a parameter container, or hold `weight` and `bias` as `nn.Parameter`s.
+   - Remove `x.contiguous(channels_last)`, the `permute(...).contiguous()`, the `channels_last` weight conversion, and the `cudnn.benchmark` / `allow_tf32` settings, since they no longer affect the path.
+   - `forward` calls the single fused kernel with the NCHW input, the transposed weight, and the bias.
+
+6. **Validation.**
+   - Check against `F.conv2d(x, w, b)` followed by the min/tanh reference, with tolerance around 1e-2 to allow for TF32 rounding.
+   - Launch with `grid = ceil(N·Ho·Wo / 64)` ≈ 129k blocks.
+
+### Expected effect
+
+The fused kernel should be bounded by TF32 compute (about 1.2 ms at the 129 TF/s peak, realistically about 2.5 ms for a hand-written WMMA kernel) rather than by the 2.1 GB intermediate. The 0.99 ms and 0.88 ms layout copies disappear completely.
+
+Prediction: conv (cutlass TF32 3.85 ms) + min_bias_tanh2_nhwc (1.61 ms) = 5.46 ms -> fused TF32 implicit-GEMM kernel 2.6 ms; total 7.33 ms -> 2.8 ms; because the 2.1 GB fp32 conv intermediate round trip and the NCHW→channels_last copies (0.99 + 0.88 ms) are eliminated by fusing the channel-min into the Tensor Core GEMM epilogue.

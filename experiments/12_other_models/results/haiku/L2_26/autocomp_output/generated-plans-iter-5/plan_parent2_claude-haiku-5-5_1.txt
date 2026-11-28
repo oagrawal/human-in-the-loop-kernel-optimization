@@ -1,0 +1,21 @@
+## Plan: Reduce global-memory passes by fusing the transposed convolution with its epilogue (optimization 16)
+
+**Bottleneck.** The profile shows two kernels that together take about 5.45 ms of the 5.87 ms total: the cuDNN dgrad (2.85 ms) and `nhwc_to_nchw_epi_kernel` (2.60 ms). The epilogue already runs at 86% of DRAM peak, so it is bandwidth-bound and cannot get faster on its own. The excess traffic comes from the 1 GB conv intermediate. dgrad writes it in NDHWC, and the epilogue reads it back. The 2215 MB minimum counts only x, `add`, and `out`, so that round trip is pure overhead. Eliminating it means the conv result must never reach DRAM.
+
+**Change.** Replace `F.conv_transpose3d` plus `fused_nhwc_epi_cuda` with one custom kernel, `fused_convT_epi`, that computes the transposed convolution and applies `t = acc + bias[c] + add; out = t*t*clamp(t+3,0,6)/6` in registers before writing `out`.
+
+1. **Parity decomposition.** For stride 2, kernel 3, padding 1, each output coordinate `o` in one dimension uses one tap if `o` is even (`i = o/2`, `k = 1`) and two taps if `o` is odd (`k = 0` with `i = (o+1)/2` and `k = 2` with `i = (o-1)/2`). Split the output into 8 parity classes. Each class is a dense GEMM over its own tap set, which removes multiplications by zero. Out-of-range `i` values are masked to zero.
+
+2. **Weight prepack.** Repack `conv_transpose.weight` (Cin, Cout, 3, 3, 3) into `[tap][Cin][Cout]` once per forward. This is about 221 KB, so the cost is negligible.
+
+3. **Tensor-core tile.** Use one block per (parity class, 64-spatial-position tile) with all 64 output channels. Use WMMA TF32 fragments (m16n16k8) with fp32 accumulation, matching the TF32 precision cuDNN already uses. Stage the x tile in shared memory as `[ci][m]`. This load is coalesced because spatial is contiguous in NCDHW, so x can be read directly without the `.contiguous(channels_last_3d)` copy. Stage the weight tile as `[ci][co]`. Loop over the class's taps and over Cin in chunks of 8.
+
+4. **Epilogue through shared memory.** Store the accumulator fragments into a padded smem tile `[co][m]`, then reuse the existing store phase: each thread reads `add` and writes `out` in NCDHW with spatial as the fast index. Scatter each position to `o = 2q + p` per dimension. This keeps every global access coalesced and keeps the 33-column padding that avoids bank conflicts.
+
+5. **Host side.** Call only the new kernel from `ModelNew.forward` through `load_inline`, with `torch::empty` for the output. Remove the `conv_transpose3d` call, the channels-last conversions, and the old epilogue.
+
+**Expected traffic.** `add` read (1.07 GB) plus `out` write (1.07 GB) plus x, which stays mostly in L2 at about 67 MB, is roughly 2.2 GB. At 1381 GB/s that is about 1.6 ms at peak. The 58 GFLOP of TF32 work needs about 0.45 ms at peak and overlaps with memory traffic. A realistic kernel time is about 2.0 ms.
+
+**Correctness.** The math is the same as the current path (transposed conv plus bias plus add plus hardswish-style product). Check against the original module with `torch.allclose` at a tolerance appropriate for TF32.
+
+Prediction: nhwc dgrad + nhwc_to_nchw_epi_kernel (fused into one kernel): 5.45 ms -> 2.0 ms; total 5.87 ms -> 2.1 ms; because the 1 GB conv intermediate is written and re-read through DRAM and the separate layout-conversion passes are removed.

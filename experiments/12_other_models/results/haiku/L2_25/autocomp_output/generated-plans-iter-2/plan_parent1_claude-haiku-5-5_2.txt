@@ -1,0 +1,57 @@
+## Plan: Replace the cuDNN convolution with a fused inline-CUDA TF32 implicit-GEMM kernel
+
+### Diagnosis
+
+- **The convolution is 90% of the runtime.** `aten::cudnn_convolution` takes 14.12 ms of the 15.73 ms GPU time. Nsight shows `implicit_convolve_sgemm` running on the FP32 SIMT path with tensor-pipe utilization at 1%. That is about 10.8 TFLOP/s on a 152 GFLOP problem, against a TF32 tensor-core peak of 129 TFLOP/s.
+- **The conv output makes a round trip through DRAM.** `F.conv2d` writes a `[128, 64, 254, 254]` FP32 tensor (about 2.1 GB), and `fused_bias_min_tanh_kernel` reads it back. That is roughly 3 ms of DRAM traffic that exists only because the channel-min happens after the conv.
+
+The existing epilogue kernel is already fused and is not the bottleneck. The gap is in the convolution.
+
+### Change
+
+Convert `F.conv2d` into an inline CUDA kernel, and fold the bias add, channel-min, and both tanh calls into that same kernel. The current `fused_min_tanh_cuda` kernel is removed, not kept as a fallback.
+
+- `ModelNew` keeps `nn.Conv2d` only to own the weight and bias parameters.
+- `forward` calls one extension function, `conv_min_tanh_cuda(x, weight, bias)`, that returns `[N, 1, H_out, W_out]`.
+- `cpp_sources` contains the declaration, and `cuda_sources` contains the kernel and its host wrapper.
+
+### Kernel design
+
+Treat the convolution as an implicit GEMM with M = N·H_out·W_out pixels, N = 64 output channels, and K = Cin·9 = 144. Because the output channels stay in registers until the min is taken, the 2.1 GB intermediate is never written.
+
+1. **Tiling.** Use 256 threads (8 warps). Each block computes a tile of 4 output rows × 32 output columns, which is 128 pixels. Warp `w` owns the 16 consecutive pixels in row `w/2`, columns `(w%2)*16 … +16`, so each warp has one 16-row M-tile. The grid is 8 × 64 × 128 = 65,536 blocks.
+
+2. **Shared memory** (dynamic, about 83 KB, set with `cudaFuncSetAttribute`):
+   - Weights as B[K=144][N=64] in TF32. Load them from `weight[co][k]` with a transposing index, once per block.
+   - Input halo of 6 rows × 34 cols × 16 channels, stored channel-last. Zero-fill any position outside the input bounds.
+   - Bias, 64 floats.
+   - Per-warp 16×64 FP32 staging buffer for the epilogue (32 KB total).
+
+3. **Main loop.** There are 18 K-steps of size 8. For each step, each warp:
+   - gathers its 16×8 A-tile from the halo, where k maps to `ci = k/9, kh = (k%9)/3, kw = k%3`, and rounds it with `__float_to_tf32`;
+   - loads four B fragments from the weight tile (ldm = 64);
+   - issues four `wmma::mma_sync` operations into four 16×16 FP32 accumulators.
+
+4. **Epilogue.** Store the four accumulators to the warp's staging buffer. Lane `l` handles pixel row `l/2` and channel half `l%2`, which is 32 channels. It computes `m = min_c(stage[row][c] + bias[c])`, combines the two halves with `__shfl_xor_sync(…, 1)`, and writes `tanhf(tanhf(m))` to `out[n][0][oh][ow]`.
+
+5. **Boundary handling.** 254 is not a multiple of 32 or 4. Mask output writes with `ow < W_out` and `oh < H_out`. Halo positions at or beyond 256 are zero-filled, and their outputs are masked anyway.
+
+6. **Host wrapper.** Add `TORCH_CHECK`s for CUDA, float32, contiguity, `Cout == 64`, and `(Cin·9) % 8 == 0`. These hard-wire the kernel to this problem's shapes. Launch on `at::cuda::getCurrentCUDAStream()`.
+
+### Expected impact
+
+- The intermediate write and read (about 3 ms of DRAM traffic at 1.38 TB/s) is removed.
+- The 152 GFLOP of TF32 tensor-core math at 40–50% of peak takes about 2.5–3 ms. The input read (about 0.5 GB) overlaps with compute.
+- Target: about 3 ms, roughly a 5× improvement over the current 17.3 ms.
+
+### Numerical considerations
+
+PyTorch enables TF32 for cuDNN convolutions by default (`torch.backends.cudnn.allow_tf32 = True`), so the TF32 path matches the library's default numerics. The error is on the order of 1e-3 relative, and the double tanh further compresses it. Accumulation stays in FP32.
+
+A pure FP32 SIMT kernel is not a good alternative. Even at 60% of the 18 TFLOP/s FP32 peak, it would take about 14 ms, no better than the current cuDNN path.
+
+### Risks to watch
+
+- Bank conflicts during the A-tile gather from the halo. Padding the channel stride from 16 to 17 may help.
+- Register pressure from the four accumulator fragments plus the A and B fragments.
+- Confirm the dynamic shared-memory request (about 83 KB) and occupancy, which should be two blocks per SM.

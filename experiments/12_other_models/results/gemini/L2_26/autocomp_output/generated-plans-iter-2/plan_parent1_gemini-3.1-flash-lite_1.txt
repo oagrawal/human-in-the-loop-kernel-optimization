@@ -1,0 +1,100 @@
+The original code was experiencing a significant bottleneck due to an `aten::add_` operation (2.21 ms), which was identified as the bias addition from the `nn.ConvTranspose3d` layer. While the original `ModelNew` class included an unused `self.bias` parameter, the actual bias addition was being performed by the `conv_transpose` layer.
+
+The following plan optimizes the code by:
+1. Setting `bias=False` in `nn.ConvTranspose3d` to remove the costly internal `aten::add_` operation.
+2. Initializing a new `self.bias` parameter with the values originally held by `conv_transpose.bias`.
+3. Fusing the addition of this bias directly into the `fuse_add_hardswish_kernel` CUDA kernel. 
+
+This approach eliminates the `aten::add_` operation entirely, resulting in a significant latency reduction, while maintaining semantic equivalence with the original model's architectural design.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# Updated CUDA kernel to include bias addition: output = (conv_out + add_input + bias) * Hardswish(conv_out + add_input + bias)
+cuda_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <cmath>
+
+__global__ void fuse_add_hardswish_kernel(const float* __restrict__ conv_out,
+                                         const float* __restrict__ add_input,
+                                         const float* __restrict__ bias,
+                                         float* __restrict__ output,
+                                         int num_elements,
+                                         int channels,
+                                         int spatial_size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < num_elements) {
+        int c = (idx / spatial_size) % channels;
+        float val = conv_out[idx] + add_input[idx] + bias[c];
+        
+        // Hardswish definition: x * ReLU6(x + 3) / 6
+        // Operation: val * Hardswish(val) = val * val * ReLU6(val + 3) / 6.0
+        float relu6 = fminf(fmaxf(val + 3.0f, 0.0f), 6.0f);
+        output[idx] = val * val * (relu6 / 6.0f);
+    }
+}
+
+void fuse_add_hardswish_cuda(torch::Tensor conv_out, torch::Tensor add_input, torch::Tensor bias, torch::Tensor output) {
+    int num_elements = conv_out.numel();
+    int channels = conv_out.size(1);
+    int spatial_size = num_elements / (conv_out.size(0) * channels);
+    
+    const int threads = 256;
+    const int blocks = (num_elements + threads - 1) / threads;
+    
+    fuse_add_hardswish_kernel<<<blocks, threads>>>(
+        conv_out.data_ptr<float>(),
+        add_input.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        output.data_ptr<float>(),
+        num_elements,
+        channels,
+        spatial_size
+    );
+}
+"""
+
+cpp_source = "void fuse_add_hardswish_cuda(torch::Tensor conv_out, torch::Tensor add_input, torch::Tensor bias, torch::Tensor output);"
+
+# JIT compile the CUDA code
+fuse_module = load_inline(
+    name='fuse_ops',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    functions=['fuse_add_hardswish_cuda'],
+    with_cuda=True,
+    extra_cuda_cflags=['-O3']
+)
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        
+        # Disable bias in ConvTranspose3d to avoid the separate aten::add_ operation.
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels, out_channels, kernel_size, 
+            stride=stride, padding=padding, output_padding=output_padding,
+            bias=True # Initially True to generate the bias values
+        )
+        
+        # Extract the bias and set the conv bias to None to prevent aten::add_
+        self.bias = nn.Parameter(self.conv_transpose.bias.detach().clone())
+        self.conv_transpose.bias = None 
+
+    def forward(self, x, add_input):
+        x = self.conv_transpose(x)
+        
+        x = x.contiguous()
+        add_input = add_input.contiguous()
+        bias = self.bias.view(-1).contiguous() # Flatten to 1D
+        
+        output = torch.empty_like(x)
+        
+        # Apply fused CUDA kernel (add + bias + hardswish)
+        fuse_module.fuse_add_hardswish_cuda(x, add_input, bias, output)
+        
+        return output
+```

@@ -1,0 +1,25 @@
+## Bottleneck review
+
+- **Epilogue (`nhwc_to_nchw_epi_v4_kernel`, 2.29 ms):** It already uses float4 I/O, a padded shared-memory transpose, and coalesced reads and writes. It runs at 89% of DRAM peak, so it is close to its roofline for the three tensors it must move (conv in, add in, out). Further tuning there yields little.
+- **cuDNN dgrad (2.31 ms):** This is the largest gap, but it is chosen by cuDNN. It is outside the scope of this phase's optimization list.
+- **Input layout copy (`direct_copy`, 0.18 ms):** `x.contiguous(memory_format=torch.channels_last_3d)` is a generic PyTorch elementwise copy. It reads and writes the 67 MB input activation at only 59% of DRAM peak, with 16 registers and no tiling. This is a redundant pass over global memory that can be made more efficient.
+
+## Selected optimization: #1, Minimize global memory accesses (applied to the input layout pass)
+
+Replace the PyTorch layout copy with a custom tiled NCDHW→NDHWC transpose kernel. It uses the same 32×32 shared-memory tiling and float4 access pattern as the existing epilogue, mirrored:
+
+1. **Add a new kernel** `nchw_to_nhwc_tile_kernel` to the existing `cuda_sources` string, and declare it in `cpp_sources` alongside `fused_nhwc_epi_v4_cuda`.
+   - Block is (8, 32) threads, grid is (ceil(S/32), ceil(C/32), N), with C = 32 and S = D·H·W = 4096 for this problem.
+   - **Load phase (NCDHW, spatial-contiguous):** thread (tx, ty) reads a float4 of `x` at channel `c0+ty`, spatial `s0+4*tx..+3`.
+   - Write the four values into `tile[ty][4*tx+k]` where `tile` is `__shared__ float tile[32][33]` (padded to avoid bank conflicts).
+   - `__syncthreads()`.
+   - **Store phase (NDHWC, channel-contiguous):** thread (tx, ty) writes a float4 at spatial `s0+ty`, channels `c0+4*tx..+3`, gathered from `tile[4*tx+k][ty]`.
+   - Mark pointers `__restrict__`, and use `#pragma unroll` on the four-element loops.
+2. **Add a C++ wrapper** `nchw_to_nhwc_cuda(torch::Tensor x)`. It checks that `x` is a 5-D float32 CUDA contiguous tensor, that C % 4 == 0 and S % 4 == 0, and that the pointers are 16-byte aligned. It allocates the output with `torch::empty` in channels-last-3d strides (`at::empty_strided` with NDHWC strides, or `torch::empty(sizes, options.memory_format(at::MemoryFormat::ChannelsLast3d))`), then launches the kernel on `at::cuda::getCurrentCUDAStream()`.
+3. **In `ModelNew.forward`,** replace `x.contiguous(memory_format=torch.channels_last_3d)` with `fused_ext.nchw_to_nhwc_cuda(x)`. Keep the `F.conv_transpose3d` call, the epilogue call, and all other logic unchanged. There is no fallback path.
+
+The epilogue, the cuDNN dgrad choice, and the 0.12 ms `convertTensor` kernel are left unchanged in this phase.
+
+Expected effect: the input layout pass moves the same 134 MB (read plus write) but at roughly 85–90% of DRAM peak instead of 59%, so it should drop from about 0.18 ms to about 0.11 ms. The saving is modest, and the epilogue and dgrad remain the main costs.
+
+Prediction: direct_copy (x NCDHW→NDHWC layout copy): 0.18 ms -> 0.11 ms; total 4.96 ms -> 4.89 ms; because the generic PyTorch copy streams the input activation through DRAM at only 59% of peak, an extra un-tiled round trip that a vectorized shared-memory transpose removes.

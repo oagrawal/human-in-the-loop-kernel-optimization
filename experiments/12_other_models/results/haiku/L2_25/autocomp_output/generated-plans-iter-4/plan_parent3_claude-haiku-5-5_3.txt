@@ -1,0 +1,80 @@
+## Plan: Eliminate the NCHW output transpose by keeping the convolution in channels-last (NHWC) layout (optimization 2, minimize global memory accesses)
+
+### Bottleneck
+
+The profile shows that most of the time is spent on layout conversion, not arithmetic:
+
+- `aten::cudnn_convolution` takes 7.33 ms (83%). Its children are the TF32 implicit-GEMM kernel (3.40 ms), `nhwcToNchwKernel` (3.12 ms), and `nchwToNhwcKernel` (0.82 ms).
+- cuDNN runs the convolution natively in NHWC. Because `x` and `y` are NCHW tensors, it converts the input to NHWC before the GEMM and converts the full output `y` back to NCHW afterward.
+- The 3.12 ms output transpose reads and writes the largest tensor in the pipeline, `[N, Cout, H', W']`, which is about 3x the input. It is pure overhead: the fused kernel only needs the min over channels, and that can read NHWC directly.
+- The fused kernel (1.51 ms) is already at 92% of DRAM peak, so changing its layout does not add bytes. Its cost is set by the size of `y`, which stays the same.
+
+### Changes
+
+**1. Python `forward`: run the convolution on channels-last tensors.**
+
+```python
+def forward(self, x):
+    x_cl = x.contiguous(memory_format=torch.channels_last)
+    w_cl = self.conv.weight.contiguous(memory_format=torch.channels_last)
+    y = F.conv2d(x_cl, w_cl, None)   # cuDNN NHWC kernel; output stays channels_last
+    return _fused_ext.fused_bias_min_tanh_nhwc(y, self.conv.bias.contiguous())
+```
+
+The input conversion (`nchwToNhwc`, 0.82 ms) remains, because the caller supplies NCHW input. The output transpose is removed.
+
+**2. Replace the fused kernel with an NHWC-aware version.**
+
+In NHWC, element `(n, c, p)` is at `y[(n*HW + p)*C + c]`. A thread-per-pixel loop over `c` would be uncoalesced, with a stride of C floats between neighboring threads. Instead, each block stages a contiguous chunk of pixels through shared memory:
+
+```cuda
+// Block: PIX threads, one pixel per thread. Grid: (ceil(HW/PIX), N).
+// Shared tile is padded to C+1 floats per pixel to avoid bank conflicts.
+__global__ void fused_bias_min_tanh_nhwc_kernel(const float* __restrict__ y,
+                                                const float* __restrict__ bias,
+                                                float* __restrict__ out,
+                                                int C, int HW) {
+    extern __shared__ float smem[];
+    float* tile = smem;                       // PIX * (C+1)
+    float* sb   = smem + blockDim.x * (C + 1); // C
+    const int n  = blockIdx.y;
+    const int p0 = blockIdx.x * blockDim.x;
+    const int npix = min((int)blockDim.x, HW - p0);
+    const float* src = y + ((size_t)n * HW + p0) * C;
+
+    // Coalesced load: consecutive i -> consecutive global addresses.
+    for (int i = threadIdx.x; i < npix * C; i += blockDim.x) {
+        int pl = i / C, c = i - pl * C;
+        tile[pl * (C + 1) + c] = src[i];
+    }
+    for (int c = threadIdx.x; c < C; c += blockDim.x) sb[c] = bias[c];
+    __syncthreads();
+
+    int pl = threadIdx.x;
+    if (pl < npix) {
+        float m = INFINITY;
+        #pragma unroll 8
+        for (int c = 0; c < C; ++c)
+            m = fminf(m, tile[pl * (C + 1) + c] + sb[c]);
+        out[(size_t)n * HW + p0 + pl] = tanh2(m);   // coalesced output write
+    }
+}
+```
+
+The launcher checks `y.is_contiguous(at::MemoryFormat::ChannelsLast)`. It sizes dynamic shared memory as `(PIX*(C+1) + C) * 4` bytes, with PIX = 64 or 128 chosen so the tile fits in 48 KB for the model's C. The output stays `[N, 1, H, W]` and is contiguous in both layouts, since its channel dimension is 1.
+
+The math is unchanged: min over channels of `(conv + bias)`, followed by `tanh(tanh(·))`.
+
+### Expected effect
+
+| Component | Before | After |
+|---|---|---|
+| cuDNN conv kernel | 3.40 ms | 3.40 ms |
+| `nhwcToNchw` output transpose | 3.12 ms | 0 ms |
+| `nchwToNhwc` input transpose | 0.82 ms | 0.82 ms |
+| Fused bias/min/tanh kernel | 1.51 ms | ~1.5 ms (same bytes, now coalesced through smem) |
+| Total GPU time | 8.84 ms | ~5.7 ms |
+
+The remaining gap to T_SOL comes mainly from the convolution itself, which is at 6% occupancy and 224 registers/thread. That is for a later phase.
+
+Prediction: aten::cudnn_convolution (conv + output nhwcToNchw): 7.33 ms -> 4.2 ms; total 8.84 ms -> 5.7 ms; because the NCHW output transpose re-reads and re-writes the full conv output through DRAM, which the channels-last layout removes.

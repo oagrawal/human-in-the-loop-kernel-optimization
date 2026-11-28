@@ -1,0 +1,39 @@
+## Diagnosis
+
+The 7.33 ms profile breaks down as follows:
+
+- **cuDNN TF32 conv (3.85 ms, 53%)** runs at about 40 TFLOP/s effective, roughly 30% of the 129 TF32 peak. The kernel uses 244 registers per thread and reaches only 12% occupancy, and its tensor pipe is 59% busy.
+- **`min_bias_tanh2_nhwc_kernel` (1.61 ms, 22%)** re-reads the full 528 MB conv output `y` from DRAM. Its DRAM is 87% busy, so it is bandwidth-bound on an intermediate that exists only to be reduced.
+- **`copy_` (0.99 ms) and cuDNN `convertTensor` (0.88 ms)** come from converting the NCHW input to channels_last and back. Together they add about 1.9 ms of pure layout traffic.
+
+The conv output is written to DRAM and read back, and the conv itself is far from the tensor-core roofline. The largest gap is the conv plus its consumer, which together take 5.46 ms against a compute floor of about 1.2 ms.
+
+## Chosen optimization: #6, Tensor Cores via the WMMA API
+
+Replace the cuDNN conv, the layout copies, and the separate reduction kernel with one custom CUDA kernel. It performs an implicit-GEMM convolution on TF32 `wmma` tensor cores and applies the per-pixel channel min, bias, and double tanh in the epilogue. Only one 4-byte value per pixel is written to DRAM, so the 528 MB `y` tensor is never materialized.
+
+### Kernel design
+
+- **Problem mapping:** each output pixel is a GEMM row. M = pixels, N = 64 output channels, K = 16 × 3 × 3 = 144.
+- **Block tile:** one block handles 64 consecutive output pixels in one output row of one image, for all 64 output channels. Grid = 128 × 254 × 4 = 130,048 blocks of 128 threads (4 warps). Each warp owns a 16-pixel M-tile and four 16-wide N-tiles, so it holds four `float` accumulator fragments.
+- **Input window in shared memory:** load the 3 input rows × 66 columns × 16 channels for the block into smem as `[row][col][ci]` (3,168 floats, about 12.7 KB). Threads map to columns so global reads stay coalesced. Columns ≥ 256 are zero-filled; they only feed masked outputs.
+- **A fragments without im2col:** for tap (ky, kx) and K-step s (channels 8s..8s+7), the A tile is the window region starting at `((ky*66 + kx)*16 + 8s)` with pixel row stride `ldm = 16`. Base offsets are 32-byte aligned, as `load_matrix_sync` requires. Load it as `wmma::fragment<matrix_a, 16,16,8, tf32, row_major>` and apply `wmma::__float_to_tf32` to each element.
+- **B fragments:** pre-pack the weights in `forward` to `wpack[tap][ci][co]` = `W[co][ci][ky][kx]` (36 KB, negligible). Load B tiles directly from this global buffer, which stays L1/L2 resident, as `matrix_b, row_major` with `ldm = 64`.
+- **Main loop:** 9 taps × 2 K-steps = 18 steps, each issuing 4 `mma_sync` calls per warp (72 total). The A fragment is reused across the four N-tiles.
+- **Epilogue:** `store_matrix_sync` the accumulators to a 64×64 smem tile (16 KB). Then each pixel uses two threads, each covering 32 channels, computing `min(acc[c] + bias[c])`. Combine the halves with `__shfl_xor(·,1)`, apply `tanhf(tanhf(·))`, and write `out[n,0,y,px]` for `px < 254`.
+- **Shared memory:** about 29 KB static, which fits without opt-in.
+
+### Changes to the Python side
+
+- Remove `x.contiguous(channels_last)`, the cuDNN `F.conv2d` call, the NHWC permute/copy, and the old `min_bias_tanh2` kernel. Feed the NCHW input directly.
+- Keep `torch.backends.cudnn` settings out of the path, since cuDNN is no longer used.
+- `load_inline` takes the new kernel source in `cuda_sources` and its prototype in `cpp_sources`. Add `TORCH_CHECK`s for float32, contiguity, C_in = 16, C_out = 64, kernel 3, and H, W divisible by nothing (boundary handled by masking).
+- Keep TF32 semantics consistent with the reference, which already uses TF32 on cuDNN, so the numerical tolerance is unchanged. Accumulation stays in FP32.
+
+### Expected outcome and risk
+
+- The fused kernel should run at about 2.2 ms, roughly 69 TFLOP/s effective (about 54% of TF32 peak). That is achievable but not guaranteed with the naive per-warp B loads, so the main risk is B-fragment latency.
+- Removing the conv output round-trip, the NCHW↔NHWC copies, and the cuDNN `convertTensor` step should bring the total to about 2.4 ms.
+- Out of scope for this phase: double buffering of the window, bank-conflict swizzling of the smem stores, and `cp.async` staging.
+
+Prediction: cuDNN TF32 conv + min_bias_tanh2_nhwc_kernel: 5.46 ms -> 2.2 ms; total 7.33 ms -> 2.4 ms; because the conv runs at about 31% of TF32 peak with 12% occupancy and the 528 MB conv output round-trips through DRAM before the min reduction, plus the NCHW↔NHWC layout copies add about 1.9 ms.

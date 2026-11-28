@@ -1,0 +1,35 @@
+## Selected optimization: #14, Simplify operations where possible
+
+### Inefficiency
+
+The profile shows about 1.86 ms (25% of the 7.36 ms forward) spent on layout work that the computation does not need:
+
+- `aten::copy_` (`direct_copy_kernel`, 0.99 ms) comes from `x.contiguous(memory_format=torch.channels_last)`. It transposes the 537 MB NCHW input to NHWC, a full DRAM read and write.
+- `cudnn::convertTensor_kernel` (0.87 ms, DRAM 79%) is a cuDNN-side reformat pass on a large tensor, triggered by the NHWC path.
+
+The round trip exists only because the code was written to make the conv output NHWC so the min kernel could read float4 vectors along C. Running the convolution in its native NCHW layout and making the fused reduction read NCHW directly removes the transpose and the reformat pass. The reduction is still coalesced, because in NCHW consecutive pixels are contiguous for a fixed channel.
+
+### Plan
+
+1. **Remove the layout conversions in `ModelNew.forward`.** Delete the `x.contiguous(channels_last)`, `w.contiguous(channels_last)`, and `y.contiguous(channels_last)` calls. Call `F.conv2d(x, self.conv.weight, None)` on the native NCHW tensors. The output `y` is then NCHW contiguous. Keep `self.conv.bias` as the bias source.
+
+2. **Rewrite the fused kernel to read NCHW.** The kernel stays a custom `__global__` kernel built with `load_inline`. One thread still handles one output pixel `(n, p)`, but the addressing changes:
+   ```cpp
+   int n = idx / HW;
+   int p = idx - n * HW;
+   const float* base = y + (size_t)n * C * HW + p;   // element (n, c, p) at base[c * HW]
+   float m = INFINITY;
+   #pragma unroll 4
+   for (int c = 0; c < C; ++c)
+       m = fminf(m, base[c * HW] + bias[c]);
+   out[idx] = tanhf(tanhf(m));
+   ```
+   Adjacent threads in a warp have adjacent `p`, so each warp load is a contiguous 128 B transaction. The bias is the same for all threads at a given `c`, so it is served by broadcast from cache. The `C % 4` check and the float4 path are no longer needed. Update the TORCH_CHECKs to require NCHW contiguity instead of channels_last.
+
+3. **Keep the output contract.** The output remains `[N, 1, H, W]` contiguous, so the call site and semantics do not change. The numerics are unchanged: the same `y + bias`, `min`, and double `tanh` in fp32.
+
+4. **Verify with the profiler.** Confirm that `copy_` and `convertTensor` disappear. cuDNN may choose a different NCHW TF32 convolution kernel, so check the conv time as well. Keep the change only if the total forward time drops.
+
+This change touches only the data layout and the reduction's indexing. It does not add a fallback path and does not change the convolution algorithm or the fused math.
+
+Prediction: aten copy_ (direct_copy_kernel) layout transpose: 0.99 ms -> 0.00 ms; total 7.36 ms -> 6.4 ms; because the NCHW->NHWC transpose of the 537 MB input and the associated cuDNN convertTensor reformat are full DRAM round trips that the convolution does not need once it runs in its native NCHW layout

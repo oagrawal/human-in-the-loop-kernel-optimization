@@ -1,0 +1,51 @@
+## Diagnosis
+
+The largest gap is not the 570 MB of required DRAM traffic. The code materializes the full convolution output:
+
+- `y` has 128 × 64 × 254 × 254 = 528M float32 values, about **2.1 GB**.
+- The cuDNN conv kernel writes all of it to DRAM (3.4–3.9 ms).
+- `min_bias_tanh2_nhwc_kernel` then reads all of it back from DRAM (1.61 ms, DRAM at 87% of peak). Its useful output is only 33 MB.
+
+The min kernel is already at the DRAM roofline for the data it reads, so tuning its arithmetic won't help. The lever is to stop it from reading the intermediate from DRAM.
+
+The other overheads are the input NCHW→channels_last copy (`copy_`, 0.99 ms) and cuDNN's `convertTensor` (0.88 ms). Both are layout work that the input shape forces, and the `permute(0,2,3,1).contiguous()` is already a no-op, so they are not the main target here.
+
+## Optimization: Merge high-level operations (#11)
+
+Merge the convolution and the fused min/bias/tanh step into a loop over small batch chunks. Each chunk's conv output is consumed by the min kernel while it is still resident in the 40 MB L2 cache, rather than being written out and re-read in full.
+
+**Changes:**
+
+1. **Chunked forward loop in `ModelNew.forward`.** Use a chunk of `CH = 2` samples. The per-chunk conv output is 2 × 64 × 254 × 254 × 4 B ≈ 33 MB, which fits within L2. Keep the conv on channels_last and the `permute(0,2,3,1)` view, which is still contiguous NHWC.
+
+   ```python
+   def forward(self, x):
+       x = x.contiguous(memory_format=torch.channels_last)
+       weight = self.conv.weight.contiguous(memory_format=torch.channels_last)
+       bias = self.conv.bias.contiguous()
+       N, _, H, W = x.shape
+       OH, OW = H - self.kh + 1, W - self.kw + 1
+       out = torch.empty((N, 1, OH, OW), device=x.device, dtype=torch.float32)
+       CH = 2
+       for n0 in range(0, N, CH):
+           n1 = min(n0 + CH, N)
+           y = F.conv2d(x[n0:n1], weight, None)         # channels_last chunk
+           y = y.permute(0, 2, 3, 1).contiguous()       # no-op view, NHWC
+           self.fused.fused_min_bias_tanh2_nhwc_into(y, bias, out[n0:n1])
+       return out
+   ```
+
+   `x[n0:n1]` is a batch slice of a channels_last tensor and stays channels_last. `out[n0:n1]` is contiguous, so the kernel can write into it directly.
+
+2. **Kernel wrapper writes into a caller-provided output.** Add `fused_min_bias_tanh2_nhwc_into(y, bias, out)` in the C++/CUDA source. It takes the existing checks plus `TORCH_CHECK(out.is_contiguous())` and `out.numel() == N*H*W`, then launches the same `min_bias_tanh2_nhwc_kernel` with `npix = N*H*W` of the chunk. The `__global__` kernel itself is unchanged, so the custom-kernel requirement stays satisfied.
+
+3. **Reuse the chunk buffer.** Each iteration allocates a 33 MB `y` through the caching allocator, which typically returns the same block each time. That keeps the addresses stable and the L2 footprint small.
+
+4. **Keep the semantics.** The bias is still folded into the min, the output is still `tanh(tanh(min_c(y+b)))`, and TF32 and `cudnn.benchmark` are unchanged. The cuDNN autotune runs once for the chunk shape.
+
+**Risks and tuning:**
+
+- With `CH = 1`, the conv output is 16.5 MB, which is safer for L2 but gives 128 iterations of Python and launch overhead. That risks becoming CPU-bound against a ~6 ms GPU timeline. `CH = 2` (64 iterations) is the starting point. Try `CH = 4` only if the GPU is not the limit, since 66 MB exceeds L2.
+- The conv still writes 2.1 GB to DRAM in total. The saving comes from removing the min kernel's DRAM reads, not from avoiding the writes. Expect the min kernel to drop well below its DRAM-bound 1.61 ms, not to zero.
+
+Prediction: min_bias_tanh2_nhwc_kernel: 1.61 ms -> 0.75 ms; total 7.33 ms -> 6.4 ms; because the kernel streams the full 2.1 GB conv output from DRAM at 87% of peak, and chunked processing lets most of each 33 MB chunk be served from L2.

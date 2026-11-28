@@ -1,0 +1,51 @@
+## Diagnosis
+
+- **Compute path:** The 152.2 GFLOP of work runs as scalar FP32 FMAs on CUDA cores. The FP32 peak is 18 TFLOP/s, so the FP32 floor is about 8.5 ms. The kernel takes 13.9 ms, roughly 11 TFLOP/s or 61% of that peak. The tensor pipe is at 0%, while TF32 peak is 129 TFLOP/s. Staying on FP32 cores caps the speedup.
+- **Occupancy:** The 16×34×34 float halo is 74 KB of dynamic shared memory. That allows only 2 blocks per SM, which gives 16 of 64 warps (25%). The 2×2-per-thread scalar tiling then leaves too little latency hiding.
+- **Epilogue:** The `tanh(tanh(min))` epilogue is cheap. The bottleneck is the conv arithmetic.
+
+## Chosen optimization
+
+**Convert the conv to inline CUDA C++ that runs on tensor cores.** The current kernel already runs as inline CUDA, but its conv arithmetic is a hand-written scalar loop. I'll replace that loop with an implicit GEMM using WMMA (`m16n16k8`, TF32 inputs, FP32 accumulate), and keep the min and double-tanh fused in the same kernel. Nothing else changes.
+
+## Concrete changes
+
+**1. Reformulate the conv as an implicit GEMM.**
+- Pixels form the M dimension, the 64 output channels form N, and the reduction K = 9 taps × 16 channels = 144.
+- Reorder K as `k = tap*16 + c`, with `tap = ky*3 + kx`. Then each K-step of 8 is 8 consecutive channels for one tap, so an A fragment is a contiguous 8-float run per pixel.
+
+**2. Tiling and block shape.**
+- Block: 256 threads = 8 warps. Each block computes an 8-row × 32-column output tile for one image. Warp `w` owns output row `oy0 + w`.
+- Each warp has 2 M-fragments (16 pixels each, covering 32 columns) and 4 N-fragments (16 channels each). That is 8 FP32 accumulator fragments, about 64 registers.
+- Grid: `(ceil(254/32), ceil(254/8), N)`.
+
+**3. Shared-memory halo in channel-last layout.**
+- Stage the input halo as `s_halo[10][34][16]`, which is 21.8 KB. Use channel-last order so that the 8 channels of one pixel are contiguous.
+- Apply `__float_to_tf32` while staging, and zero-fill out-of-range halo entries.
+- Because the total is under 48 KB, use static `__shared__` and drop the `cudaFuncSetAttribute` call. Expected occupancy is 4 or more blocks per SM, instead of 2.
+
+**4. Load fragments directly from shared memory, with no im2col buffer.**
+- For tap `(ky,kx)` and channel half `c0 ∈ {0, 8}`, the A fragment for M-fragment `mf` is:
+  `ptr = s_halo + ((w + ky)*34 + mf*16 + kx)*16 + c0`, with `ldm = 16`, `row_major`.
+- Pointers are 32-byte aligned because every offset is a multiple of 8 floats, which WMMA requires.
+- Pack the weights into a `[144][64]` row-major TF32 matrix `wT[(tap*16+c)*64 + n] = w[n][c][ky][kx]`. A tiny inline `pack_weights` kernel can run each forward. It moves about 37 KB, so its cost is negligible. Its output is the B fragment, loaded with `ldm = 64`, `row_major`, directly from global memory, where it stays L1/L2-resident.
+
+**5. Main loop order.**
+- Loop over `tap` (9) and `c0` (2) on the outside. For each pair, load 2 A fragments and 4 B fragments, then issue 8 `mma_sync` calls. This gives 18 K-steps in total.
+- Keep all 8 accumulators live across the whole K loop.
+
+**6. Min over channels and epilogue.**
+- For each accumulator fragment, `store_matrix_sync` it into a warp-private 16×16 scratch tile (1 KB per warp), with rows = pixels and columns = channels.
+- Add the bias when reading the scratch: `v = scratch[p*16+j] + bias[nf*16+j]`. The bias must be added before the min, since it varies per channel.
+- Lane `l` takes pixel `p = l>>1` and channel half `h = l&1`. It reduces 8 channels, then `__shfl_xor(…, 1)` combines the two halves. Fold the result into the running per-pixel min `mn[mf]`.
+- After all fragments: lanes with `h == 0` write `tanhf(tanhf(mn[mf]))` to `out[n][0][oy][ox]`, guarded by `oy < OH` and `ox < OW`. Since 254 is not a multiple of 8 or 32, the guards are required.
+
+## Expected outcome
+
+- The FP32-core floor of 8.5 ms is replaced by the TF32 tensor-core path, with a peak of 129 TFLOP/s. Realistic throughput of 40–60 TFLOP/s would bring the kernel to roughly 2.5–4 ms, down from 13.9 ms.
+- Occupancy should rise from 25% to about 50% or more.
+
+## Validation
+
+- Compare against the reference `conv2d → min → tanh → tanh` in FP32, with about `atol=1e-2`. TF32 rounds inputs to a 10-bit mantissa. Over 144 products of values near 0.5, the error is well below that tolerance, but check it on the real data.
+- Confirm that the output shape is `[128, 1, 254, 254]` and that edge tiles are correct.

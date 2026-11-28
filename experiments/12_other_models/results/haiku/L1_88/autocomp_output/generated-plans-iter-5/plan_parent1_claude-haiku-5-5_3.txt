@@ -1,0 +1,46 @@
+## Plan: Capture the GELU launch in a CUDA graph (optimization 19)
+
+**Where the time goes.** The kernel is already at the memory roofline. `gelu_kernel_vec4` reads and writes 537 MB, which at the measured 1381 GB/s is about 0.39 ms, and the profile shows 88% DRAM utilization. Vectorized float4 access is coalesced, the tensor has no scalar tail (8192×8192 is divisible by 4, so `gelu_kernel_tail` never launches), and the output is allocated once. Kernel-side changes therefore have little left to gain. The remaining gap is host-side: wall-clock latency is 0.421 ms against 0.39 ms of GPU time, about 30 µs per call spent on Python dispatch, `load_inline` wrapper entry, the allocator, and kernel-launch setup. CUDA graph replay removes most of that per-call CPU work.
+
+**What to change.** Keep `gelu_cuda_source` and the kernels unchanged. Only `ModelNew.forward` changes, so it captures the existing `gelu_ext.gelu_forward` call once per input and replays it afterward.
+
+1. **Cache the graph per input.** Key on `(x.data_ptr(), x.shape, x.dtype, x.device)`. Store a reference to `x` so its storage cannot be freed and reused under the same pointer.
+2. **Warm up on a side stream.** Run the kernel once on a side stream before capture. This initializes lazy state and keeps capture clean.
+3. **Capture one launch.** Inside `torch.cuda.graph(...)`, call `gelu_ext.gelu_forward(x)`. The graph contains a single `gelu_kernel_vec4` node. The `C10_CUDA_KERNEL_LAUNCH_CHECK` calls are non-synchronizing, so they are legal during capture.
+4. **Replay on each call.** Call `self._graph.replay()` and return the static output tensor.
+
+```python
+class ModelNew(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self._key = None
+        self._graph = None
+        self._static_in = None
+        self._static_out = None
+
+    def forward(self, x):
+        key = (x.data_ptr(), tuple(x.shape), x.dtype, x.device)
+        if key != self._key:
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                gelu_ext.gelu_forward(x)          # warmup
+            torch.cuda.current_stream().wait_stream(s)
+            self._graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self._graph):
+                self._static_out = gelu_ext.gelu_forward(x)
+            self._static_in = x                   # pin storage so data_ptr stays valid
+            self._key = key
+        self._graph.replay()
+        return self._static_out
+```
+
+**Trade-offs and constraints.**
+- Do not copy the input into a static buffer. That would add a 268 MB read and write, roughly 0.39 ms, which cancels the gain. Keying on the input pointer avoids the copy.
+- The returned tensor lives in the graph's memory pool and is overwritten by the next replay with the same key. This matches how CUDA-graph outputs behave elsewhere in PyTorch. If a caller needs to keep results across calls, it must clone them, and that cost belongs to the caller.
+- The first call per input pays for warmup and capture. Benchmark harnesses that warm up before timing will not see this cost.
+- No kernel code changes, and the custom `__global__` kernel still does all the work, so the evaluator rules are satisfied. The output is bit-identical to the original.
+
+**Expected effect.** The kernel's GPU time stays at about 0.38 ms because the memory traffic is unchanged. Wall-clock latency should fall toward the GPU time because the per-call CPU dispatch overhead is replaced by a single graph launch.
+
+Prediction: gelu_kernel_vec4: 0.38 ms -> 0.38 ms; total 0.421 ms -> 0.39 ms; because per-call host launch and Python dispatch overhead (about 30 µs, roughly 7% of the latency) sits outside the memory-bound kernel and is removed by CUDA graph replay.

@@ -1,0 +1,33 @@
+## Plan: tile the batch so the conv-to-min intermediate stays in L2 (optimization 6)
+
+**Bottleneck.** The conv writes the full `y` tensor, shape [128, 64, 254, 254] in NHWC, which is about 2.1 GB, and the min kernel reads all of it back from DRAM. The min kernel runs at 91% of DRAM peak with only 28% L2 hit rate, so it is purely bandwidth-bound on that round trip. The minimum traffic is about 570 MB, and this intermediate accounts for roughly 4x that.
+
+**Change.** Process the batch in small chunks so each chunk's `y` (2 samples × 16.5 MB ≈ 33 MB) is still resident in the 40 MB A100 L2 when the min kernel reads it. The conv's output writes land in L2 and the min kernel hits in L2 instead of DRAM.
+
+**Concrete edits:**
+
+1. **Add a module-level constant** `CHUNK = 2`. Two samples keep the chunk under L2 capacity while limiting the number of Python-side launches to 64. One sample would give 128 iterations, which risks becoming CPU launch-bound.
+
+2. **Change the fused wrapper to write into a caller-provided output view.** Replace `torch::empty` inside `fused_min_bias_tanh2_cuda` with a parameter `out` (shape [chunk, 1, H, W], float32, contiguous). Keep all checks and the kernel body unchanged. This avoids a `torch.cat` at the end.
+
+3. **Rewrite `ModelNew.forward` to loop over batch chunks:**
+```python
+def forward(self, x):
+    x = x.contiguous(memory_format=torch.channels_last)
+    w = self.conv.weight.contiguous(memory_format=torch.channels_last)
+    bias = self.conv.bias.contiguous()
+    N, _, H, W = x.shape
+    Ho, Wo = H - self.conv.kernel_size[0] + 1, W - self.conv.kernel_size[1] + 1
+    out = torch.empty((N, 1, Ho, Wo), device=x.device, dtype=torch.float32)
+    for s in range(0, N, CHUNK):
+        xc = x[s:s + CHUNK]                      # dim-0 slice keeps NHWC contiguity
+        yc = F.conv2d(xc, w, None).contiguous(memory_format=torch.channels_last)
+        self.fused.fused_min_bias_tanh2_cuda(yc, bias, out[s:s + CHUNK])
+    return out
+```
+
+**What stays the same.** The input NHWC conversion, the bias-free conv with TF32 and cuDNN benchmark, the min+bias+tanh² kernel and its warp-shuffle reduction, and the 16-lane-per-pixel mapping are all unchanged. The custom kernel is still called on every chunk, so rule 5 is satisfied. Numerics are identical because each output pixel is computed by the same operations.
+
+**Expected side effects.** cuDNN autotunes once for the chunk shape during warmup. The conv per-call work halves, so cuDNN may pick a slightly different algorithm; this is a risk to verify with the profiler. The input copy (`copy_`) and the cuDNN `convertTensor` kernel are not addressed by this phase.
+
+Prediction: min_bias_tanh2_coalesced_kernel: 1.53 ms -> 0.75 ms; total 6.80 ms -> 6.0 ms; because the 2.1 GB y intermediate currently round-trips DRAM (the kernel is at 91% of DRAM peak with only 28% L2 hits), and chunked processing lets the min kernel read y from L2.

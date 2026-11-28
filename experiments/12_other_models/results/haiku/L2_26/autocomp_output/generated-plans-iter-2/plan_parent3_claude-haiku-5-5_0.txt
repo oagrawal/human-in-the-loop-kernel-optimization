@@ -1,0 +1,41 @@
+## Plan: fuse the bias add into the existing custom CUDA kernel
+
+**Optimization applied:** Convert a PyTorch operation to inline CUDA C++ code. The `aten::add_` that cuDNN's bias handling produces is moved into `fused_add_hardswish_mul_kernel`.
+
+### Inefficiency
+
+`nn.ConvTranspose3d` defaults to `bias=True`. `F.conv_transpose3d` then adds the per-channel bias as a separate PyTorch elementwise op (`aten::add_`, `elementwise_kernel<..., CUDAFunctor_add>`). That op takes 2.19 ms (24% of GPU time). It reads and writes the full 268M-element (1.07 GB) activation tensor once more, even though the next kernel already reads and writes that same tensor. The bias add is therefore a redundant full memory pass.
+
+The fused kernel is already at 89% of DRAM peak, so it cannot get much faster. The cheapest gain is to remove the extra pass by folding the bias into it.
+
+### Changes
+
+1. **Remove the cuDNN bias.** Construct `self.conv_transpose` with `bias=False`. Add `self.conv_bias = nn.Parameter(torch.empty(out_channels))` and initialize it like PyTorch's default: `bound = 1/sqrt(out_channels*kD*kH*kW)`, then `nn.init.uniform_(self.conv_bias, -bound, bound)`. This keeps the model's semantics, since the conv bias still exists and is still learned. The unused `self.bias` parameter can stay as-is.
+
+2. **Extend the kernel to take the bias.** Change the signature to:
+   ```cpp
+   __global__ void fused_bias_add_hardswish_mul_kernel(
+       const float* conv, const float* add, const float* bias, float* out,
+       int64_t n, uint32_t spatial, uint32_t C, bool vec);
+   ```
+   Here `spatial = D*H*W` of the output and `C = out_channels`. For each element index `i`, the channel is `ch = (i / spatial) % C`. Use 32-bit unsigned math, since `n < 2^31` here, to keep the division cheap.
+   - Compute `y = conv + bias[ch] + add`, then `out = y * hardswish(y)` exactly as before, in FP32.
+   - Vector path (float4): each float4 covers 4 consecutive elements. Compute the channel from the base index `i*4`. This is valid only when `spatial % 4 == 0`, so the host must include that condition in `vec`. Here spatial = 32768, so the vector path stays on. The scalar tail uses the per-element channel.
+
+3. **Host wrapper.** Rename it `fused_bias_add_hardswish_mul(conv, bias, addend)`. Add checks that `bias` is CUDA, float32, contiguous, and has `numel == C`. Compute `C = conv.size(1)` and `spatial = conv.size(2)*conv.size(3)*conv.size(4)`. Set `vec = aligned(conv, addend, out) && spatial % 4 == 0`. Launch with the same grid and block configuration as before. Update `fused_cpp_source` to match the new signature.
+
+4. **Forward pass.**
+   ```python
+   x = self.conv_transpose(x)  # bias=False, cuDNN does only the transposed conv
+   return self.fused.fused_bias_add_hardswish_mul(x, self.conv_bias, add_input)
+   ```
+
+### Expected effect
+
+- The `aten::add_` kernel (2.19 ms) disappears. Its work is folded into the fused kernel, which adds only a 64-float bias read that stays in cache.
+- The fused kernel's DRAM traffic is unchanged, since the bias adds no meaningful memory traffic. Its time stays around 2.3 ms.
+- Estimated GPU time falls from about 9.18 ms to about 7.0 ms. The remaining gap comes from the cuDNN transposed conv (2.96 ms) and its NHWC↔NCHW conversions (1.54 ms + 0.13 ms), which are outside this single optimization.
+
+### Scope
+
+Only the bias add is moved into the custom kernel. The conv implementation, the layout conversions, and the hardswish math are unchanged.

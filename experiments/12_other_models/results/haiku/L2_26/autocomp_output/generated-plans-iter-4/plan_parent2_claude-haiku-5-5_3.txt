@@ -1,0 +1,32 @@
+## Plan: Chunk the batch so the conv output stays L2-resident for the epilogue (optimization 17)
+
+**Bottleneck.** The profile shows two full-size global-memory passes that the epilogue cannot avoid:
+
+- `epi_ndhwc_tile_kernel` takes 2.39 ms at 87% DRAM utilization, so it is already bandwidth-bound.
+- Its traffic is about 3.2 GB: it reads the conv output (1.07 GB), reads `add` (1.07 GB), and writes `out` (1.07 GB).
+
+The conv output is the avoidable part. The dgrad kernel writes it to DRAM in full, and the epilogue then reads it back from DRAM in full. That round trip is the extra pass over global memory. Writing a fused conv-plus-epilogue kernel would remove it, but a custom transposed-conv kernel is out of scope for this phase. Instead, I will restructure the computation as a streaming pass over batch chunks.
+
+**Change.** Split the batch into chunks of `CHUNK = 2` samples. For each chunk:
+
+1. Run `conv_transpose3d` on a view of the NDHWC input, `x_cl.narrow(0, i0, nb)`. Narrowing along the batch dimension keeps the view contiguous in NDHWC, so cuDNN does not insert a copy.
+2. Run the epilogue on that chunk's conv output, the matching `add` slice, and the bias, writing into the matching slice of a single preallocated `out` tensor.
+
+With 2 samples the conv chunk is about 16.8 MB. The epilogue reads it right after cuDNN writes it, so most of those reads should hit the A100's 40 MB L2 instead of DRAM. This cuts the epilogue's DRAM reads from about 2.14 GB to about 1.07 GB for `add`, plus the output write.
+
+Concrete edits:
+
+- **C++ wrapper.** Change `fused_bias_add_hardswish_mul_cl` to take a preallocated `out` tensor and write into it, instead of allocating `out` internally. Keep the same TORCH_CHECKs, applied to the chunk tensors.
+- **Kernel.** Leave `epi_ndhwc_tile_kernel` unchanged. Chunk-local pointers from `narrow` already carry the storage offset, and `blockIdx.y` indexes samples within the chunk.
+- **`ModelNew.forward`.**
+  - Convert `x` to channels_last_3d once, and allocate `out = torch.empty(N, C, D', H', W', memory_format=channels_last_3d)` once.
+  - Loop over `i0` in steps of `CHUNK`. Each iteration runs the transposed conv on `x_cl.narrow(0, i0, nb)`, then calls the epilogue on the conv chunk, `add.narrow(0, i0, nb)`, the bias, and `out.narrow(0, i0, nb)`.
+  - Keep the same bias and weight handling, so the result is semantically identical.
+
+**Expected effect and risks.**
+
+- The total number of DRAM passes drops from about 5 to about 4 (conv write, `add` read, `out` write, plus the x copy). The conv output still reaches DRAM on eviction because L2 is write-back, so the saving is on the read side.
+- If `CHUNK` is too small, per-call cuDNN and launch overhead could dominate. Two samples gives 64 iterations, or 128 launches total, which should stay GPU-bound. I will sweep `CHUNK` in {1, 2, 4} and keep the best. Chunks of 4 or more make the conv output exceed L2 and lose the benefit.
+- The caching allocator should reuse the same conv-chunk buffer each iteration, which keeps its lines warm in L2.
+
+**Prediction:** epi_ndhwc_tile_kernel: 2.39 ms -> ~1.6 ms; total 5.36 ms -> ~4.5 ms; because the epilogue re-reads the full 1.07 GB conv output from DRAM after cuDNN has written it, and chunking lets that read hit L2 instead.

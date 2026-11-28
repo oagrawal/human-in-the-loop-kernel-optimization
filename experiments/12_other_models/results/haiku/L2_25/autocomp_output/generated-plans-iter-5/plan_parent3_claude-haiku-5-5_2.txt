@@ -1,0 +1,52 @@
+## Plan: Reduced-precision Tensor Core convolution (optimization 8)
+
+### Bottleneck
+
+- **cuDNN convolution (~7.6 ms, 58%)** runs as a TF32 CUTLASS fprop kernel. Its tensor pipe is only 26% busy and occupancy is 12%, so it is far from the 129 TFLOP/s TF32 peak.
+- **The fused reduction (3.16 ms, 24%)** is DRAM-bound at 69% of peak. It reads the full FP32 conv output `y`, so its traffic is set by how many bytes `y` occupies.
+
+Both costs scale with the datatype width. The FP16 tensor-core path has twice the dense throughput of TF32 (256 vs 129 TFLOP/s) and half the bytes per element.
+
+### Why FP16 is numerically safe here
+
+TF32 and FP16 both keep a 10-bit mantissa. Rounding the convolution inputs to FP16 therefore adds no error beyond what TF32 already introduces. The only new rounding is the FP16 storage of `y` (about 5e-4 relative), which is then converted to FP32 for the bias add, min, and tanh(tanh). Because tanh(tanh(·)) is bounded, the output error stays around 1e-3. FP16's range (65504) is ample for conv outputs of this scale. The FP32 accumulation inside cuDNN is unchanged.
+
+### Concrete changes
+
+**1. Python `forward`: convert dtype and layout in the same copy**
+
+```python
+def forward(self, x):
+    x_h = x.to(dtype=torch.float16, memory_format=torch.channels_last)
+    w_h = self.conv.weight.to(dtype=torch.float16, memory_format=torch.channels_last)
+    y = F.conv2d(x_h, w_h, None)   # FP16 NHWC tensor-core conv, output channels_last
+    return _fused_ext.fused_bias_min_tanh_nhwc(y, self.conv.bias.contiguous())
+```
+
+The existing layout copy of `x` becomes a single pass that also writes FP16, so it moves about half the bytes it does now. The redundant `y.contiguous(...)` call is removed because cuDNN already returns channels_last. The `cudnn.allow_tf32` line has no effect on an FP16 conv and can be dropped.
+
+**2. CUDA kernel: read FP16, compute in FP32**
+
+- Change the input pointer to `const __half* __restrict__ y`. Keep `bias` and `out` as FP32.
+- In the coalesced load loop, write `tile[pl * (C + 1) + c] = __half2float(src[i]);`. Keep the shared tile FP32 so `smem` sizing, the `pix` selection loop, and the channel reduction are unchanged.
+- Keep `out` as FP32 so the output dtype matches the original.
+
+**3. C++ wrapper**
+
+- Replace the dtype check with `TORCH_CHECK(y.scalar_type() == torch::kHalf, ...)`. Keep the channels_last and bias checks.
+- Allocate `out` with `y.options().dtype(torch::kFloat32)`.
+- Pass `reinterpret_cast<const __half*>(y.data_ptr<at::Half>())` to the kernel.
+
+Nothing else changes. The launch configuration, the shared-memory tiling, and the reduction order stay the same.
+
+### Validation
+
+Compare against the FP32 reference with `allclose(atol=1e-2, rtol=1e-2)` on the target shapes. Expect max error around 1e-3.
+
+### Expected effect
+
+- The CUTLASS conv runs roughly 2x faster on the tensor pipe, and its halved input traffic eases DRAM pressure.
+- The fused kernel reads half as many bytes from `y`, so its DRAM-bound time roughly halves.
+- The input copy writes half as many bytes.
+
+Prediction: cutlass tf32 fprop conv kernel: 6.74 ms -> 3.4 ms; total 13.03 ms -> 8.1 ms; because the TF32 tensor-core conv runs at only 26% tensor-pipe utilization and the fused reduction is DRAM-bound on FP32 conv output, both of which FP16 halves.

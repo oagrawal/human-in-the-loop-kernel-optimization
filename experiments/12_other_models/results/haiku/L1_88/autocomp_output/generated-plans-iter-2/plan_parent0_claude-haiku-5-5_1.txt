@@ -1,0 +1,63 @@
+## Plan: Tune the existing inline CUDA GELU kernel for streaming memory access
+
+**Scope:** Optimization 1 (inline CUDA C++). The GELU is already a single fused inline CUDA kernel, so this plan reworks that kernel's memory access pattern and launch configuration. It does not add a second kernel or a fallback path.
+
+### Where the remaining gap is
+
+- The kernel runs at 0.38 to 0.39 ms against a 0.39 ms speed-of-light limit. It already reads and writes each element once, so there is no algorithmic gap.
+- DRAM is at 89% of peak. The remaining headroom is roughly 0.03 ms (0.423 ms measured vs. 0.39 ms kernel time), split between memory-system efficiency and host-side call overhead.
+- The launch is degenerate. With n4 = 16.8M and 256 threads per block, the grid has 65,536 blocks, and each thread executes exactly one loop iteration. Each block is very short, so block scheduling and launch churn dominate. The grid-stride loop never strides.
+- Each thread has only one 16-byte load in flight before its dependent store. The L2 hit rate of 62% shows that ordinary cache policy is doing little for a streaming workload, and the output stores are competing with the input stream for L2 capacity.
+- The tail kernel is a second launch that only runs when n is not divisible by 4. It is dead code for this shape, but it adds a launch for other shapes.
+
+### Changes
+
+1. **Persistent-style grid sized to the device.** Query `multiProcessorCount` from `at::cuda::getCurrentDeviceProperties()`. Launch about 8 blocks per SM (roughly 864 blocks of 256 threads on the A100's 108 SMs), capped by `ceil(n4 / (threads * UNROLL))`. The grid-stride loop then does real striding, and block-launch overhead drops sharply.
+
+2. **Unroll for memory-level parallelism.** Each thread processes `UNROLL = 4` float4 vectors per iteration. It issues all four loads first, then computes GELU on the 16 values, then issues the stores. This keeps more bytes in flight per SM, which helps reach the upper end of DRAM bandwidth.
+
+3. **Streaming cache hints.** Load with `__ldcs` (evict-first, read once) and store with `__stcs` (streaming store). Input and output then stop evicting useful L2 lines, and the write path has less pressure.
+
+4. **Fold the remainder into the main kernel.** Handle the `n % 4` scalar elements in the same kernel launch, guarded by a bounds check, so there is one launch for every shape. Keep the existing TORCH_CHECKs and the `contiguous()` / `empty_like` host calls unchanged.
+
+Sketch of the kernel body:
+
+```cpp
+template <int UNROLL>
+__global__ void gelu_stream_kernel(const float4* __restrict__ in,
+                                   float4* __restrict__ out,
+                                   int64_t n4, const float* in_s,
+                                   float* out_s, int64_t n_tail_base, int64_t n) {
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t base = tid; base < n4; base += stride * UNROLL) {
+        float4 v[UNROLL];
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            int64_t i = base + u * stride;
+            if (i < n4) v[u] = __ldcs(&in[i]);   // evict-first load
+        }
+        #pragma unroll
+        for (int u = 0; u < UNROLL; ++u) {
+            int64_t i = base + u * stride;
+            if (i < n4) {
+                float4 r;
+                r.x = gelu_tanh_scalar(v[u].x); r.y = gelu_tanh_scalar(v[u].y);
+                r.z = gelu_tanh_scalar(v[u].z); r.w = gelu_tanh_scalar(v[u].w);
+                __stcs(&out[i], r);               // streaming store
+            }
+        }
+    }
+    // remainder (n - 4*n4 < 4 elements), handled by the first threads
+    int64_t i = n_tail_base + tid;
+    if (i < n) out_s[i] = gelu_tanh_scalar(in_s[i]);
+}
+```
+
+The host wrapper computes `grid = min(ceil(n4 / (256 * UNROLL)), 8 * numSMs)`, launches this one kernel on the current stream, and returns `out`. Keep `gelu_tanh_scalar` as is so the numerics do not change.
+
+### Expected outcome
+
+- DRAM efficiency should rise from about 89% toward roughly 92 to 94% of peak, reducing the kernel from about 0.39 ms to about 0.38 to 0.40 ms.
+- The remaining overhead (Python-to-C++ call, allocation) is unchanged, so the end-to-end latency should land near 0.40 to 0.41 ms.
+- The maximum possible gain is about 8%, because the kernel is already at 1.1x of the memory-bound limit.

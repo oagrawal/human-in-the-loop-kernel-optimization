@@ -1,0 +1,33 @@
+## Plan: Replace the cuDNN convolution and channel-min with a single WMMA TF32 Tensor Core kernel
+
+**Selected optimization:** #5, Tensor Cores via the WMMA API (TF32 `m16n16k8`).
+
+### What the profile shows
+
+- The cuDNN/CUTLASS TF32 convolution takes 3.40 ms, against a TF32 compute floor of about 1.18 ms for 152 GFLOP. Its tensor pipe is only 26% active and occupancy is 12%.
+- The 128×64×254×254 fp32 conv output (about 1.04 GB) is written by the conv, then read back by `min_bias_tanh2_coalesced_kernel` (1.53 ms, already at 91% DRAM). That round trip is the main memory cost.
+- `aten::copy_` (0.99 ms) converts the NCHW input to channels_last. `convertTensor_kernel` (0.88 ms) is cuDNN's internal layout conversion. Together they are 1.87 ms of pure layout overhead.
+
+### What to change
+
+1. **Write one `__global__` WMMA kernel** that does the convolution as an implicit GEMM and applies the bias, channel-min, and double tanh in its epilogue. The conv output is never materialized in DRAM. Use `nvcuda::wmma` fragments of `precision::tf32` with `float` storage, `m16n16k8`, and `#include <mma.h>`.
+
+2. **Map the GEMM.** M = output pixels, N = 64 output channels, K = 16 channels × 9 taps = 144. Each block owns a tile of 64 consecutive output pixels in one output row. The 8 warps each own one 16-pixel M-tile and two 16-channel N-tiles, so each warp keeps 2 accumulator fragments.
+
+3. **Stage the input halo in shared memory** in pixel-major layout `halo[kh][col][c]` (3 × 66 × 16 floats, about 12.7 KB). Load it from the original NCHW `x` with coalesced reads along width, zero-filling columns past 255. Because the layout is pixel-major with 16 channels per pixel, each tap's A operand is a plain pointer: `halo + ((kh*66 + m0 + kw)*16 + khalf*8)` with `ldm = 16`. No im2col buffer is needed.
+
+4. **Stage the weights once per block** in shared memory as `Bs[tap][khalf][c8][oc]` (144 × 64 floats, about 37 KB), loaded from `[OC][C][3][3]` at kernel start. Each B fragment is then `Bs + (tap*2+khalf)*8*64 + n0` with `ldm = 64`.
+
+5. **Make the kernel persistent.** Launch about 2 blocks per SM (216 total on the A100) and have each block loop over output tiles. This amortizes the weight load over roughly 600 tiles per block. Shared memory is about 67 KB per block, so 2 blocks fit per SM.
+
+6. **Fuse the epilogue.** Store the accumulators to a shared `C[64][68]` buffer, then `__syncthreads()`. Thread `t` handles pixel `t>>1` and 32 channels `(t&1)*32 ..+31`, computes `min(C + bias)`, combines the two halves with `__shfl_xor_sync(…, 1)`, and writes `tanhf(tanhf(m))` to `out[n][0][oh][ow]`. Writes are contiguous along width and masked for `ow < 254`. The bias stays after the min, matching the original semantics.
+
+7. **Update `ModelNew.forward`.** Pass the contiguous NCHW `x`, the weight, and the bias directly to the new kernel. Remove the channels_last conversions, `F.conv2d`, and the cuDNN benchmark/TF32 flags, since no cuDNN op remains. Keep the `load_inline` pattern with the C++ declaration in `cpp_sources` and the kernel in `cuda_sources`.
+
+### Expected effect
+
+- The WMMA TF32 kernel should reach roughly 40% of the 129 TF32 TFLOP/s peak, about 3.0 ms, versus 4.93 ms for conv plus min today.
+- Removing the input channels_last copy and the cuDNN layout conversion saves 1.87 ms.
+- Removing the 1 GB intermediate write and read also removes the DRAM traffic that currently limits the min kernel.
+
+Prediction: cutlass conv + min_bias_tanh2 kernels: 4.93 ms -> 3.0 ms; total 6.80 ms -> 3.0 ms; because the conv runs at 26% tensor-pipe utilization and the 1 GB fp32 conv output round trip plus the layout-conversion copies dominate the GPU time.

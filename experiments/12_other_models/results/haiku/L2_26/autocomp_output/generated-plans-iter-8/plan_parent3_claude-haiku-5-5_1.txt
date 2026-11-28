@@ -1,0 +1,62 @@
+## Plan: Restructure the epilogue to keep the conv output in L2 (optimization 21: reduce DRAM passes)
+
+**Bottleneck.** The `nhwc_to_nchw_epi_vec_kernel` takes 2.29 ms at 89% of peak DRAM bandwidth, so it is already at the bandwidth roofline for the bytes it moves. Its traffic is:
+
+- read conv output, NDHWC, 1.07 GB
+- read `add`, NCDHW, 1.07 GB
+- write `out`, NCDHW, 1.07 GB
+
+The 1.07 GB conv read is an extra pass. cuDNN has just written that full tensor to DRAM, and it is read back only after the whole batch has been produced. That round trip costs roughly 0.8 ms of DRAM time. The kernel's own arithmetic and access pattern are already close to optimal, so the remaining gain is in the bytes, not the kernel.
+
+**Change.** Split the batch into chunks of 2 samples. For each chunk:
+
+1. Run cuDNN `conv_transpose3d` on the chunk. Its NDHWC output is about 16.8 MB, which fits in the A100's 40 MB L2.
+2. Run the existing epilogue on that chunk immediately, so the conv read hits L2 instead of DRAM.
+
+The `add` and `out` tensors are sliced along the outermost batch dimension, so each slice is a contiguous view with the correct offset. The epilogue kernel can write directly into the slice of the full output, with no concatenation pass.
+
+**Code changes (single file, kernel body unchanged):**
+
+```python
+# C++ wrapper: take a preallocated output view instead of allocating
+torch::Tensor fused_epi_out_cuda(torch::Tensor conv, torch::Tensor add,
+                                 torch::Tensor bias, torch::Tensor out) {
+    // same TORCH_CHECKs as before, plus: out.is_contiguous(), out.sizes() == conv.sizes()
+    // N = conv.size(0) is the chunk size; grid.z = N
+    nhwc_to_nchw_epi_vec_kernel<<<grid, block, 0, stream>>>(
+        conv.data_ptr<float>(), bias.data_ptr<float>(),
+        add.data_ptr<float>(), out.data_ptr<float>(), C, S);
+    return out;
+}
+```
+
+```python
+CHUNK = 2
+
+class ModelNew(nn.Module):
+    def forward(self, x, add_input):
+        x_cl = x.contiguous(memory_format=torch.channels_last_3d)   # one layout copy, as before
+        add_c = add_input.contiguous()
+        bias = self.conv_transpose.bias.contiguous()
+        out = torch.empty_like(add_c)                                # contiguous NCDHW
+        w = self.conv_transpose.weight
+        for n0 in range(0, x.size(0), CHUNK):
+            conv = F.conv_transpose3d(x_cl[n0:n0 + CHUNK], w, None,
+                                      self.conv_transpose.stride,
+                                      self.conv_transpose.padding,
+                                      self.conv_transpose.output_padding)
+            conv = conv.contiguous(memory_format=torch.channels_last_3d)
+            fused_ext.fused_epi_out_cuda(conv, add_c[n0:n0 + CHUNK], bias,
+                                         out[n0:n0 + CHUNK])
+        return out
+```
+
+The `load_inline` call is unchanged apart from exporting the new function name. The output is numerically identical because each sample is computed the same way, only grouped differently.
+
+**Expected effects and risks.**
+
+- The epilogue's DRAM traffic drops from about 3.2 GB to about 2.2 GB, so it should run near 1.6 ms instead of 2.29 ms.
+- The dgrad kernel is not expected to change much, since each chunk still has a large enough output to fill the GPU.
+- The main risk is that cuDNN selects a different algorithm for N=2, or that the 64 Python-level iterations add enough launch overhead to matter. Check the profile after the change. If launch overhead shows up, the loop can be moved into C++ later, but that is out of scope for this phase.
+
+Prediction: nhwc_to_nchw_epi_vec_kernel: 2.29 ms -> ~1.6 ms; total 5.15 ms -> ~4.5 ms; because the 1.07 GB conv-output round trip through DRAM is replaced by L2-resident reads, so the epilogue no longer pays for re-reading the intermediate.

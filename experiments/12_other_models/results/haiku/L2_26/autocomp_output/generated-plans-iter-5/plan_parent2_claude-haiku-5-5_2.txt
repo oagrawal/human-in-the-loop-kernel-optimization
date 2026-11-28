@@ -1,0 +1,72 @@
+## Diagnosis
+
+The per-call GPU time is about 5.87 ms, made up of three DRAM-heavy phases that run strictly back to back on one stream:
+
+| Phase | Time | DRAM use | SM use | Notes |
+|---|---|---|---|---|
+| `x.contiguous(channels_last_3d)` (`copy_`) | 0.23 ms | 54% | 32% | Layout conversion of the input |
+| cuDNN dgrad (`sm80_xmma_dgrad...`) | 2.85 ms | 63% | 37% | Occupancy 12%, 227 regs/thread, tensor pipe 23% |
+| `nhwc_to_nchw_epi_kernel` | 2.60 ms | 86% | 29% | Reads conv and add, writes out |
+
+The epilogue is already close to its roofline. It moves about 3.2 GB (conv read, add read, out write), which is about 2.3 ms at 1381 GB/s. Its coalesced smem transpose is not the bottleneck, so changing its tiling would gain little.
+
+The bigger problem is that the dgrad kernel leaves DRAM and SMs partly idle, and the epilogue then runs alone with nothing overlapping it. Each kernel saturates a different resource, so overlapping them recovers idle time. The total DRAM work is roughly 5.6 GB (about 4.1 ms at peak), so the floor for the overlapped schedule is well below the serialized 5.87 ms.
+
+## Chosen optimization: #12, pipeline operations to overlap computation and data movement
+
+Split the batch (N=128) into K=4 chunks of 32 samples. Use two streams:
+- `s_conv` runs the input layout copy and the cuDNN dgrad for each chunk.
+- `s_epi` runs the fused epilogue for each chunk, waiting on an event recorded after that chunk's dgrad.
+
+While the epilogue for chunk k runs on `s_epi`, the dgrad for chunk k+1 runs on `s_conv`. The epilogue math and the smem transpose stay exactly as they are.
+
+## Concrete changes
+
+1. **Kernel: no structural change.** `nhwc_to_nchw_epi_kernel` already takes `n = blockIdx.z` and derives all offsets from `N`-independent strides, so it works on a chunk when launched with `conv_k` of batch 32. Add one wrapper that writes into a caller-provided output slice, so the chunks land in the right place of a single output tensor:
+   ```cpp
+   void fused_nhwc_epi_into_cuda(torch::Tensor conv, torch::Tensor add,
+                                 torch::Tensor bias, torch::Tensor out) {
+       // same TORCH_CHECKs as before, plus out.is_contiguous() and out.sizes()==conv.sizes()
+       // launch on at::cuda::getCurrentCUDAStream() (which is s_epi inside the Python context)
+   }
+   ```
+   Declare it in `epi_cpp_src` and list it in `functions=[...]`.
+
+2. **ModelNew.__init__:** create `self.s_conv = torch.cuda.Stream()` and `self.s_epi = torch.cuda.Stream()` once. Creating streams per forward call would add overhead.
+
+3. **ModelNew.forward:**
+   ```python
+   def forward(self, x, add_input):
+       w, sp, pd, op = (self.conv_transpose.weight, self.conv_transpose.stride,
+                        self.conv_transpose.padding, self.conv_transpose.output_padding)
+       bias = self.conv_transpose.bias.contiguous()
+       add_c = add_input.contiguous()
+       out = torch.empty_like(add_c)              # written on s_epi, returned on current stream
+       cur = torch.cuda.current_stream()
+       self.s_conv.wait_stream(cur); self.s_epi.wait_stream(cur)
+       K = 4; Nc = x.size(0) // K
+       for k in range(K):
+           sl = slice(k * Nc, (k + 1) * Nc)
+           with torch.cuda.stream(self.s_conv):
+               xk = x[sl].contiguous(memory_format=torch.channels_last_3d)  # batch slice stays contiguous
+               conv_k = F.conv_transpose3d(xk, w, None, sp, pd, op)
+               conv_k = conv_k.contiguous(memory_format=torch.channels_last_3d)
+               ev = torch.cuda.Event(); ev.record()
+           with torch.cuda.stream(self.s_epi):
+               self.s_epi.wait_event(ev)
+               conv_k.record_stream(self.s_epi)   # allocated on s_conv, consumed on s_epi
+               fused_ext.fused_nhwc_epi_into_cuda(conv_k, add_c[sl], bias, out[sl])
+       cur.wait_stream(self.s_epi)
+       return out
+   ```
+   The full-tensor `x.contiguous(...)` is replaced by per-chunk conversion on `s_conv`, so it overlaps with the previous chunk's epilogue. The bias and math are unchanged.
+
+4. **Synchronization:** the `wait_stream` calls at entry and exit keep the caller's stream ordered with the work. Per-chunk events order each epilogue after its dgrad. `record_stream` keeps the conv chunk allocator blocks from being reused early across streams.
+
+## Expected effect and risks
+
+- The dgrad and epilogue now overlap, so their combined wall time falls from about 5.45 ms toward the DRAM floor of about 4.3 ms. Input conversion for later chunks also hides under epilogue work.
+- Per-kernel times change little. The epilogue is still about 2.5 ms of DRAM traffic, and dgrad is still about 2.8 ms, but they now run concurrently.
+- Risks: cuDNN may pick a different dgrad algorithm for batch 32; the four launches add a few tens of microseconds of event and launch overhead; and overlap is capped by shared DRAM bandwidth, so the gain is partial, not a full 2×.
+
+Prediction: sm80_xmma_dgrad + nhwc_to_nchw_epi_kernel (serialized critical path, 2.85 + 2.60 ms): 5.45 ms -> 4.3 ms; total 5.87 ms -> 4.8 ms; because the DRAM-bound epilogue and the low-occupancy dgrad run back to back, leaving idle DRAM and SM capacity that pipelining fills.

@@ -1,0 +1,37 @@
+## Plan: Shared-memory tiled NCHW→NHWC input transpose (optimization 2)
+
+**Bottleneck.** In the profile, `aten::copy_` (`direct_copy_kernel`) costs 2.26 ms (17%). It comes from `x.contiguous(memory_format=torch.channels_last)`, which converts the NCHW input to NHWC before cuDNN runs. PyTorch's generic TensorIterator copy has no shared-memory tiling for this transpose. Its L1 hit rate of 60% and SM utilization of 33% point to a strided gather on one side of the copy, so global transactions are not fully coalesced. The cuDNN convolution (tensor pipe 26%) and the fused reduction (already 69% of DRAM) are left unchanged.
+
+**Change.** Replace the PyTorch copy with a custom CUDA kernel that stages a 32(HW) × 32(C) tile in shared memory. Each global access then becomes coalesced on both sides:
+
+- **Read phase:** `threadIdx.x` runs along HW, which is contiguous in NCHW.
+- **Write phase:** `threadIdx.x` runs along C, which is contiguous in NHWC.
+- **Bank conflicts:** the tile is declared `float tile[32][33]`. The padding keeps the column-wise reads in the write phase conflict-free.
+
+Sketch:
+
+```cuda
+__global__ void nchw_to_nhwc_kernel(const float* __restrict__ in, float* __restrict__ out, int C, int HW) {
+    __shared__ float tile[32][33];
+    const int n  = blockIdx.z;
+    const int p0 = blockIdx.x * 32;
+    const int c0 = blockIdx.y * 32;
+    // read NCHW: x = HW offset (coalesced), y = C offset
+    for (int j = threadIdx.y; j < 32; j += 8) {
+        int c = c0 + j, p = p0 + threadIdx.x;
+        if (c < C && p < HW) tile[j][threadIdx.x] = in[((size_t)n * C + c) * HW + p];
+    }
+    __syncthreads();
+    // write NHWC: x = C offset (coalesced), y = HW offset
+    for (int j = threadIdx.y; j < 32; j += 8) {
+        int p = p0 + j, c = c0 + threadIdx.x;
+        if (c < C && p < HW) out[((size_t)n * HW + p) * C + c] = tile[threadIdx.x][j];
+    }
+}
+```
+
+The launch uses block `(32, 8)` and grid `(ceil(HW/32), ceil(C/32), N)`. The wrapper allocates the output as `torch::empty({N, H, W, C}).permute({0, 3, 1, 2})`. That view is a channels_last tensor, so cuDNN consumes it directly. `ModelNew.forward` calls this kernel in place of `x.contiguous(channels_last)`. The `y.contiguous(channels_last)` call is redundant because cuDNN already returns channels_last output, so it is removed. The cuDNN conv, the weight conversion, and the fused bias-min-tanh kernel are unchanged, and the output is numerically identical.
+
+**Expected effect.** The transpose moves the same bytes but at near-peak coalesced DRAM throughput instead of the strided pattern. This should bring the `copy_` time down by roughly half, with no change to the conv or fused kernel.
+
+Prediction: direct_copy (aten::copy_ input transpose): 2.26 ms -> 1.2 ms; total 13.03 ms -> 12.0 ms; because the uncoalesced strided NCHW→NHWC gather in PyTorch's generic copy wastes DRAM bandwidth, and the shared-memory tile fixes both access patterns.

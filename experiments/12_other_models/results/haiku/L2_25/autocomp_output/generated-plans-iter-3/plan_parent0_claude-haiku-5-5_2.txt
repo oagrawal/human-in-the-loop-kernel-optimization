@@ -1,0 +1,41 @@
+## Plan: Convert the convolution to Tensor-core GEMMs (TF32 WMMA)
+
+**Selected optimization: #12, "Convert convolution operations to Tensor core GEMMs"** (TF32 `nvcuda::wmma`). The fused min/bias/double-tanh epilogue and the shared-memory halo staging stay. Only the arithmetic inside the kernel changes.
+
+### Why this is the largest gap
+
+- The kernel runs at `tensor pipe 0%`. Every FLOP is an FP32 FMA on CUDA cores.
+- The 152 GFLOP of work at the FP32 peak of 18 TFLOP/s needs at least 8.5 ms. The current 19.2 ms therefore carries about 2.3x overhead over that floor, and FP32 FMA can never reach the 0.60 ms T_SOL.
+- TF32 Tensor cores provide 129 TFLOP/s, which is the only path that can approach T_SOL.
+
+### Implicit-GEMM mapping
+
+- M = output pixels (N·254·254), N_gemm = 64 output channels, K = 9 taps × 16 input channels = 144. K is a multiple of 8, which matches the `m16n16k8` TF32 shape.
+- The 64 channels are the GEMM N dimension, so the min over channels happens in the epilogue, after the GEMM. The 64-channel intermediate still never reaches global memory.
+
+### Concrete changes
+
+1. **Tile and launch.** Use 256 threads (8 warps). Each block computes a 16-column × 8-row output tile for one image, with warp `w` owning output row `oy0 + w`. Grid = (ceil(254/16)=16, ceil(254/8)=32, N). Use dynamic shared memory and keep `cudaFuncSetAttribute`, because the total is about 60 KB, which exceeds the 48 KB static limit.
+
+2. **Stage the input halo in NCHW.** Load a `[16][10][18]` tile into shared memory with the existing coalesced loop. Zero-fill out-of-range pixels as before. Keep the NCHW layout so the global loads stay coalesced.
+
+3. **Stage the weights as B.** Copy `w[kout][c][ky][kx]` into `wS[tap][kout][c]` (`tap = ky*3+kx`, `c` contiguous), 9×64×16 floats, once per block. Apply `wmma::__float_to_tf32` during staging.
+
+4. **Per-warp main loop.** Keep four `wmma::fragment<accumulator,16,16,8,float>` for the four 16-channel N-tiles, zero-initialized. For each `tap` (9) and each `cchunk ∈ {0, 8}`:
+   - Gather the A tile (16 pixels × 8 channels) from the halo into a per-warp, 32-byte-aligned 16×8 buffer: `buf[p*8+k] = s_in[cchunk+k][warp+ky][p+kx]`, converted to TF32. Each lane writes four values.
+   - `load_matrix_sync(a, buf, 8)` as `matrix_a` row-major, ldm 8.
+   - For `j = 0..3`: `load_matrix_sync(b, wS + tap*1024 + j*256 + cchunk, 16)` as `matrix_b` col-major, then `mma_sync(acc[j], a, b, acc[j])`.
+   
+   The A tile is gathered rather than loaded directly because shifted `kx` offsets break the 32-byte alignment that WMMA loads require. The B pointers are aligned because `tap*1024`, `j*256`, and `cchunk` are all multiples of 8 and ldm = 16.
+
+5. **Epilogue on tensor-core output.** For each `j`, store `acc[j]` to a per-warp 16×16 fp32 scratch (1 KB), then `__syncwarp()`. Lane `l` takes pixel `p = l & 15` and channel half `h = l >> 4`. It computes the min over its 8 channels of `scratch + bias[j*16+ch]` and folds that into a running per-pixel minimum. After all four N-tiles, combine the halves with `__shfl_xor_sync(…, 16)`. Lanes 0–15 apply `tanhf(tanhf(min))` and store to `out[n,0,oy,ox0+p]`, guarded by `ox < OW` and `oy < OH`.
+
+6. **Unchanged.** `ModelNew`, the Python wrapper, the `nn.Conv2d` parameters, and the dtype and shape checks all stay the same.
+
+### Risks and checks
+
+- TF32 keeps FP32 range but has a 10-bit mantissa. Expected output error is about 1e-3 after the min and double tanh. Verify against the original with `allclose` at atol ~1e-3. If the reference tolerance is tighter, this optimization is the wrong choice and the plan should be reconsidered.
+- The per-warp A gather adds shared-memory traffic. Its cost is amortized over four N-tiles per gathered A tile.
+- Shared memory of about 60 KB per block allows two blocks per SM, so occupancy stays near 25%. Tensor-core throughput should still dominate.
+
+Prediction: fused_conv_min_tanh_kernel: 19.23 ms -> 4.5 ms; total 19.24 ms -> 4.5 ms; because the FP32 CUDA-core FMA path (tensor pipe 0%, FP32 ceiling 18 TFLOP/s) is replaced by TF32 tensor-core MMAs (129 TFLOP/s peak), which removes the compute bottleneck.

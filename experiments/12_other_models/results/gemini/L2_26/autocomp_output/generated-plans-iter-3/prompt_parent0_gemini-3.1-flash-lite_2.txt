@@ -1,0 +1,167 @@
+
+The original unoptimized code was:
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# CUDA source code for the fused operation:
+# Fusing Bias Addition, Residual Addition, and HardSwish Activation.
+# The operation performed is: output = (conv_out + bias + add_input) * Hardswish(conv_out + bias + add_input)
+# This reduces memory overhead by performing all operations in a single kernel pass.
+cuda_source = """
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <cmath>
+
+__global__ void fuse_bias_add_hardswish_kernel(const float* __restrict__ conv_out,
+                                              const float* __restrict__ bias,
+                                              const float* __restrict__ add_input,
+                                              float* __restrict__ output,
+                                              int num_elements,
+                                              int C,
+                                              int spatial_dim) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < num_elements) {
+        // Calculate channel index for bias in NCDHW layout
+        // idx / spatial_dim gives the flattened index of (n * C + c)
+        // % C gives the channel index c
+        int c = (idx / spatial_dim) % C;
+        
+        // Compute input: (conv_out + bias + add_input)
+        float val = conv_out[idx] + bias[c] + add_input[idx];
+        
+        // Hardswish definition: x * ReLU6(x + 3) / 6
+        // ReLU6(x) = min(max(x + 3, 0), 6)
+        float relu6 = fminf(fmaxf(val + 3.0f, 0.0f), 6.0f);
+        
+        // The original operation is (val) * hardswish(val)
+        // output = val * (val * relu6 / 6.0f)
+        output[idx] = val * val * (relu6 / 6.0f);
+    }
+}
+
+void fuse_bias_add_hardswish_cuda(torch::Tensor conv_out, torch::Tensor bias, torch::Tensor add_input, torch::Tensor output) {
+    int num_elements = conv_out.numel();
+    int C = conv_out.size(1);
+    
+    // Calculate spatial_dim: D * H * W
+    // ConvTranspose3d output is N, C, D, H, W
+    int spatial_dim = 1;
+    for (int i = 2; i < conv_out.dim(); ++i) {
+        spatial_dim *= conv_out.size(i);
+    }
+    
+    const int threads = 256;
+    const int blocks = (num_elements + threads - 1) / threads;
+    
+    fuse_bias_add_hardswish_kernel<<<blocks, threads>>>(
+        conv_out.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        add_input.data_ptr<float>(),
+        output.data_ptr<float>(),
+        num_elements,
+        C,
+        spatial_dim
+    );
+}
+"""
+
+cpp_source = "void fuse_bias_add_hardswish_cuda(torch::Tensor conv_out, torch::Tensor bias, torch::Tensor add_input, torch::Tensor output);"
+
+# JIT compile the CUDA code
+# Using -O3 and --use_fast_math for maximum performance in math operations
+fuse_module = load_inline(
+    name='fuse_bias_ops',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    functions=['fuse_bias_add_hardswish_cuda'],
+    with_cuda=True,
+    extra_cuda_cflags=['-O3', '--use_fast_math']
+)
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        # ConvTranspose3d layer: bias=True to initialize weights and bias,
+        # then we detach bias to handle it manually in our fused kernel.
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels, out_channels, kernel_size, 
+            stride=stride, padding=padding, output_padding=output_padding,
+            bias=True 
+        )
+        # Move bias to a parameter and disable bias in the convolution module
+        # This allows us to fuse the bias add with the activation/residual add.
+        self.bias = nn.Parameter(self.conv_transpose.bias.data)
+        self.conv_transpose.bias = None
+
+    def forward(self, x, add_input):
+        """
+        Args:
+            x (torch.Tensor): Input tensor of shape (batch_size, in_channels, D, H, W).
+            add_input (torch.Tensor): Input tensor to be added, of shape (batch_size, out_channels, D_out, H_out, W_out).
+        Returns:
+            torch.Tensor: Output tensor of shape (batch_size, out_channels, D_out, H_out, W_out).
+        """
+        # Apply conv transpose (without automatic bias addition)
+        x = self.conv_transpose(x)
+        
+        # Ensure inputs are contiguous for efficient kernel memory access
+        x = x.contiguous()
+        add_input = add_input.contiguous()
+        
+        # Allocate output tensor
+        output = torch.empty_like(x)
+        
+        # Apply fused CUDA kernel (bias + add + hardswish)
+        fuse_module.fuse_bias_add_hardswish_cuda(x, self.bias, add_input, output)
+        
+        return output
+
+The latency of this code was 6.25 ms (3.9x T_SOL).
+Profile of this code (torch.profiler, GPU time per forward call, total 7.72 ms):
+GPU kernels: fuse_bias_add_hardswish_kernel(float const*, float const*, float const*, float*, int, int, int) 3.02 ms (39%); sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x32_stage3_warpsize4x... 2.97 ms (38%); void cudnn::engines_precompiled::nhwcToNchwKernel<float, float, float, true, false, (cudnnKernelDataType_t)... 1.54 ms (20%); void cudnn::engines_precompiled::nchwToNhwcKernel<float, float, float, false, true, (cudnnKernelDataType_t)... 0.13 ms (2%); void xmma__5x_cudnn::implicit_gemm::strided_dgrad_indexed::kernel_helper_stage_3<xmma__5x_cudnn::implicit_g... 0.04 ms (1%); void xmma__5x_cudnn::implicit_gemm::strided_dgrad_indexed::kernel_helper_stage_2<xmma__5x_cudnn::implicit_g... 0.01 ms (0%)
+PyTorch operators (self GPU time): aten::cudnn_convolution_transpose 4.70 ms (61%)
+Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):
+fuse_bias_add_hardswish_kernel(const float *, const float *, const float *, float *, in...: 2.38 ms, DRAM 87% of peak, SM 42%, occupancy 90%, tensor pipe 1%, L1 hit 8%, L2 hit 50%, 16 registers/thread
+sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x...: 1.63 ms, DRAM 64% of peak, SM 37%, occupancy 12%, tensor pipe 23%, L1 hit 2%, L2 hit 83%, 227 registers/thread
+void cudnn::nhwcToNchwKernel<float, float, float, 1, 0, 0>(cudnn::nhwc2nchw_params_t<T3...: 1.54 ms, DRAM 90% of peak, SM 23%, occupancy 97%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 32 registers/thread
+void cudnn::nchwToNhwcKernel<float, float, float, 0, 1, 2>(cudnn::nchw2nhwc_params_t<T3...: 0.11 ms, DRAM 83% of peak, SM 26%, occupancy 94%, tensor pipe 0%, L1 hit 0%, L2 hit 60%, 32 registers/thread
+
+Hardware facts (measured on this run's GPU): NVIDIA A100-PCIE-40GB, DRAM bandwidth 1381 GB/s, dense matmul rates FP32 18 / TF32 129 / FP16 256 TFLOP/s.
+This problem: 58.0 GFLOP of matmul/convolution work and 2215 MB that must cross DRAM at least once, so no kernel can be faster than T_SOL = 1.60 ms (speed of light; the problem is memory-bound at that limit). Latencies above are also given as multiples of T_SOL: aim at the largest gap.
+Please carefully review the program to identify any inefficiencies. 
+Speedup can be increased by using the following optimizations:
+<optimizations>: 
+1. Convert an operation to CUDA C++ code
+2. Use compilation flags like -O3 and --use_fast_math when compiling CUDA code
+3. Minimize global memory accesses
+4. Use shared memory to reduce global memory bandwidth usage
+5. Tile operations for optimal cache utilization
+6. Use L2 persisting cache window to keep frequently reused tensors resident in L2
+7. Use cuBLASLt for Tensor Core GEMM operations
+8. Leverage fused operations in cuDNN (e.g. convolution + bias + ReLU)
+9. Choose optimal convolution algorithms (FFT, Winograd, implicit GEMM) based on kernel size
+10. Vectorize operations by using wider data types
+11. Use Tensor core GEMMs for GEMM-like operations
+12. Arrange data access patterns to maximize memory bandwidth and minimize latency through techniques like shared memory usage, coalesced global memory access, and memory padding
+13. Pre-allocate input and output tensors during graph initialization and reuse them
+14. Substitute operations with equivalent operations that are faster
+15. Pipeline operations to better overlap computation and data movement
+16. Minimize data movement
+17. Use CUDA graph capture
+18. Profile the code and capture CUDA graphs in the __init__ function
+19. Simplify operations where possible
+20. Classical compiler optimizations
+
+You are an expert GPU performance engineer generating high-performance PyTorch and CUDA code. Come up with a plan to apply exactly one of the <optimizations> to address the inefficiencies of the above code and reduce its execution time. The plan should be specific to this code and explain how to change it.
+Make sure to follow these rules:1. You will be running the code on an NVIDIA A100 80GB PCIe GPU with PyTorch 2.14.1 and CUDA 13.0
+2. All generated code should be contained in a single Python file (inline CUDA code is allowed).
+3. When using torch.utils.cpp_extension load() or load_inline(), make sure to place C++ code in cpp_sources and CUDA code in cuda_sources.
+4. Only class ModelNew will be imported during evaluation. Feel free to define other variables, functions, or classes, but make sure they are used by ModelNew.
+5. The code must define and call at least one custom CUDA kernel (__global__, compiled with load_inline). Code that only changes PyTorch calls or settings is rejected by the evaluator, so combine such changes with the existing custom kernels.
+6. The rewritten program should be semantically equivalent to the original program, within a small numerical tolerance.
+7. Do not add fallback paths that revert to the original code.
+8. Limit the scope of the plan to the selected optimization.
+
+End the plan with exactly one line of the form `Prediction: <the kernel or op that gets faster>: <X> ms -> <Y> ms; total <A> ms -> <B> ms; because <the bottleneck this removes>`, using the profile and hardware facts above for the numbers.
+Remember that this is phase 3 out of 8 optimization phases.

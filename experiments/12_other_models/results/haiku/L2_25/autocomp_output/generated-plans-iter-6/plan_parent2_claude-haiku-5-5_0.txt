@@ -1,0 +1,33 @@
+## Diagnosis
+
+The profile points to one dominant inefficiency: the convolution writes a full fp32 intermediate that is then read back by a separate reduction kernel, and layout conversions surround both.
+
+- **Intermediate materialization:** `y` is 128 × 64 × 254 × 254 × 4 B ≈ **2.12 GB**. The cuDNN conv writes it, and `min_bias_tanh2_nhwc_kernel` reads it back. That kernel runs at 85% of DRAM peak, so it is purely bandwidth-bound: 1.65 ms spent on a reduction that produces only 33 MB of output.
+- **Layout conversions:** `x.contiguous(channels_last)` is the `direct_copy` kernel (0.99 ms, reading and writing about 536 MB of input). The `cudnn::convertTensor` kernel (0.87 ms) is additional format conversion. Together these add 1.86 ms of work that produces no useful values.
+- **Conv itself:** the cutlass TF32 kernel is 3.85 ms at 59% tensor pipe, which is reasonable for this shape.
+
+The gap to the 0.60 ms T_SOL is mostly the 2.12 GB intermediate and the copies, not the convolution arithmetic. The minimum over the 64 output channels is a reduction over the GEMM N dimension, so it can be applied inside the convolution's epilogue.
+
+## Chosen optimization: Fuse kernels (#6)
+
+Fuse the convolution, bias add, channel-wise min, and double tanh into one custom CUDA C++ kernel built with `load_inline`. The kernel uses TF32 `mma.sync` tensor cores and reads the NCHW input directly. Nothing is written except the final `[N,1,H,W]` output. This removes the 2.12 GB intermediate, the `direct_copy`, the `convertTensor`, and the separate min kernel.
+
+## Concrete changes
+
+1. **Kernel mapping (implicit GEMM).** Treat the output as a GEMM with M = number of output pixels (N·OH·OW = 8.26M), N = 64 output channels, and K = C_in·3·3 = 144. Use k = c·9 + kh·3 + kw. The A element (m, k) is `x[n, c, oh+kh, ow+kw]`, decoded from m = (n, oh, ow). The weight matrix is `w[64, 144]`, read from the `nn.Conv2d` parameter.
+
+2. **CTA and warp tiling.** Use 256 threads (8 warps). Each CTA covers 128 consecutive output pixels and all 64 channels, so about 64.5K CTAs cover the problem. Each warp owns 16 pixels × 64 channels: 8 `m16n8k8` TF32 MMA tiles, 32 fp32 accumulator registers per thread, and an 18-step K loop over 144 in steps of 8. Stage the 3-row × (tile+2) column × 16-channel input halo in shared memory (about 13 KB) so the 3×3 reuse stays on chip. Keep the weight tile in shared memory or L1. Convert operands with `cvt.rna.tf32.f32` before the MMA.
+
+3. **Fused epilogue in registers.** Add `bias[col]` to each accumulator before reducing, since bias is per column and `min(acc + b)` matches the original `min(y + bias)`. Each thread reduces its own columns across the 8 n-tiles for rows `g` and `g+8`, where `g = lane>>2`. Then two `__shfl_xor_sync` steps (offsets 1 and 2) combine the four lanes of each quad. Lanes with `lane&3 == 0` apply `tanhf(tanhf(m))` and store one float per pixel. No shared-memory reduction is needed because a warp already spans all 64 channels.
+
+4. **Boundary handling.** Mask out-of-range pixels in the last width chunk (OW = 254 is not a multiple of 128).
+
+5. **Python side.** Remove `.contiguous(channels_last)`, the `y` conversion, and `torch.backends.cudnn.benchmark`. `forward` becomes a single call to the fused kernel with `x` (NCHW, contiguous), `self.conv.weight`, and `self.conv.bias`. Keep `nn.Conv2d` only as the parameter container so initialization and semantics stay the same. Add `TORCH_CHECK`s that C_in·9 is divisible by 8 and that the input is float32 and contiguous.
+
+6. **Numerics.** TF32 inputs with fp32 accumulation match the existing TF32 cuDNN path, so the result stays within tolerance.
+
+## Expected effect
+
+The fused kernel must sustain about 50 TFLOP/s of TF32 MMA to hit the prediction below. That is roughly 40% of the 129 TFLOP/s peak, which is plausible for this K=144 implicit GEMM but depends on the shared-memory staging and register-level pipelining.
+
+Prediction: conv (cutlass 3.85 ms) + min_bias_tanh2 (1.65 ms) fused into one conv+min kernel: 5.50 ms -> 3.2 ms; total 7.36 ms -> 3.3 ms; because the 2.12 GB fp32 intermediate write and readback, plus the NCHW→NHWC copy and cuDNN convertTensor (1.86 ms), are eliminated by fusing the channel reduction into the convolution epilogue.

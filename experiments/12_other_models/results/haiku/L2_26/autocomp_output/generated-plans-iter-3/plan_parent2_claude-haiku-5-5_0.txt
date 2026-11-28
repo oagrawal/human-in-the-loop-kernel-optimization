@@ -1,0 +1,68 @@
+## Plan: Shared-memory tiled transpose fused into the epilogue (optimization 2)
+
+### Bottleneck
+
+The profile shows that cuDNN's dgrad kernel runs in NHWC and writes an NHWC conv output. PyTorch then runs a separate `nhwcToNchwKernel` to return NCDHW. That pass reads and writes the full 1.07 GB conv tensor, about 2.14 GB of DRAM traffic, which accounts for the 1.54 ms (22%). The epilogue kernel is already at 88% of DRAM peak, so it cannot get much faster by itself. The remaining gap is the layout pass that exists only because of a mismatch between cuDNN's internal layout and the required output layout.
+
+### Change
+
+1. **Request channels-last 3D layout for the conv.** Make the input channels-last so cuDNN's NHWC dgrad kernel produces a channels-last (NDHWC) conv output directly. This avoids the internal NHWC→NCHW conversion.
+
+```python
+x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+conv = F.conv_transpose3d(x_cl, self.conv_transpose.weight, None,
+                          self.conv_transpose.stride, self.conv_transpose.padding,
+                          self.conv_transpose.output_padding)
+# conv is NDHWC-strided; the kernel reads it through its strides.
+```
+
+2. **Replace `epi_bias_vec4_kernel` with a shared-memory tiled kernel.** This kernel reads the NDHWC conv output coalesced along channels, transposes the tile in shared memory, and then reads `add` and writes `out` coalesced along the spatial dimension in NCDHW order. The output stays a contiguous NCDHW tensor, so semantics are unchanged.
+
+```cuda
+// grid = (ceil(S/32), ceil(C/32), N), block = (32, 8), S = D*H*W
+__global__ void nhwc_to_nchw_epi_kernel(const float* __restrict__ conv_nd,  // NDHWC
+                                        const float* __restrict__ bias,
+                                        const float* __restrict__ add,      // NCDHW
+                                        float* __restrict__ out,            // NCDHW
+                                        int C, int S) {
+    __shared__ float tile[32][33];                 // [spatial][channel], padded
+    int n  = blockIdx.z;
+    int s0 = blockIdx.x * 32, c0 = blockIdx.y * 32;
+    int tx = threadIdx.x, ty = threadIdx.y;
+
+    // Load: threads along channels (contiguous in NDHWC)
+    for (int j = 0; j < 32; j += 8) {
+        int s = s0 + ty + j, c = c0 + tx;
+        if (s < S && c < C)
+            tile[ty + j][tx] = conv_nd[((size_t)n * S + s) * C + c];
+    }
+    __syncthreads();
+
+    // Store: threads along spatial (contiguous in NCDHW)
+    for (int j = 0; j < 32; j += 8) {
+        int c = c0 + ty + j, s = s0 + tx;
+        if (s < S && c < C) {
+            size_t idx = ((size_t)n * C + c) * S + s;
+            float t = tile[tx][ty + j] + __ldg(bias + c) + add[idx];
+            float r = fminf(fmaxf(t + 3.0f, 0.0f), 6.0f);
+            out[idx] = t * t * r * (1.0f / 6.0f);
+        }
+    }
+}
+```
+
+3. **Remove the old vec4 and tail kernels and the `.contiguous()` call on `conv`.** The new kernel handles any `DHW` with bounds checks, so the `DHW % 4` restriction goes away. Validate that `conv` has the expected channels-last strides with `TORCH_CHECK`.
+
+### What stays the same
+
+The epilogue math (`t = conv + bias + add`, `t * hardswish(t)`), the bias handling, the output shape and dtype, and the cuDNN dgrad call itself are unchanged. Only the layout of the conv output and the epilogue's memory access pattern change.
+
+### Risk to verify
+
+Converting `x` to channels-last is an explicit copy of about 0.54 GB. If that copy is not hidden inside cuDNN, it costs roughly 0.7 ms and offsets part of the gain. Check the profile for a separate `copy`/`nchwToNhwc` kernel on `x`. If the copy is significant, the gain shrinks to roughly the difference between the 1.54 ms pass and the input copy.
+
+### Expected result
+
+The new transposed epilogue should stay near DRAM peak, since reads and writes remain coalesced through shared memory. The 1.54 ms `nhwcToNchwKernel` pass disappears.
+
+Prediction: nhwcToNchwKernel (NHWC→NCHW output transpose): 1.54 ms -> 0 ms (fused into the epilogue, which moves from 2.29 ms to about 2.35 ms); total 6.99 ms -> 5.45 ms; because the separate full-tensor layout-conversion pass over the 1.07 GB conv output is eliminated by doing the transpose through shared memory inside the epilogue.

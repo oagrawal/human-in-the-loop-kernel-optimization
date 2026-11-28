@@ -1,0 +1,53 @@
+## Plan: Refine the inline CUDA GELU kernel to close the remaining gap to T_SOL
+
+### 1. Diagnosis
+
+The program already applies the chosen optimization. The PyTorch GELU has been replaced by an inline CUDA kernel (`load_inline`), so the remaining work is to tune that kernel.
+
+- **The kernel is at the bandwidth roof.** It moves 537 MB (256 MB read plus 256 MB write, plus the output). At 1381 GB/s that takes about 0.39 ms. The profiled kernel runs at 0.37–0.39 ms with DRAM at 89% of peak and SM at 30%. There is no compute bottleneck, and `tanhf` is not the limit.
+- **The gap is outside the kernel body.** Measured latency is 0.453 ms against a 0.39 ms kernel, about 60 µs. This comes from per-call host dispatch, output allocation, and launch gaps, not from the arithmetic.
+- **Headroom is small.** Kernel-side changes can only recover a few percent. The realistic target is roughly 0.40–0.42 ms per call.
+
+### 2. Changes to the inline CUDA code
+
+**a. Streaming cache hints for write-once/read-once data.** Each element is read once and written once, so it gains nothing from L2 residency. Using `__ldcs`/`__stcs` (evict-first) keeps L2 free and reduces DRAM write-allocate pressure.
+
+```cuda
+float4 v = __ldcs(in + i);
+...
+__stcs(out + i, r);
+```
+
+**b. Two float4 per thread per iteration (8 elements).** This gives the memory system more independent loads in flight and reduces loop and index overhead. Use a bounded grid-stride loop so the kernel is not launched with 65,536 small blocks.
+
+```cuda
+__global__ void gelu_fused_kernel(const float4* __restrict__ in,
+                                  float4* __restrict__ out,
+                                  int64_t n8 /* number of float4 pairs */) {
+    // Each iteration handles two float4s (8 floats).
+    for (int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+         i < n8; i += (int64_t)gridDim.x * blockDim.x) {
+        float4 a = __ldcs(in + 2*i);
+        float4 b = __ldcs(in + 2*i + 1);
+        float4 ra, rb;
+        ra.x = gelu_f(a.x); ra.y = gelu_f(a.y); ra.z = gelu_f(a.z); ra.w = gelu_f(a.w);
+        rb.x = gelu_f(b.x); rb.y = gelu_f(b.y); rb.z = gelu_f(b.z); rb.w = gelu_f(b.w);
+        __stcs(out + 2*i,     ra);
+        __stcs(out + 2*i + 1, rb);
+    }
+}
+```
+
+Handle the case where n4 is odd by having the scalar tail kernel cover the remaining float4 (or the remaining scalars). For this problem, 8192×8192 is divisible by 8, so the tail path is never taken.
+
+**c. Size the grid to the device.** Query `cudaDevAttrMultiProcessorCount` once and launch `min(ceil(n8/256), numSMs × 8)` blocks. On the A100 (108 SMs) this is about 864 blocks. That keeps every SM saturated while removing block-scheduling overhead, and it avoids the cap at `65535*4`.
+
+**d. Keep the numerics unchanged.** Keep `tanhf` and the `--use_fast_math` flag. The kernel is memory-bound, so changing the tanh formulation would add risk without a measurable gain.
+
+**e. Trim the Python dispatch.** In `__init__`, store the bound function (`self._fn = _gelu_ext.gelu_fused_cuda`) and call it in `forward`. This removes one attribute lookup per call. It is minor, but it is part of the non-kernel overhead.
+
+### 3. Expected outcome
+
+- The kernel should stay at about 0.38–0.39 ms, close to T_SOL. The `__ldcs`/`__stcs` hints and the fixed grid may improve DRAM efficiency slightly.
+- Total latency should move from 0.453 ms toward about 0.40–0.42 ms, mainly by trimming launch and dispatch overhead.
+- Semantics are unchanged: the same GELU tanh approximation, the same float32 output, and a new output tensor (no in-place mutation).

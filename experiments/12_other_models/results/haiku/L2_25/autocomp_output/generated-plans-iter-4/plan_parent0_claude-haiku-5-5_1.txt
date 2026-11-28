@@ -1,0 +1,61 @@
+## Plan: Tile the channel-min kernel through shared memory (optimization 5)
+
+### Diagnosis
+
+The fused `min_bias_tanh2_nhwc_kernel` takes 1.65 ms. Its DRAM floor is 528 MB / 1381 GB/s ≈ 0.38 ms, so it runs about 4x off the bandwidth limit. The Nsight numbers show why: DRAM is 85% busy, but at 1.65 ms that moves about 1.9 GB, roughly 3.7x the 528 MB the kernel must read.
+
+The cause is the access pattern. Each thread walks its own 256-byte NHWC pixel row with 16 separate `float4` loads. Within one warp instruction, the 32 lanes touch 32 different rows, 256 bytes apart. Each 32-byte sector is only partly consumed per instruction, so sectors are refetched as the L1 thrashes (L1 hit 52%, L2 hit 51%).
+
+### Change
+
+Stage a tile of 32 consecutive pixels (32 × 64 channels × 4 B = 8 KB) into shared memory with fully coalesced loads, then reduce the channels out of shared memory.
+
+This is valid because NHWC pixels are contiguous across the whole flattened N·H·W range, so a 32-pixel tile is one contiguous 8 KB span of global memory. Each block therefore streams contiguous data, and every sector is fetched once.
+
+Concretely:
+
+- **Constants:** `C_T = 64` (with `TORCH_CHECK(C == 64)`), `VEC = 16` float4 per pixel, `TILE = 32` pixels per block, `PITCH = 68` floats per smem row, and 256 threads per block.
+- **Padding:** `PITCH = 68` (row = 272 B) is needed so that the 16-byte shared-memory reads are bank-conflict-free. Without it, the 8-thread quarter-warp accesses would be 8-way conflicted. This padding is part of the tile layout, not a separate optimization.
+- **Bias:** threads `t < 16` copy `bias` into a 64-float shared array with one `float4` each.
+- **Stage:** each thread copies two `float4`s, `f = t + 256k` for `k = 0, 1`. Pixel `i = f / 16` and quarter `q = f % 16` map to smem offset `i*PITCH + 4q`. Out-of-range pixels are zero-filled so that every lane stays active.
+- **Sync:** one `__syncthreads()`.
+- **Reduce:** 16 consecutive threads handle one pixel (`i = t/16 + 16k`, `q = t%16`). Each thread takes the min of its 4 biased channels, then combines across the 16 lanes with `__shfl_xor_sync` at offsets 8, 4, 2, 1. Shuffles never cross 16-lane groups. Lane `q == 0` writes `out[g0+i] = tanhf(tanhf(m))`, guarded by `g0+i < total`.
+
+Sketch of the kernel body:
+
+```cpp
+constexpr int C_T = 64, VEC = 16, TILE = 32, PITCH = 68;
+__global__ void min_bias_tanh2_tiled_kernel(const float* __restrict__ y,
+        const float* __restrict__ bias, float* __restrict__ out, int total) {
+    __shared__ __align__(16) float tile[TILE * PITCH];
+    __shared__ __align__(16) float sb[C_T];
+    int t = threadIdx.x, g0 = blockIdx.x * TILE;
+    if (t < VEC) reinterpret_cast<float4*>(sb)[t] = reinterpret_cast<const float4*>(bias)[t];
+    const float4* src = reinterpret_cast<const float4*>(y) + (size_t)g0 * VEC;
+    for (int k = 0; k < 2; ++k) {
+        int f = t + k * 256, i = f / VEC, q = f % VEC;
+        float4 v = (g0 + i < total) ? src[f] : make_float4(0.f, 0.f, 0.f, 0.f);
+        reinterpret_cast<float4*>(tile)[i * (PITCH / 4) + q] = v;
+    }
+    __syncthreads();
+    int q = t % VEC;
+    for (int k = 0; k < 2; ++k) {
+        int i = t / VEC + 16 * k;
+        float4 v = reinterpret_cast<const float4*>(tile)[i * (PITCH / 4) + q];
+        float4 b = reinterpret_cast<const float4*>(sb)[q];
+        float m = fminf(fminf(fminf(v.x + b.x, v.y + b.y), fminf(v.z + b.z, v.w + b.w)), 1e30f);
+        for (int off = 8; off > 0; off >>= 1) m = fminf(m, __shfl_xor_sync(0xffffffff, m, off));
+        if (q == 0 && g0 + i < total) out[g0 + i] = tanhf(tanhf(m));
+    }
+}
+```
+
+Host side: launch `grid = (total + 31) / 32` blocks of 256 threads on the current stream, with `total = N*H*W`. Everything else stays the same: the Python `ModelNew`, the channels_last conversions, the conv call, and the bias handling. Those belong to later phases.
+
+Numerics are unchanged, since min is order-independent and the bias add and tanh are the same operations.
+
+### Expected effect
+
+The kernel should move about 528 MB once, so it should run near 0.45 ms (about 85% of peak DRAM), down from 1.65 ms. The conv kernels and the copy/convert kernels are untouched in this phase.
+
+Prediction: min_bias_tanh2_nhwc_kernel: 1.65 ms -> 0.45 ms; total 7.36 ms -> 6.2 ms; because the strided per-thread row reads overfetch DRAM about 3.7x (≈1.9 GB moved for 528 MB needed), and tiled coalesced staging removes that overfetch.

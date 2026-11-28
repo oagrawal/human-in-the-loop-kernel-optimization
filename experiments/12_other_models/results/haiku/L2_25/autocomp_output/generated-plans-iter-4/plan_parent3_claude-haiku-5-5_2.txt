@@ -1,0 +1,41 @@
+## Plan: Contiguous channels-last (NHWC) data path (optimization 11)
+
+### Inefficiency
+
+The profile shows that layout conversions, not arithmetic, dominate the non-conv time:
+
+- `nhwcToNchwKernel`: 3.12 ms (35%). cuDNN runs its tensor-core kernel in NHWC internally, then transposes the full conv output back to NCHW because the tensor it receives is NCHW.
+- `nchwToNhwcKernel`: 0.82 ms (9%). This converts the input into NHWC before the conv.
+- `fused_bias_min_tanh_vec4_kernel`: 1.51 ms, already DRAM-bound at 92% of peak.
+
+The conv output `y` is N×C×H×W floats. Transposing it writes and reads that tensor once more, which is pure overhead. The fused kernel then reads `y` in NCHW, where channels for one pixel are strided by H×W. Each reduction over C therefore touches memory that is not contiguous in C.
+
+### Change
+
+1. **Make the conv produce NHWC natively.** In `forward`, convert the input and weight to `torch.channels_last`. cuDNN then selects an NHWC kernel and returns a channels-last `y` with no output transpose. The input conversion (~0.8 ms) stays, since the caller supplies NCHW.
+
+```python
+def forward(self, x):
+    x_cl = x.contiguous(memory_format=torch.channels_last)
+    w_cl = self.conv.weight.contiguous(memory_format=torch.channels_last)
+    y = F.conv2d(x_cl, w_cl, None)            # NHWC output, no transpose
+    y = y.contiguous(memory_format=torch.channels_last)  # no-op if already NHWC
+    return _fused_ext.fused_bias_min_tanh(y, self.conv.bias.contiguous())
+```
+
+2. **Rewrite the fused reduction for NHWC.** Channels for one pixel are now contiguous, so each block loads a tile of consecutive pixels in one coalesced pass. Pixels `p0..p0+P-1` occupy the contiguous range `[p0*C, (p0+P)*C)`. The kernel:
+   - Stages the tile into shared memory with coalesced `float4` loads (`P*C*4` bytes; with C ≤ 64 and P = 32 this is at most 8 KB).
+   - Has each thread own one pixel and reduce its C values from shared memory, adding `bias[c]` from shared memory.
+   - Applies `tanh(tanh(m))` and writes `out[p]`.
+
+   Because the output is `[N,1,H,W]` with one channel, `out` is a flat array of N·HW floats indexed by pixel, so the store pattern is unchanged.
+
+3. **Update the C++ checks.** Replace `y.is_contiguous()` with `y.is_contiguous(at::MemoryFormat::ChannelsLast)`. Index the input as `y[(n*HW + p)*C + c]` and keep `out` as `torch::empty({N,1,H,W})`.
+
+4. **Keep the rest unchanged.** The numerics are the same: the same fp32 sums, the same min, and the same double tanh. The cuDNN benchmark and TF32 settings stay as they are.
+
+### Expected effect
+
+The two transpose kernels (3.94 ms) disappear. The fused kernel still reads the same bytes, so it stays near 1.5 ms and remains memory-bound. The conv may move from the NCHW-output implicit-GEMM path to the NHWC cutlass path (about 3.4 ms in the profile). The gain comes from removing the transposes.
+
+Prediction: nhwcToNchwKernel: 3.12 ms -> 0.00 ms; total 8.84 ms -> 5.7 ms; because the conv output is transposed back to NCHW and the reduction reads it with a strided channel layout, both of which are removed by keeping NHWC contiguous end to end.

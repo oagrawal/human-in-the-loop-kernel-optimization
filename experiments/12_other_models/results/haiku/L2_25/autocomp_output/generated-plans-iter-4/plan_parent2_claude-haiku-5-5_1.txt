@@ -1,0 +1,59 @@
+## Phase 4 of 8: Channels-last layout (optimization 22)
+
+### Bottleneck
+
+The profile shows that layout conversion, not arithmetic, dominates the non-convolution time:
+
+- **cuDNN runs the convolution internally in NHWC** because that is what its TF32 tensor-core kernels want. The input arrives as NCHW, so cuDNN first transposes it (`nchwToNhwcKernel`, 0.82 ms). It then writes NHWC output, which the framework transposes back to NCHW (`nhwcToNchwKernel`, 3.12 ms, DRAM 87% of peak). That output transpose moves about 530 MB twice and accounts for roughly 3.1 ms of the 5.93 ms "fprop" bucket.
+- **`min_bias_tanh2_kernel` (1.61 ms) reads the NCHW tensor in a strided pattern.** Each thread walks C=64 channel planes that are H·W floats apart. The kernel is coalesced across pixels but does not use vector loads, and it reads the 530 MB tensor with poor L2 reuse (33% hit rate).
+
+### Change
+
+1. **Keep the activations in channels_last.** Pass `x.contiguous(memory_format=torch.channels_last)` into `F.conv2d`. cuDNN then selects an NHWC kernel and returns a channels_last output, so the `nhwcToNchw` transpose disappears. The input conversion (0.82 ms) remains because the harness supplies NCHW inputs. Later phases can target it.
+2. **Rewrite the reduction for NHWC.** After `y.permute(0,2,3,1)`, `y` is a contiguous `[N*H*W, C]` buffer, so each pixel's 64 channels are one contiguous 256-byte vector. One thread per pixel reads it with 16 `float4` loads. The 32 threads of a warp cover one contiguous 8 KB region across the loop, so DRAM sees sequential traffic.
+3. **Stage the bias in shared memory** as 16 `float4` values, loaded once per block and reused by every thread.
+4. **Use four independent min accumulators** (one per float4 component) to shorten the `fminf` dependency chain, then apply `tanhf(tanhf(·))` once per pixel.
+5. **Return `out.view(N,1,H,W)`** from the `[N*H*W]` buffer. The output stays contiguous.
+
+Add `TORCH_CHECK(C % 4 == 0)` and check that `y` is contiguous after the permute. No fallback path is kept.
+
+### Sketch of the new kernel
+
+```cuda
+__global__ void min_bias_tanh2_nhwc_kernel(const float4* __restrict__ y,
+                                           const float4* __restrict__ bias4,
+                                           float* __restrict__ out,
+                                           int C4, int npix) {
+    __shared__ float4 b_s[16];                 // C4 = 16 for C = 64
+    if (threadIdx.x < C4) b_s[threadIdx.x] = bias4[threadIdx.x];
+    __syncthreads();
+
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pix >= npix) return;
+
+    const float4* row = y + (size_t)pix * C4;
+    float m0 = INFINITY, m1 = INFINITY, m2 = INFINITY, m3 = INFINITY;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        float4 v = __ldg(row + k);
+        float4 b = b_s[k];
+        m0 = fminf(m0, v.x + b.x);
+        m1 = fminf(m1, v.y + b.y);
+        m2 = fminf(m2, v.z + b.z);
+        m3 = fminf(m3, v.w + b.w);
+    }
+    float m = fminf(fminf(m0, m1), fminf(m2, m3));
+    out[pix] = tanhf(tanhf(m));
+}
+```
+
+On the Python side, `forward` becomes: channels_last input → `F.conv2d` (no bias) → `y.permute(0,2,3,1).contiguous()` → `bias.contiguous()` → kernel → `view(N,1,H,W)`.
+
+### Expected effect
+
+- The `nhwcToNchwKernel` (3.12 ms) is removed entirely.
+- The conv path keeps the same NHWC TF32 tensor-core kernel, so its cost stays near the cuDNN kernel time of about 3.4 ms.
+- The reduction drops from 1.61 ms to roughly 0.5 ms because it reads 530 MB of contiguous data near DRAM peak. That is close to the ~0.4 ms bandwidth limit.
+- The 0.82 ms input transpose remains. The GPU total should fall from about 8.4 ms to about 4.7 ms.
+
+Prediction: min_bias_tanh2_kernel: 1.61 ms -> 0.50 ms; total 8.37 ms -> 4.7 ms; because the NCHW output transpose (nhwcToNchwKernel, 3.12 ms) is eliminated and the reduction reads contiguous per-pixel channel vectors instead of strided planes.

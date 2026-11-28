@@ -1,0 +1,42 @@
+## Diagnosis
+
+The profile shows that the 2.1 GB intermediate tensor is the main problem, not any single kernel.
+
+- **Conv output round-trip.** `F.conv2d` writes `y` of shape [128, 64, 254, 254] in FP32, about 2.1 GB. The min kernel then reads all of it back. That write and read account for most of the 3.85 ms conv and the 1.65 ms min kernel. The min kernel is already DRAM-bound at 85% of peak, which matches reading 2.1 GB at 1381 GB/s (about 1.5 ms). The required traffic is only about 570 MB (input read plus a 33 MB output write).
+- **Layout copies.** `x.contiguous(channels_last)` costs 0.99 ms (the `direct_copy` kernel). The cuDNN `convertTensor` kernel (0.87 ms) is layout handling around the NHWC cutlass conv. Together these are 1.86 ms of pure data movement.
+- **Conv efficiency.** The cutlass TF32 kernel runs at about 40 TFLOP/s on 152 GFLOP, well below the 129 TFLOP/s TF32 peak, with 12% occupancy and 244 registers per thread.
+
+The right fix is to stop materializing `y` at all. One kernel should compute the convolution and apply the bias, channel-min, and double tanh as an epilogue, writing only the 33 MB output.
+
+## Selected optimization: Fuse kernels (#5)
+
+Replace `F.conv2d` plus `min_bias_tanh2_nhwc_kernel` with one custom kernel, `fused_conv_min_tanh2_kernel`. The conv is computed inside the kernel with TF32 `wmma` tensor-core fragments, so the epilogue can run in registers. Tensor cores are used only as the compute primitive that makes the fused conv fast enough. This plan does not add a second optimization.
+
+### Changes
+
+1. **Remove the cuDNN path and layout copies.** `ModelNew.forward` passes the original NCHW-contiguous `x` directly to the fused kernel. Drop the `channels_last` conversions, `F.conv2d`, and the `cudnn.benchmark` setting, which no longer applies.
+
+2. **Block and tile layout.**
+   - A block has 4 warps (128 threads) and handles an 8-row by 32-column output tile of one image.
+   - Each warp owns 16 consecutive output pixels in one row (one `wmma` M-tile).
+   - Each block stages the input halo (10 rows by 34 columns by 16 channels, about 22 KB) in shared memory once, reusing it across all 9 kernel offsets.
+
+3. **Weights in shared memory.** Load the weight to shared memory once per block as TF32, in a [144 (k), 64 (out-channel)] layout, where k = (kh*3+kw)*16 + c. The 36 KB is reused for every pixel in the block.
+
+4. **Implicit GEMM with wmma.** Use `wmma::fragment<matrix_a, 16,16,8, tf32, row_major>` and `matrix_b, col_major`. For each kernel offset (kh, kw) and each 8-channel slice, `load_matrix_sync` reads the A tile directly from the shared-memory input tile. Pixels along the row have a stride of 16 floats (the channel count), so `ldm = 16`. Each warp keeps four 16×16 fp32 accumulators, one per 16 output channels. The K loop runs 18 steps of k=8.
+
+5. **Epilogue in registers and shared memory.**
+   - Store the accumulators to a per-warp 16×64 shared scratch buffer.
+   - Each pixel is handled by 2 lanes, each covering 32 channels. Each lane adds the bias in FP32, takes the min over its 32 channels, and the two lanes combine with a shuffle.
+   - Apply `tanh` twice and write one float per pixel, coalesced.
+   - Handle the right edge (254 = 15×16 + 14) with a predicate on the last partial tile.
+
+6. **Numerics.** The original code already ran the conv in TF32 (`allow_tf32 = True`), so accumulating in TF32 with FP32 bias, min, and tanh stays within the same tolerance.
+
+7. **Launch and checks.** Keep `load_inline` with the CUDA source in `cuda_sources`. Keep the C++ prototype in `cpp_sources`. Keep the existing TORCH_CHECKs for CUDA, float32, and contiguity, and add a check that the weight is contiguous.
+
+### Expected outcome
+
+The fused kernel is compute-bound on TF32 mma. At roughly 50% of the 129 TFLOP/s peak it needs about 2.4 to 2.6 ms for 152 GFLOP. Its DRAM traffic (about 570 MB, about 0.4 ms) overlaps with compute. It replaces the cutlass conv (3.85 ms), the min kernel (1.65 ms), the input copy (0.99 ms), and the cuDNN `convertTensor` (0.87 ms). That removes the 2.1 GB intermediate and all layout conversions.
+
+Prediction: fused conv+min+tanh2 kernel (replaces cutlass conv 3.85 ms + min_bias_tanh2 1.65 ms): 5.50 ms -> 2.6 ms; total 7.36 ms -> 2.7 ms; because the 2.1 GB conv output is written and re-read from DRAM, and the NHWC layout copies add 1.86 ms of pure data movement.

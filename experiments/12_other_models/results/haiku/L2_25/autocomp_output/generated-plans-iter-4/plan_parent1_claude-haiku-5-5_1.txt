@@ -1,0 +1,50 @@
+## Diagnosis
+
+The profile shows that about 3.9 ms of the 8.84 ms forward pass is spent on layout conversions, not on math or the reduction:
+
+- `nhwcToNchwKernel`: 3.12 ms (35%). cuDNN runs the convolution in NHWC (`cutlass_tensorop_s1688fprop_optimized_tf32_..._nhwc`), then converts the result back to NCHW because `y` is NCHW.
+- `nchwToNhwcKernel`: 0.82 ms (9%). The NCHW input is converted to NHWC before the convolution.
+
+The fused reduction kernel (1.51 ms, DRAM-bound at 92%) is already near its memory limit. The conversions are pure overhead: they move the tensor through DRAM twice more and do no useful work. Optimization 14 (channels_last layout) removes them. The conv is then fed NHWC data directly and writes NHWC output, and the fused kernel reads that output in its native layout.
+
+## Plan (optimization 14: channels-last layout)
+
+1. **`ModelNew.forward`:** Make the input channels-last and produce a channels-last output from cuDNN. Remove the `y.contiguous()` call, which would silently copy the NHWC tensor back to NCHW.
+   ```python
+   x = x.contiguous(memory_format=torch.channels_last)
+   w = self.conv.weight.contiguous(memory_format=torch.channels_last)
+   y = F.conv2d(x, w, None)          # cuDNN returns an NHWC-strided tensor
+   return _fused_ext.fused_bias_min_tanh(y, self.conv.bias.contiguous())
+   ```
+   The weight is small, so converting it each call is negligible. It could also be converted once in `__init__`.
+
+2. **C++ wrapper:** Replace the `is_contiguous()` check on `y` with `y.is_contiguous(at::MemoryFormat::ChannelsLast)`. Keep the dim, dtype, and bias checks. Output stays `torch::empty({N,1,H,W})`. With one output channel, NCHW and NHWC layouts are identical, so no change is needed there.
+
+3. **Kernel indexing:** In NHWC, each pixel's C channel values are contiguous. Replace the two NCHW kernels (the float4 vector path and the scalar path) with one kernel. Each thread owns one pixel `p` in `[0, N*H*W)`:
+   ```cpp
+   __global__ void fused_bias_min_tanh_nhwc_kernel(const float* __restrict__ y,
+                                                   const float* __restrict__ bias,
+                                                   float* __restrict__ out,
+                                                   int C, int total) {
+       extern __shared__ float sbias[];
+       for (int i = threadIdx.x; i < C; i += blockDim.x) sbias[i] = bias[i];
+       __syncthreads();
+       int p = blockIdx.x * blockDim.x + threadIdx.x;
+       if (p >= total) return;
+       const float* base = y + (size_t)p * C;   // channels of pixel p are contiguous
+       float m = INFINITY;
+       #pragma unroll 8
+       for (int c = 0; c < C; ++c)
+           m = fminf(m, base[c] + sbias[c]);
+       out[p] = tanh2(m);                        // out index p == n*HW + hw
+   }
+   ```
+   Here `total = N*H*W`. The H*W % 4 branch disappears because the vector path depended on NCHW spatial contiguity. Bias stays in shared memory as before.
+
+4. **Scope:** Only the layout and the indexing of the reduction kernel change. The conv algorithm, TF32 settings, `tanh2` math, and bias handling stay the same.
+
+**Validation and risks:** Check that the output matches the original within tolerance on the same inputs. The main risk is that the per-thread strided reads across a warp (stride C×4 bytes) reduce coalescing. If the fused kernel gets slower than about 1.6 ms, the next step would be a shared-memory tile load, which is a separate optimization (phase 5 or later), not part of this change.
+
+**Expected result:** The conv runs natively in NHWC, which is the layout of its fastest tensor-core kernel. The fused kernel's DRAM traffic is unchanged, so it should stay near 1.5 ms. Removing the two conversion kernels saves about 3.9 ms.
+
+Prediction: nhwcToNchw + nchwToNhwc layout conversion kernels: 3.94 ms -> 0 ms; total 8.84 ms -> ~4.9 ms; because the NCHW/NHWC round trip through DRAM around the cuDNN convolution is eliminated by running the conv and the fused reduction in channels-last layout.

@@ -1,0 +1,35 @@
+## Plan: Tensor cores (TF32 WMMA) for the convolution
+
+**Phase 3 of 8. Optimization applied: #8, Use Tensor Cores (wmma APIs) for mixed-precision acceleration.**
+
+### Bottleneck
+
+`aten::cudnn_convolution` takes 25.27 ms of the 26.91 ms GPU time (94%). Nsight Compute shows the kernel is `implicit_convolve_sgemm<float,...>`, a FP32 SIMT kernel. It runs at SM 80% but tensor pipe 1%, with 37% occupancy. The workload is 152.2 GFLOP, so the GPU is doing its FP32 math on CUDA cores instead of on tensor cores. The min/bias/tanh kernel (1.61 ms) is already near DRAM peak (86%), so it is not the target of this phase.
+
+Setting `torch.backends.cudnn.benchmark` or the TF32 flags would only change PyTorch settings, which the evaluator rejects. The fix needs a custom kernel.
+
+### What to change
+
+Replace `F.conv2d` with a custom implicit-GEMM convolution kernel built with `load_inline`. It uses `nvcuda::wmma` with TF32 fragments (16×16×8, FP32 storage, FP32 accumulate). Keep the existing `min_bias_tanh2_kernel` unchanged, so the conv output `y` is still written to global memory in NCHW. Merging the min into the conv epilogue belongs to a later phase.
+
+### Kernel design
+
+- **GEMM mapping:** M = N·OH·OW = 8,258,048 output pixels, N = 64 output channels, K = C_in·3·3 = 144 (divisible by 8, so no K padding).
+- **Weights:** the host passes `w2 = weight.view(64,144).t().contiguous()` (shape [144,64]). It is about 36 KB, so each block stages it once in shared memory, rounding to TF32 when storing.
+- **Block:** 256 threads (8 warps), each covering 16 pixels × 64 channels, which is four 16×16 accumulator fragments per warp. One block handles 128 consecutive flat pixel indices, giving 64,516 blocks.
+- **A-tile (im2col on the fly):** stream K in chunks of 8 with double-buffered shared memory (about 4 KB per buffer). Element (m, k) maps to `x[n, ci, oh+kh, ow+kw]`, where k decomposes into (ci, kh, kw). Threads read along `ow`, so global loads stay coalesced. Pad the shared-memory rows to avoid bank conflicts.
+- **Epilogue:** store the accumulators to shared memory as [64 channels][128 pixels], then write `y[n, c, oh, ow]` with consecutive threads along pixels. Mask the tail because 64,516 is not a multiple of 128, so a block can straddle two images.
+
+### Host-side changes
+
+`ModelNew.forward` computes `w2` from `self.conv.weight` each call, runs the TF32 conv kernel to produce a contiguous `y`, and then calls the existing fused min kernel with `self.conv.bias`. The forward signature and output stay the same.
+
+### Correctness
+
+TF32 keeps a 10-bit mantissa, the same precision as FP16, and accumulates in FP32. With K=144 and the tanh(tanh) output bounded in (−1, 1), the error stays well inside a typical 1e-2 tolerance. Validate against `F.conv2d` on the same inputs before timing.
+
+### Expected gain
+
+The conv has to write 2.12 GB of FP32 output, which is about 1.6 ms at 1381 GB/s. Its TF32 compute floor is about 1.2 ms (152.2 GFLOP at 129 TFLOP/s). A realistic WMMA kernel should land around 3.5 ms, so the conv goes from about 25 ms to about 3.5 ms. The min kernel stays at about 1.6 ms.
+
+Prediction: implicit_convolve_sgemm (cudnn conv) : 25.27 ms -> ~3.5 ms; total 26.91 ms -> ~5.2 ms; because the convolution runs as FP32 SIMT math with 1% tensor-pipe utilization, and moving it onto TF32 tensor cores removes that compute bottleneck.

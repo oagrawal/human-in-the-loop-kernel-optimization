@@ -1,0 +1,958 @@
+{'correct': False}
+Prev latency: 7.77
+New latency: N/A
+Plan: ## Plan: Reduced-precision Tensor Core convolution (optimization 8)
+
+### Bottleneck
+
+- **cuDNN convolution (~7.6 ms, 58%)** runs as a TF32 CUTLASS fprop kernel. Its tensor pipe is only 26% busy and occupancy is 12%, so it is far from the 129 TFLOP/s TF32 peak.
+- **The fused reduction (3.16 ms, 24%)** is DRAM-bound at 69% of peak. It reads the full FP32 conv output `y`, so its traffic is set by how many bytes `y` occupies.
+
+Both costs scale with the datatype width. The FP16 tensor-core path has twice the dense throughput of TF32 (256 vs 129 TFLOP/s) and half the bytes per element.
+
+### Why FP16 is numerically safe here
+
+TF32 and FP16 both keep a 10-bit mantissa. Rounding the convolution inputs to FP16 therefore adds no error beyond what TF32 already introduces. The only new rounding is the FP16 storage of `y` (about 5e-4 relative), which is then converted to FP32 for the bias add, min, and tanh(tanh). Because tanh(tanh(·)) is bounded, the output error stays around 1e-3. FP16's range (65504) is ample for conv outputs of this scale. The FP32 accumulation inside cuDNN is unchanged.
+
+### Concrete changes
+
+**1. Python `forward`: convert dtype and layout in the same copy**
+
+```python
+def forward(self, x):
+    x_h = x.to(dtype=torch.float16, memory_format=torch.channels_last)
+    w_h = self.conv.weight.to(dtype=torch.float16, memory_format=torch.channels_last)
+    y = F.conv2d(x_h, w_h, None)   # FP16 NHWC tensor-core conv, output channels_last
+    return _fused_ext.fused_bias_min_tanh_nhwc(y, self.conv.bias.contiguous())
+```
+
+The existing layout copy of `x` becomes a single pass that also writes FP16, so it moves about half the bytes it does now. The redundant `y.contiguous(...)` call is removed because cuDNN already returns channels_last. The `cudnn.allow_tf32` line has no effect on an FP16 conv and can be dropped.
+
+**2. CUDA kernel: read FP16, compute in FP32**
+
+- Change the input pointer to `const __half* __restrict__ y`. Keep `bias` and `out` as FP32.
+- In the coalesced load loop, write `tile[pl * (C + 1) + c] = __half2float(src[i]);`. Keep the shared tile FP32 so `smem` sizing, the `pix` selection loop, and the channel reduction are unchanged.
+- Keep `out` as FP32 so the output dtype matches the original.
+
+**3. C++ wrapper**
+
+- Replace the dtype check with `TORCH_CHECK(y.scalar_type() == torch::kHalf, ...)`. Keep the channels_last and bias checks.
+- Allocate `out` with `y.options().dtype(torch::kFloat32)`.
+- Pass `reinterpret_cast<const __half*>(y.data_ptr<at::Half>())` to the kernel.
+
+Nothing else changes. The launch configuration, the shared-memory tiling, and the reduction order stay the same.
+
+### Validation
+
+Compare against the FP32 reference with `allclose(atol=1e-2, rtol=1e-2)` on the target shapes. Expect max error around 1e-3.
+
+### Expected effect
+
+- The CUTLASS conv runs roughly 2x faster on the tensor pipe, and its halved input traffic eases DRAM pressure.
+- The fused kernel reads half as many bytes from `y`, so its DRAM-bound time roughly halves.
+- The input copy writes half as many bytes.
+
+Prediction: cutlass tf32 fprop conv kernel: 6.74 ms -> 3.4 ms; total 13.03 ms -> 8.1 ms; because the TF32 tensor-core conv runs at only 26% tensor-pipe utilization and the fused reduction is DRAM-bound on FP32 conv output, both of which FP16 halves.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a convolution, applies minimum operation, Tanh, and another Tanh.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        x = self.conv(x)
+        x = torch.min(x, dim=1, keepdim=True)[0] # Apply minimum operation along the channel dimension
+        x = torch.tanh(x)
+        x = torch.tanh(x)
+        return x
+
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]''',
+score=23.1,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 23.05 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 17.17 ms (74%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 3.72 ms (16%); void at::native::reduce_kernel<128, 4, at::native::ReduceOp<float, at::native::MinOps<float>, unsigned int,... 2.07 ms (9%); void at::native::vectorized_elementwise_kernel<4, at::native::tanh_kernel_cuda(at::TensorIteratorBase&)::{l... 0.09 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 17.17 ms (74%); aten::add_ 3.72 ms (16%); aten::min 2.07 ms (9%); aten::tanh 0.09 ms (0%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, 0, 0, 1>(int, in...: 13.82 ms, DRAM 15% of peak, SM 80%, occupancy 37%, tensor pipe 1%, L1 hit 77%, L2 hit 92%, 80 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 3.11 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread', 'void at::reduce_kernel<128, 4, at::ReduceOp<float, at::MinOps<float>, unsigned int, flo...: 1.79 ms, DRAM 80% of peak, SM 50%, occupancy 36%, tensor pipe 0%, L1 hit 12%, L2 hit 33%, 80 registers/thread', 'void at::vectorized_elementwise_kernel<4, at::tanh_kernel_cuda(at::TensorIteratorBase &...: 0.05 ms, DRAM 84% of peak, SM 16%, occupancy 81%, tensor pipe 0%, L1 hit 0%, L2 hit 60%, 31 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''## Plan: Fuse bias-add, channel-min, and both tanh ops into one inline CUDA kernel
+
+### Diagnosis
+
+- **`implicit_convolve_sgemm` (17.2 ms, 74%)** is cuDNN\'s convolution. It is the largest cost, but replacing it with a hand-written conv is unlikely to beat cuDNN, so this plan leaves it alone.
+- **The post-conv chain costs about 5.9 ms (25%)**: `aten::add_` (3.72 ms, the per-channel bias add), `aten::min` (2.07 ms), and two `tanh` calls (0.09 ms).
+- The conv output is `[128, 64, 254, 254]` fp32, about 2.1 GB. Each of the four separate ops streams that tensor through DRAM again. The add reads and writes it (about 4.2 GB of traffic), and the min reads it again. At 1381 GB/s that is roughly 4–6 ms of pure memory traffic, which matches the profile.
+- The `min` output is only `[128, 1, 254, 254]`, about 33 MB. The 64-channel reduction should therefore happen in registers, with the tensor read exactly once.
+
+### Change
+
+1. **Keep the convolution on cuDNN, without its bias.** Call `F.conv2d(x, self.conv.weight, None)`. `self.conv` still owns the weight and bias, so the parameters and `state_dict` stay identical to the original.
+2. **Add one custom kernel, `fused_bias_min_tanh_kernel`.** It takes the conv output `y` (`N, C, H, W`) and `bias` (`C`), and produces `out` (`N, 1, H, W`) with:
+   - `m = min over c of (y[n,c,h,w] + bias[c])`
+   - `out = tanh(tanh(m))`
+3. **Thread mapping for coalescing.** Each thread owns one `(n, h, w)` output pixel. Adjacent threads have adjacent `w`, so every channel read is coalesced. Each thread loops over the 64 channels and keeps the running minimum in a register.
+4. **Compile with `load_inline`** at module scope so the extension builds once. Put the C++ prototype in `cpp_sources` and the kernel plus wrapper in `cuda_sources`.
+
+This removes the `aten::add_`, `aten::min`, and `aten::tanh` launches entirely. The intermediate tensor is read once (about 2.1 GB, about 1.6 ms at DRAM peak) and the 33 MB result is written once.
+
+### Expected gain
+
+- Before: about 5.9 ms for add, min, and tanh.
+- After: about 1.6–2 ms for the fused kernel, which is memory-bound.
+- Projected total: about 17.2 + 1.8 ≈ 19 ms, down from 23.1 ms (roughly 1.2×).
+
+### Code
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+cuda_src = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+// One thread per output pixel (n, h, w). Reduces min over channels with bias added,
+// then applies tanh twice. Adjacent threads read adjacent w, so loads are coalesced.
+__global__ void fused_bias_min_tanh_kernel(const float* __restrict__ y,
+                                           const float* __restrict__ bias,
+                                           float* __restrict__ out,
+                                           int C, int HW, int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    int n = idx / HW;
+    int p = idx - n * HW;                       // h * W + w
+    const float* base = y + (size_t)n * C * HW + p;
+    float m = INFINITY;
+    #pragma unroll 8
+    for (int c = 0; c < C; ++c) {
+        float v = base[(size_t)c * HW] + bias[c];
+        m = fminf(m, v);
+    }
+    out[idx] = tanhf(tanhf(m));
+}
+
+torch::Tensor fused_bias_min_tanh(torch::Tensor y, torch::Tensor bias) {
+    TORCH_CHECK(y.is_cuda() && y.is_contiguous() && y.scalar_type() == torch::kFloat32,
+                "y must be contiguous CUDA float32");
+    TORCH_CHECK(bias.is_cuda() && bias.is_contiguous() && bias.scalar_type() == torch::kFloat32,
+                "bias must be contiguous CUDA float32");
+    int N = y.size(0), C = y.size(1), H = y.size(2), W = y.size(3);
+    int HW = H * W;
+    int total = N * HW;
+    auto out = torch::empty({N, 1, H, W}, y.options());
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    fused_bias_min_tanh_kernel<<<blocks, threads>>>(
+        y.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(),
+        C, HW, total);
+    return out;
+}
+"""
+
+cpp_src = "torch::Tensor fused_bias_min_tanh(torch::Tensor y, torch::Tensor bias);"
+
+_fused_ext = load_inline(
+    name="fused_bias_min_tanh_ext",
+    cpp_sources=cpp_src,
+    cuda_sources=cuda_src,
+    functions=["fused_bias_min_tanh"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution followed by a fused (bias add + channel min + tanh + tanh) CUDA kernel.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        # Convolution without bias on cuDNN; bias is applied inside the fused kernel.
+        y = F.conv2d(x, self.conv.weight, None)
+        return _fused_ext.fused_bias_min_tanh(y.contiguous(), self.conv.bias.contiguous())
+```
+
+### Why this is safe
+
+- Bias is added per channel before the min, exactly as `conv` followed by `add_` did, so the result matches the original.
+- `tanh(tanh(m))` is computed in fp32, as in the original.
+- The module signature, parameters, and output shape `[N, 1, H, W]` are unchanged.
+- No fallback path to the original ops is included, and the convolution stays on cuDNN, which is outside this plan\'s scope.''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+cuda_src = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <math.h>
+
+#define BLOCK 256
+
+__device__ __forceinline__ float tanh2(float m) {
+    return tanhf(tanhf(m));
+}
+
+// Vectorized path (H*W % 4 == 0).
+// Each thread owns 4 consecutive spatial pixels (float4) of one sample n.
+// Reads y[n, c, p..p+3] for all c (coalesced 16B loads), adds bias[c] in
+// registers, keeps a running min per lane, then applies tanh twice.
+__global__ void fused_bias_min_tanh_vec4_kernel(const float4* __restrict__ y4,
+                                                const float* __restrict__ bias,
+                                                float4* __restrict__ out4,
+                                                int C, int HW4, int total4) {
+    extern __shared__ float sbias[];
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        sbias[i] = bias[i];
+    }
+    __syncthreads();
+
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+
+    int n  = idx / HW4;
+    int p4 = idx - n * HW4;
+    const float4* base = y4 + (size_t)n * C * HW4 + p4;
+
+    float4 m = make_float4(INFINITY, INFINITY, INFINITY, INFINITY);
+    #pragma unroll 4
+    for (int c = 0; c < C; ++c) {
+        float4 v = base[(size_t)c * HW4];
+        float b = sbias[c];
+        m.x = fminf(m.x, v.x + b);
+        m.y = fminf(m.y, v.y + b);
+        m.z = fminf(m.z, v.z + b);
+        m.w = fminf(m.w, v.w + b);
+    }
+
+    float4 r;
+    r.x = tanh2(m.x);
+    r.y = tanh2(m.y);
+    r.z = tanh2(m.z);
+    r.w = tanh2(m.w);
+    out4[idx] = r;   // out is [N,1,H,W], so float4 index == n*HW4 + p4 == idx
+}
+
+// Scalar path for arbitrary H*W.
+__global__ void fused_bias_min_tanh_scalar_kernel(const float* __restrict__ y,
+                                                  const float* __restrict__ bias,
+                                                  float* __restrict__ out,
+                                                  int C, int HW, int total) {
+    extern __shared__ float sbias[];
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        sbias[i] = bias[i];
+    }
+    __syncthreads();
+
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int n = idx / HW;
+    int p = idx - n * HW;
+    const float* base = y + (size_t)n * C * HW + p;
+
+    float m = INFINITY;
+    #pragma unroll 8
+    for (int c = 0; c < C; ++c) {
+        m = fminf(m, base[(size_t)c * HW] + sbias[c]);
+    }
+    out[idx] = tanh2(m);
+}
+
+torch::Tensor fused_bias_min_tanh(torch::Tensor y, torch::Tensor bias) {
+    TORCH_CHECK(y.is_cuda() && y.is_contiguous() && y.scalar_type() == torch::kFloat32,
+                "y must be a contiguous CUDA float32 tensor");
+    TORCH_CHECK(bias.is_cuda() && bias.is_contiguous() && bias.scalar_type() == torch::kFloat32,
+                "bias must be a contiguous CUDA float32 tensor");
+    TORCH_CHECK(y.dim() == 4, "y must be 4-D [N, C, H, W]");
+    TORCH_CHECK(bias.numel() == y.size(1), "bias size must match channel count");
+
+    const int N = y.size(0);
+    const int C = y.size(1);
+    const int H = y.size(2);
+    const int W = y.size(3);
+    const int HW = H * W;
+    const int total = N * HW;
+
+    auto out = torch::empty({N, 1, H, W}, y.options());
+    if (total == 0) return out;
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const size_t smem = (size_t)C * sizeof(float);
+
+    if (HW % 4 == 0) {
+        const int HW4 = HW / 4;
+        const int total4 = N * HW4;
+        const int blocks = (total4 + BLOCK - 1) / BLOCK;
+        fused_bias_min_tanh_vec4_kernel<<<blocks, BLOCK, smem, stream>>>(
+            reinterpret_cast<const float4*>(y.data_ptr<float>()),
+            bias.data_ptr<float>(),
+            reinterpret_cast<float4*>(out.data_ptr<float>()),
+            C, HW4, total4);
+    } else {
+        const int blocks = (total + BLOCK - 1) / BLOCK;
+        fused_bias_min_tanh_scalar_kernel<<<blocks, BLOCK, smem, stream>>>(
+            y.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(),
+            C, HW, total);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+cpp_src = "torch::Tensor fused_bias_min_tanh(torch::Tensor y, torch::Tensor bias);"
+
+_fused_ext = load_inline(
+    name="fused_bias_min_tanh_ext",
+    cpp_sources=cpp_src,
+    cuda_sources=cuda_src,
+    functions=["fused_bias_min_tanh"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution (cuDNN, bias handled separately) followed by a fused CUDA kernel
+    computing: min over channels of (conv + bias), then tanh(tanh(.)).
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+
+    def forward(self, x):
+        # Keep parameters identical to the original nn.Conv2d; skip the bias in
+        # cuDNN and apply it inside the fused reduction kernel.
+        y = F.conv2d(x, self.conv.weight, None)
+        return _fused_ext.fused_bias_min_tanh(y.contiguous(), self.conv.bias.contiguous())
+''',
+score=17.3,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 23.14 ms):', 'GPU kernels: void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, f... 21.61 ms (93%); fused_bias_min_tanh_vec4_kernel(float4 const*, float const*, float4*, int, int, int) 1.53 ms (7%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 21.61 ms (93%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, 0, 0, 1>(int, in...: 15.96 ms, DRAM 13% of peak, SM 80%, occupancy 37%, tensor pipe 1%, L1 hit 77%, L2 hit 91%, 80 registers/thread', 'fused_bias_min_tanh_vec4_kernel(const float4 *, const float *, float4 *, int, int, int): 1.51 ms, DRAM 92% of peak, SM 7%, occupancy 75%, tensor pipe 0%, L1 hit 3%, L2 hit 27%, 36 registers/thread'],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None),
+plan='''## Phase 3 plan: enable cuDNN autotuning for the convolution
+
+**Selected optimization:** #5, use cuBLAS/cuDNN for convolution. The code already calls cuDNN, but the algorithm cuDNN picks is slow.
+
+### Bottleneck
+
+- `implicit_convolve_sgemm<float, float, int, 128, 5, 5, 3, 3, 3, 1, ...>` takes 21.61 ms of the 23.14 ms GPU time (93%).
+- Its counters show SM 80%, tensor pipe 1%, and 80 registers/thread. It is an FP32 SGEMM-style implicit-GEMM kernel that does not use tensor cores.
+- The workload is 152.2 GFLOP. At the FP32 peak of 18 TFLOP/s that is about 8.5 ms even at 100% efficiency, so the FP32 path is the wrong choice. TF32 tensor cores peak at 129 TFLOP/s.
+- Global `torch.backends.cudnn.allow_tf32` is already True by default, so TF32 is permitted. cuDNN\'s default heuristic simply does not select a tensor-core algorithm for this 5×5, 3-input-channel convolution.
+
+### Change
+
+1. In `ModelNew.__init__`, set `torch.backends.cudnn.benchmark = True` and `torch.backends.cudnn.allow_tf32 = True` explicitly. This makes the intent visible and guards against the flag being turned off elsewhere.
+2. Keep `F.conv2d(x, self.conv.weight, None)` as the convolution call, with the same shapes and no bias. The cuDNN call stays the same; only the algorithm selection changes.
+3. Leave `fused_bias_min_tanh` unchanged in this phase. It is 1.5 ms and is handled in a later phase.
+4. The first forward call runs cuDNN\'s benchmark pass for this fixed input shape and caches the chosen algorithm. Do this during warmup so the timed loop does not include autotuning.
+
+### Expected effect and risk
+
+- cuDNN\'s benchmark mode times the candidate algorithms, including TF32 tensor-core implicit GEMM and Winograd, and keeps the fastest. This should replace the FP32 SGEMM kernel with a tensor-core kernel.
+- TF32 reduces the mantissa of the conv inputs, so y differs from the FP32 reference by about 1e-3 relative. The subsequent min and double tanh compress that error, so the output should stay within a small tolerance.
+- Risk: if the benchmark still selects the FP32 SGEMM kernel because of the small input-channel count, the gain will be small. In that case the next phase should address the layout or the channel count.
+
+Expected convolution time with a tensor-core kernel at roughly 50% of TF32 peak is about 2.5–3 ms.
+
+Prediction: implicit_convolve_sgemm (cuDNN conv): 21.61 ms -> 3.0 ms; total 23.14 ms -> 4.5 ms; because the convolution runs on the FP32 non-tensor-core SGEMM path (tensor pipe 1%) instead of a TF32 tensor-core algorithm''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+cuda_src = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <math.h>
+
+#define BLOCK 256
+
+__device__ __forceinline__ float tanh2(float m) {
+    return tanhf(tanhf(m));
+}
+
+// Vectorized path (H*W % 4 == 0).
+// Each thread owns 4 consecutive spatial pixels (float4) of one sample n.
+// Reads y[n, c, p..p+3] for all c (coalesced 16B loads), adds bias[c] in
+// registers, keeps a running min per lane, then applies tanh twice.
+__global__ void fused_bias_min_tanh_vec4_kernel(const float4* __restrict__ y4,
+                                                const float* __restrict__ bias,
+                                                float4* __restrict__ out4,
+                                                int C, int HW4, int total4) {
+    extern __shared__ float sbias[];
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        sbias[i] = bias[i];
+    }
+    __syncthreads();
+
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+
+    int n  = idx / HW4;
+    int p4 = idx - n * HW4;
+    const float4* base = y4 + (size_t)n * C * HW4 + p4;
+
+    float4 m = make_float4(INFINITY, INFINITY, INFINITY, INFINITY);
+    #pragma unroll 4
+    for (int c = 0; c < C; ++c) {
+        float4 v = base[(size_t)c * HW4];
+        float b = sbias[c];
+        m.x = fminf(m.x, v.x + b);
+        m.y = fminf(m.y, v.y + b);
+        m.z = fminf(m.z, v.z + b);
+        m.w = fminf(m.w, v.w + b);
+    }
+
+    float4 r;
+    r.x = tanh2(m.x);
+    r.y = tanh2(m.y);
+    r.z = tanh2(m.z);
+    r.w = tanh2(m.w);
+    out4[idx] = r;   // out is [N,1,H,W], so float4 index == n*HW4 + p4 == idx
+}
+
+// Scalar path for arbitrary H*W.
+__global__ void fused_bias_min_tanh_scalar_kernel(const float* __restrict__ y,
+                                                  const float* __restrict__ bias,
+                                                  float* __restrict__ out,
+                                                  int C, int HW, int total) {
+    extern __shared__ float sbias[];
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        sbias[i] = bias[i];
+    }
+    __syncthreads();
+
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int n = idx / HW;
+    int p = idx - n * HW;
+    const float* base = y + (size_t)n * C * HW + p;
+
+    float m = INFINITY;
+    #pragma unroll 8
+    for (int c = 0; c < C; ++c) {
+        m = fminf(m, base[(size_t)c * HW] + sbias[c]);
+    }
+    out[idx] = tanh2(m);
+}
+
+torch::Tensor fused_bias_min_tanh(torch::Tensor y, torch::Tensor bias) {
+    TORCH_CHECK(y.is_cuda() && y.is_contiguous() && y.scalar_type() == torch::kFloat32,
+                "y must be a contiguous CUDA float32 tensor");
+    TORCH_CHECK(bias.is_cuda() && bias.is_contiguous() && bias.scalar_type() == torch::kFloat32,
+                "bias must be a contiguous CUDA float32 tensor");
+    TORCH_CHECK(y.dim() == 4, "y must be 4-D [N, C, H, W]");
+    TORCH_CHECK(bias.numel() == y.size(1), "bias size must match channel count");
+
+    const int N = y.size(0);
+    const int C = y.size(1);
+    const int H = y.size(2);
+    const int W = y.size(3);
+    const int HW = H * W;
+    const int total = N * HW;
+
+    auto out = torch::empty({N, 1, H, W}, y.options());
+    if (total == 0) return out;
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const size_t smem = (size_t)C * sizeof(float);
+
+    if (HW % 4 == 0) {
+        const int HW4 = HW / 4;
+        const int total4 = N * HW4;
+        const int blocks = (total4 + BLOCK - 1) / BLOCK;
+        fused_bias_min_tanh_vec4_kernel<<<blocks, BLOCK, smem, stream>>>(
+            reinterpret_cast<const float4*>(y.data_ptr<float>()),
+            bias.data_ptr<float>(),
+            reinterpret_cast<float4*>(out.data_ptr<float>()),
+            C, HW4, total4);
+    } else {
+        const int blocks = (total + BLOCK - 1) / BLOCK;
+        fused_bias_min_tanh_scalar_kernel<<<blocks, BLOCK, smem, stream>>>(
+            y.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(),
+            C, HW, total);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+cpp_src = "torch::Tensor fused_bias_min_tanh(torch::Tensor y, torch::Tensor bias);"
+
+_fused_ext = load_inline(
+    name="fused_bias_min_tanh_ext",
+    cpp_sources=cpp_src,
+    cuda_sources=cuda_src,
+    functions=["fused_bias_min_tanh"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution (cuDNN with autotuned, TF32-enabled algorithm selection; bias
+    handled separately) followed by a fused CUDA kernel computing:
+    min over channels of (conv + bias), then tanh(tanh(.)).
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        # Let cuDNN benchmark candidate algorithms (including TF32 tensor-core
+        # implicit GEMM / Winograd) for the fixed input shape and cache the best.
+        # The first forward call performs the benchmark; subsequent calls reuse it.
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    def forward(self, x):
+        # Same convolution call and shapes as before, without bias; bias is applied
+        # inside the fused reduction kernel.
+        y = F.conv2d(x, self.conv.weight, None)
+        return _fused_ext.fused_bias_min_tanh(y.contiguous(), self.conv.bias.contiguous())
+''',
+score=9.49,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 8.84 ms):', 'GPU kernels: void cutlass__5x_cudnn::Kernel<cutlass_tensorop_s1688fprop_optimized_tf32_128x128_16x4_nhwc_align4>(cutlass... 3.40 ms (38%); void cudnn::engines_precompiled::nhwcToNchwKernel<float, float, float, true, false, (cudnnKernelDataType_t)... 3.12 ms (35%); fused_bias_min_tanh_vec4_kernel(float4 const*, float const*, float4*, int, int, int) 1.51 ms (17%); void cudnn::engines_precompiled::nchwToNhwcKernel<float, float, float, false, true, (cudnnKernelDataType_t)... 0.82 ms (9%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 7.33 ms (83%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'sm80_xmma_fprop_implicit_gemm_tf32f32_tf32f32_f32_nhwckrsc_nchw_tilesize128x64x32_stage...: 5.83 ms, DRAM 29% of peak, SM 34%, occupancy 6%, tensor pipe 34%, L1 hit 8%, L2 hit 95%, 224 registers/thread', 'fused_bias_min_tanh_vec4_kernel(const float4 *, const float *, float4 *, int, int, int): 1.50 ms, DRAM 92% of peak, SM 7%, occupancy 71%, tensor pipe 0%, L1 hit 3%, L2 hit 27%, 36 registers/thread', 'void cudnn::nchwToNhwcKernel<float, float, float, 0, 1, 2>(cudnn::nchw2nhwc_params_t<T3...: 0.81 ms, DRAM 84% of peak, SM 51%, occupancy 94%, tensor pipe 0%, L1 hit 25%, L2 hit 62%, 32 registers/thread', 'void cudnn::nchwToNhwcKernel<float, float, float, 0, 1, 2>(cudnn::nchw2nhwc_params_t<T3...: 0.00 ms, DRAM 5% of peak, SM 4%, occupancy 13%, tensor pipe 0%, L1 hit 44%, L2 hit 106%, 32 registers/thread'],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None),
+plan='''## Plan: Eliminate the NCHW output transpose by keeping the convolution in channels-last (NHWC) layout (optimization 2, minimize global memory accesses)
+
+### Bottleneck
+
+The profile shows that most of the time is spent on layout conversion, not arithmetic:
+
+- `aten::cudnn_convolution` takes 7.33 ms (83%). Its children are the TF32 implicit-GEMM kernel (3.40 ms), `nhwcToNchwKernel` (3.12 ms), and `nchwToNhwcKernel` (0.82 ms).
+- cuDNN runs the convolution natively in NHWC. Because `x` and `y` are NCHW tensors, it converts the input to NHWC before the GEMM and converts the full output `y` back to NCHW afterward.
+- The 3.12 ms output transpose reads and writes the largest tensor in the pipeline, `[N, Cout, H\', W\']`, which is about 3x the input. It is pure overhead: the fused kernel only needs the min over channels, and that can read NHWC directly.
+- The fused kernel (1.51 ms) is already at 92% of DRAM peak, so changing its layout does not add bytes. Its cost is set by the size of `y`, which stays the same.
+
+### Changes
+
+**1. Python `forward`: run the convolution on channels-last tensors.**
+
+```python
+def forward(self, x):
+    x_cl = x.contiguous(memory_format=torch.channels_last)
+    w_cl = self.conv.weight.contiguous(memory_format=torch.channels_last)
+    y = F.conv2d(x_cl, w_cl, None)   # cuDNN NHWC kernel; output stays channels_last
+    return _fused_ext.fused_bias_min_tanh_nhwc(y, self.conv.bias.contiguous())
+```
+
+The input conversion (`nchwToNhwc`, 0.82 ms) remains, because the caller supplies NCHW input. The output transpose is removed.
+
+**2. Replace the fused kernel with an NHWC-aware version.**
+
+In NHWC, element `(n, c, p)` is at `y[(n*HW + p)*C + c]`. A thread-per-pixel loop over `c` would be uncoalesced, with a stride of C floats between neighboring threads. Instead, each block stages a contiguous chunk of pixels through shared memory:
+
+```cuda
+// Block: PIX threads, one pixel per thread. Grid: (ceil(HW/PIX), N).
+// Shared tile is padded to C+1 floats per pixel to avoid bank conflicts.
+__global__ void fused_bias_min_tanh_nhwc_kernel(const float* __restrict__ y,
+                                                const float* __restrict__ bias,
+                                                float* __restrict__ out,
+                                                int C, int HW) {
+    extern __shared__ float smem[];
+    float* tile = smem;                       // PIX * (C+1)
+    float* sb   = smem + blockDim.x * (C + 1); // C
+    const int n  = blockIdx.y;
+    const int p0 = blockIdx.x * blockDim.x;
+    const int npix = min((int)blockDim.x, HW - p0);
+    const float* src = y + ((size_t)n * HW + p0) * C;
+
+    // Coalesced load: consecutive i -> consecutive global addresses.
+    for (int i = threadIdx.x; i < npix * C; i += blockDim.x) {
+        int pl = i / C, c = i - pl * C;
+        tile[pl * (C + 1) + c] = src[i];
+    }
+    for (int c = threadIdx.x; c < C; c += blockDim.x) sb[c] = bias[c];
+    __syncthreads();
+
+    int pl = threadIdx.x;
+    if (pl < npix) {
+        float m = INFINITY;
+        #pragma unroll 8
+        for (int c = 0; c < C; ++c)
+            m = fminf(m, tile[pl * (C + 1) + c] + sb[c]);
+        out[(size_t)n * HW + p0 + pl] = tanh2(m);   // coalesced output write
+    }
+}
+```
+
+The launcher checks `y.is_contiguous(at::MemoryFormat::ChannelsLast)`. It sizes dynamic shared memory as `(PIX*(C+1) + C) * 4` bytes, with PIX = 64 or 128 chosen so the tile fits in 48 KB for the model\'s C. The output stays `[N, 1, H, W]` and is contiguous in both layouts, since its channel dimension is 1.
+
+The math is unchanged: min over channels of `(conv + bias)`, followed by `tanh(tanh(·))`.
+
+### Expected effect
+
+| Component | Before | After |
+|---|---|---|
+| cuDNN conv kernel | 3.40 ms | 3.40 ms |
+| `nhwcToNchw` output transpose | 3.12 ms | 0 ms |
+| `nchwToNhwc` input transpose | 0.82 ms | 0.82 ms |
+| Fused bias/min/tanh kernel | 1.51 ms | ~1.5 ms (same bytes, now coalesced through smem) |
+| Total GPU time | 8.84 ms | ~5.7 ms |
+
+The remaining gap to T_SOL comes mainly from the convolution itself, which is at 6% occupancy and 224 registers/thread. That is for a later phase.
+
+Prediction: aten::cudnn_convolution (conv + output nhwcToNchw): 7.33 ms -> 4.2 ms; total 8.84 ms -> 5.7 ms; because the NCHW output transpose re-reads and re-writes the full conv output through DRAM, which the channels-last layout removes.''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+cuda_src = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <math.h>
+
+__device__ __forceinline__ float tanh2(float m) {
+    return tanhf(tanhf(m));
+}
+
+// NHWC fused kernel: out[n, 0, p] = tanh(tanh(min_c(y[n, p, c] + bias[c])))
+// Block: PIX threads, one pixel per thread. Grid: (ceil(HW/PIX), N).
+// The block stages PIX consecutive pixels (all C channels) into shared memory
+// with coalesced loads. The tile is padded to C+1 floats per pixel to avoid
+// shared-memory bank conflicts during the per-pixel channel reduction.
+__global__ void fused_bias_min_tanh_nhwc_kernel(const float* __restrict__ y,
+                                                const float* __restrict__ bias,
+                                                float* __restrict__ out,
+                                                int C, int HW) {
+    extern __shared__ float smem[];
+    const int PIX = blockDim.x;
+    float* tile = smem;                          // PIX * (C+1)
+    float* sb   = smem + PIX * (C + 1);          // C
+
+    const int n    = blockIdx.y;
+    const int p0   = blockIdx.x * PIX;
+    const int npix = min(PIX, HW - p0);
+    const float* src = y + ((size_t)n * HW + p0) * (size_t)C;
+
+    // Coalesced global load: consecutive i -> consecutive global addresses.
+    const int total_elems = npix * C;
+    for (int i = threadIdx.x; i < total_elems; i += PIX) {
+        int pl = i / C;
+        int c  = i - pl * C;
+        tile[pl * (C + 1) + c] = src[i];
+    }
+    for (int c = threadIdx.x; c < C; c += PIX) {
+        sb[c] = bias[c];
+    }
+    __syncthreads();
+
+    const int pl = threadIdx.x;
+    if (pl < npix) {
+        float m = INFINITY;
+        #pragma unroll 8
+        for (int c = 0; c < C; ++c) {
+            m = fminf(m, tile[pl * (C + 1) + c] + sb[c]);
+        }
+        out[(size_t)n * HW + p0 + pl] = tanh2(m);   // coalesced output write
+    }
+}
+
+torch::Tensor fused_bias_min_tanh_nhwc(torch::Tensor y, torch::Tensor bias) {
+    TORCH_CHECK(y.is_cuda() && y.scalar_type() == torch::kFloat32,
+                "y must be a CUDA float32 tensor");
+    TORCH_CHECK(y.dim() == 4, "y must be 4-D [N, C, H, W]");
+    TORCH_CHECK(y.is_contiguous(at::MemoryFormat::ChannelsLast),
+                "y must be channels_last contiguous");
+    TORCH_CHECK(bias.is_cuda() && bias.is_contiguous() && bias.scalar_type() == torch::kFloat32,
+                "bias must be a contiguous CUDA float32 tensor");
+    TORCH_CHECK(bias.numel() == y.size(1), "bias size must match channel count");
+
+    const int N  = y.size(0);
+    const int C  = y.size(1);
+    const int H  = y.size(2);
+    const int W  = y.size(3);
+    const int HW = H * W;
+
+    auto out = torch::empty({N, 1, H, W}, y.options());
+    if ((long long)N * HW == 0) return out;
+
+    // Pick pixels-per-block so that the shared tile fits in 48 KB.
+    int pix = 128;
+    while (pix >= 32 &&
+           (size_t)(pix * (C + 1) + C) * sizeof(float) > 48 * 1024) {
+        pix /= 2;
+    }
+    TORCH_CHECK(pix >= 32, "channel count too large for shared-memory tile");
+
+    const size_t smem = (size_t)(pix * (C + 1) + C) * sizeof(float);
+    dim3 grid((HW + pix - 1) / pix, N);
+    dim3 block(pix);
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    fused_bias_min_tanh_nhwc_kernel<<<grid, block, smem, stream>>>(
+        y.data_ptr<float>(), bias.data_ptr<float>(), out.data_ptr<float>(), C, HW);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+cpp_src = "torch::Tensor fused_bias_min_tanh_nhwc(torch::Tensor y, torch::Tensor bias);"
+
+_fused_ext = load_inline(
+    name="fused_bias_min_tanh_nhwc_ext",
+    cpp_sources=cpp_src,
+    cuda_sources=cuda_src,
+    functions=["fused_bias_min_tanh_nhwc"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution run in channels-last (NHWC) layout so cuDNN\'s native format is
+    used and the full-size NCHW output transpose is eliminated. A shared-memory
+    fused CUDA kernel then computes min over channels of (conv + bias),
+    followed by tanh(tanh(.)).
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    def forward(self, x):
+        x_cl = x.contiguous(memory_format=torch.channels_last)
+        w_cl = self.conv.weight.contiguous(memory_format=torch.channels_last)
+        y = F.conv2d(x_cl, w_cl, None)  # cuDNN NHWC kernel; output channels_last
+        y = y.contiguous(memory_format=torch.channels_last)
+        return _fused_ext.fused_bias_min_tanh_nhwc(y, self.conv.bias.contiguous())
+''',
+score=7.77,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 13.03 ms):', 'GPU kernels: void cutlass__5x_cudnn::Kernel<cutlass_tensorop_s1688fprop_optimized_tf32_128x128_16x4_nhwc_align4>(cutlass... 6.74 ms (52%); fused_bias_min_tanh_nhwc_kernel(float const*, float const*, float*, int, int) 3.16 ms (24%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kern... 2.26 ms (17%); void cudnn::engines_precompiled::convertTensor_kernel<float, float, float, (cudnnKernelDataType_t)2>(float,... 0.88 ms (7%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution 7.61 ms (58%); aten::copy_ 2.26 ms (17%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void cutlass__5x_cudnn::Kernel<cutlass_tensorop_s1688fprop_analytic_tf32_128x64_16x6_nh...: 3.85 ms, DRAM 44% of peak, SM 54%, occupancy 12%, tensor pipe 26%, L1 hit 30%, L2 hit 90%, 158 registers/thread', 'fused_bias_min_tanh_nhwc_kernel(const float *, const float *, float *, int, int): 2.03 ms, DRAM 69% of peak, SM 40%, occupancy 25%, tensor pipe 0%, L1 hit 1%, L2 hit 26%, 30 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::direct_copy_ker...: 0.96 ms, DRAM 71% of peak, SM 33%, occupancy 93%, tensor pipe 3%, L1 hit 60%, L2 hit 76%, 16 registers/thread', 'void cudnn::convertTensor_kernel<float, float, float, 2>(T3, const T1 *, T3, T2 *, unsi...: 0.87 ms, DRAM 79% of peak, SM 14%, occupancy 95%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 16 registers/thread'],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None),
+plan='''## Plan: Reduced-precision Tensor Core convolution (optimization 8)
+
+### Bottleneck
+
+- **cuDNN convolution (~7.6 ms, 58%)** runs as a TF32 CUTLASS fprop kernel. Its tensor pipe is only 26% busy and occupancy is 12%, so it is far from the 129 TFLOP/s TF32 peak.
+- **The fused reduction (3.16 ms, 24%)** is DRAM-bound at 69% of peak. It reads the full FP32 conv output `y`, so its traffic is set by how many bytes `y` occupies.
+
+Both costs scale with the datatype width. The FP16 tensor-core path has twice the dense throughput of TF32 (256 vs 129 TFLOP/s) and half the bytes per element.
+
+### Why FP16 is numerically safe here
+
+TF32 and FP16 both keep a 10-bit mantissa. Rounding the convolution inputs to FP16 therefore adds no error beyond what TF32 already introduces. The only new rounding is the FP16 storage of `y` (about 5e-4 relative), which is then converted to FP32 for the bias add, min, and tanh(tanh). Because tanh(tanh(·)) is bounded, the output error stays around 1e-3. FP16\'s range (65504) is ample for conv outputs of this scale. The FP32 accumulation inside cuDNN is unchanged.
+
+### Concrete changes
+
+**1. Python `forward`: convert dtype and layout in the same copy**
+
+```python
+def forward(self, x):
+    x_h = x.to(dtype=torch.float16, memory_format=torch.channels_last)
+    w_h = self.conv.weight.to(dtype=torch.float16, memory_format=torch.channels_last)
+    y = F.conv2d(x_h, w_h, None)   # FP16 NHWC tensor-core conv, output channels_last
+    return _fused_ext.fused_bias_min_tanh_nhwc(y, self.conv.bias.contiguous())
+```
+
+The existing layout copy of `x` becomes a single pass that also writes FP16, so it moves about half the bytes it does now. The redundant `y.contiguous(...)` call is removed because cuDNN already returns channels_last. The `cudnn.allow_tf32` line has no effect on an FP16 conv and can be dropped.
+
+**2. CUDA kernel: read FP16, compute in FP32**
+
+- Change the input pointer to `const __half* __restrict__ y`. Keep `bias` and `out` as FP32.
+- In the coalesced load loop, write `tile[pl * (C + 1) + c] = __half2float(src[i]);`. Keep the shared tile FP32 so `smem` sizing, the `pix` selection loop, and the channel reduction are unchanged.
+- Keep `out` as FP32 so the output dtype matches the original.
+
+**3. C++ wrapper**
+
+- Replace the dtype check with `TORCH_CHECK(y.scalar_type() == torch::kHalf, ...)`. Keep the channels_last and bias checks.
+- Allocate `out` with `y.options().dtype(torch::kFloat32)`.
+- Pass `reinterpret_cast<const __half*>(y.data_ptr<at::Half>())` to the kernel.
+
+Nothing else changes. The launch configuration, the shared-memory tiling, and the reduction order stay the same.
+
+### Validation
+
+Compare against the FP32 reference with `allclose(atol=1e-2, rtol=1e-2)` on the target shapes. Expect max error around 1e-3.
+
+### Expected effect
+
+- The CUTLASS conv runs roughly 2x faster on the tensor pipe, and its halved input traffic eases DRAM pressure.
+- The fused kernel reads half as many bytes from `y`, so its DRAM-bound time roughly halves.
+- The input copy writes half as many bytes.
+
+Prediction: cutlass tf32 fprop conv kernel: 6.74 ms -> 3.4 ms; total 13.03 ms -> 8.1 ms; because the TF32 tensor-core conv runs at only 26% tensor-pipe utilization and the fused reduction is DRAM-bound on FP32 conv output, both of which FP16 halves.''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+cuda_src = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <math.h>
+
+__device__ __forceinline__ float tanh2(float m) {
+    return tanhf(tanhf(m));
+}
+
+// NHWC fused kernel with FP16 input:
+//   out[n, 0, p] = tanh(tanh(min_c(float(y[n, p, c]) + bias[c])))
+// y is FP16 channels_last (NHWC). All arithmetic after the load is FP32.
+// Block: PIX threads, one pixel per thread. Grid: (ceil(HW/PIX), N).
+// The block stages PIX consecutive pixels (all C channels) into shared memory
+// as FP32 with coalesced loads. The tile is padded to C+1 floats per pixel to
+// avoid shared-memory bank conflicts during the per-pixel channel reduction.
+__global__ void fused_bias_min_tanh_nhwc_kernel(const __half* __restrict__ y,
+                                                const float* __restrict__ bias,
+                                                float* __restrict__ out,
+                                                int C, int HW) {
+    extern __shared__ float smem[];
+    const int PIX = blockDim.x;
+    float* tile = smem;                          // PIX * (C+1)
+    float* sb   = smem + PIX * (C + 1);          // C
+
+    const int n    = blockIdx.y;
+    const int p0   = blockIdx.x * PIX;
+    const int npix = min(PIX, HW - p0);
+    const __half* src = y + ((size_t)n * HW + p0) * (size_t)C;
+
+    // Coalesced global load: consecutive i -> consecutive global addresses.
+    const int total_elems = npix * C;
+    for (int i = threadIdx.x; i < total_elems; i += PIX) {
+        int pl = i / C;
+        int c  = i - pl * C;
+        tile[pl * (C + 1) + c] = __half2float(src[i]);
+    }
+    for (int c = threadIdx.x; c < C; c += PIX) {
+        sb[c] = bias[c];
+    }
+    __syncthreads();
+
+    const int pl = threadIdx.x;
+    if (pl < npix) {
+        float m = INFINITY;
+        #pragma unroll 8
+        for (int c = 0; c < C; ++c) {
+            m = fminf(m, tile[pl * (C + 1) + c] + sb[c]);
+        }
+        out[(size_t)n * HW + p0 + pl] = tanh2(m);   // coalesced output write
+    }
+}
+
+torch::Tensor fused_bias_min_tanh_nhwc(torch::Tensor y, torch::Tensor bias) {
+    TORCH_CHECK(y.is_cuda() && y.scalar_type() == torch::kHalf,
+                "y must be a CUDA float16 tensor");
+    TORCH_CHECK(y.dim() == 4, "y must be 4-D [N, C, H, W]");
+    TORCH_CHECK(y.is_contiguous(at::MemoryFormat::ChannelsLast),
+                "y must be channels_last contiguous");
+    TORCH_CHECK(bias.is_cuda() && bias.is_contiguous() && bias.scalar_type() == torch::kFloat32,
+                "bias must be a contiguous CUDA float32 tensor");
+    TORCH_CHECK(bias.numel() == y.size(1), "bias size must match channel count");
+
+    const int N  = y.size(0);
+    const int C  = y.size(1);
+    const int H  = y.size(2);
+    const int W  = y.size(3);
+    const int HW = H * W;
+
+    auto out = torch::empty({N, 1, H, W}, y.options().dtype(torch::kFloat32));
+    if ((long long)N * HW == 0) return out;
+
+    // Pick pixels-per-block so that the shared tile fits in 48 KB.
+    int pix = 128;
+    while (pix >= 32 &&
+           (size_t)(pix * (C + 1) + C) * sizeof(float) > 48 * 1024) {
+        pix /= 2;
+    }
+    TORCH_CHECK(pix >= 32, "channel count too large for shared-memory tile");
+
+    const size_t smem = (size_t)(pix * (C + 1) + C) * sizeof(float);
+    dim3 grid((HW + pix - 1) / pix, N);
+    dim3 block(pix);
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    fused_bias_min_tanh_nhwc_kernel<<<grid, block, smem, stream>>>(
+        reinterpret_cast<const __half*>(y.data_ptr<at::Half>()),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        C, HW);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+"""
+
+cpp_src = "torch::Tensor fused_bias_min_tanh_nhwc(torch::Tensor y, torch::Tensor bias);"
+
+_fused_ext = load_inline(
+    name="fused_bias_min_tanh_nhwc_fp16_ext",
+    cpp_sources=cpp_src,
+    cuda_sources=cuda_src,
+    functions=["fused_bias_min_tanh_nhwc"],
+    verbose=False,
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Convolution runs in FP16 channels-last (NHWC) so cuDNN uses FP16 tensor
+    cores. The input and weight conversion to FP16 and NHWC layout happens in a
+    single copy. A shared-memory fused CUDA kernel reads the FP16 conv output,
+    converts to FP32, and computes min over channels of (conv + bias), followed
+    by tanh(tanh(.)) in FP32.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size)
+        torch.backends.cudnn.benchmark = True
+
+    def forward(self, x):
+        x_h = x.to(dtype=torch.float16, memory_format=torch.channels_last)
+        w_h = self.conv.weight.to(dtype=torch.float16, memory_format=torch.channels_last)
+        y = F.conv2d(x_h, w_h, None)  # FP16 NHWC tensor-core conv, output channels_last
+        return _fused_ext.fused_bias_min_tanh_nhwc(y, self.conv.bias.contiguous())
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None)

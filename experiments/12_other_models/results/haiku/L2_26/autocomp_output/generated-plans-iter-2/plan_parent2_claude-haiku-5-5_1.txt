@@ -1,0 +1,74 @@
+## Plan: Fold the ConvTranspose3d bias add into the fused inline CUDA kernel
+
+### What the profile shows
+
+The forward pass runs three separate memory-bound passes over the 128×64×32×32×32 output tensor (about 1.07 GB in FP32 per tensor):
+
+1. **cuDNN conv transpose** (`aten::cudnn_convolution_transpose`, 3.33 ms including its NHWC↔NCHW conversions). This is the convolution itself, and it stays as is.
+2. **`aten::add_`, 1.60 ms (22%).** This is PyTorch adding `conv_transpose.bias` to the conv output as a separate elementwise kernel. It reads and writes the full tensor and does no useful arithmetic beyond one add.
+3. **`fused_add_hardswish_mul_kernel`, 2.42 ms (33%).** It already runs at 86% of DRAM peak. It reads `conv` and `add` and writes `out`.
+
+The bias add in step 2 is pure overhead. Its work could be done inside the fused kernel that already reads the conv output. That removes one full read and one full write of the output tensor, which is about 2.1 GB of DRAM traffic and roughly 1.6 ms.
+
+### What to change
+
+**1. Extend the CUDA kernel to take a per-channel bias.**
+
+The output is contiguous NCDHW, so for flat index `i` the channel is `c = (i / S) % C`, where `S = D*H*W` of the output (32·32·32 = 32768) and `C = out_channels` (64). Keep the same math as before, with the bias added to the conv value:
+
+```cpp
+__global__ void fused_bias_add_hardswish_mul_kernel(const float* __restrict__ conv,
+                                                    const float* __restrict__ bias,
+                                                    const float* __restrict__ add,
+                                                    float* __restrict__ out,
+                                                    int64_t n, int64_t spatial, int C) {
+    int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        int c = (int)((i / spatial) % C);
+        float y = conv[i] + bias[c] + add[i];
+        float t = fminf(fmaxf(y + 3.0f, 0.0f), 6.0f);
+        out[i] = y * (y * t * (1.0f / 6.0f));
+    }
+}
+```
+
+Since `n` (268M) fits in 32 bits, the index math could use 32-bit unsigned arithmetic if the division shows up in profiling. The loop still works with 64-bit indices.
+
+**2. Update the C++ wrapper and binding.**
+
+- Change the signature to `fused_forward(torch::Tensor conv, torch::Tensor bias, torch::Tensor add)`, and update `fused_cpp_src` to match.
+- Add checks: `bias` is CUDA, float32, contiguous, and `bias.numel() == conv.size(1)`.
+- Pass `bias.data_ptr<float>()`, `spatial = conv.size(2) * conv.size(3) * conv.size(4)`, and `C = conv.size(1)` to the launch.
+- Keep the existing launch configuration, `CUDAGuard`, and `C10_CUDA_KERNEL_LAUNCH_CHECK()`.
+
+**3. Change `ModelNew.forward` to skip PyTorch's bias add.**
+
+- Keep `self.conv_transpose = nn.ConvTranspose3d(...)` with its default `bias=True`, so the parameter and its initialization are unchanged. Store `stride`, `padding`, and `output_padding` as attributes.
+- In `forward`, call the functional convolution without bias and pass the module's bias to the kernel:
+
+```python
+x = F.conv_transpose3d(x, self.conv_transpose.weight, None,
+                       stride=self.stride, padding=self.padding,
+                       output_padding=self.output_padding)
+return fused_ops.fused_forward(x, self.conv_transpose.bias.contiguous(), add_input)
+```
+
+The unused `self.bias` parameter can stay or be removed. It doesn't affect the computation.
+
+### What stays the same
+
+- The cuDNN transposed convolution and its weights.
+- The fused HardSwish-times-y math, the `add` input, and the grid-stride launch.
+- The module interface and the `get_inputs` / `get_init_inputs` contracts.
+
+### Expected outcome
+
+- The `aten::add_` pass (1.60 ms) disappears, and the fused kernel reads one extra small bias vector, which is negligible.
+- The fused kernel stays memory-bound at roughly the same DRAM throughput, so its time stays near 2.4 ms.
+- Estimated forward time drops from about 7.4 ms to about 5.8 ms, a gain of roughly 1.6 ms. The remaining gap is mostly cuDNN's convolution and its NHWC↔NCHW transposes, which this optimization doesn't address.
+
+### Validation
+
+- Compare the output against the original `ModelNew` with the same weights and inputs. Use `torch.allclose` with about `1e-4` relative tolerance, since the bias is now added in a different order.
+- Check non-square and non-power-of-two sizes so the channel index `(i / spatial) % C` is verified across batch boundaries.

@@ -1,0 +1,48 @@
+## Plan: Keep tensors in their native contiguous layout (optimization 8)
+
+**Diagnosis.** The profile shows about 1.9 ms of pure layout work with no arithmetic:
+
+- `aten::copy_` / `direct_copy` at 1.00 ms. This comes from `x.contiguous(memory_format=torch.channels_last)`, which transposes the NCHW input to NHWC on every call. The input is about 100 MB or more, so the transpose costs a full DRAM read and write.
+- `cudnn::convertTensor_kernel` at 0.87 ms, which is cuDNN-internal format conversion triggered by the NHWC request.
+
+The conv (3.40 ms) and the fused reduction (1.65 ms) are the other large items. The fused kernel is already DRAM-bound at 85%, so it cannot shrink much. The layout copies are the largest gap that is not a compute or bandwidth floor.
+
+**Change.**
+
+1. **Drop the input transpose.** Call `F.conv2d(x, self.conv.weight, None)` on the NCHW input as given. Remove `x.contiguous(channels_last)` and the `y.contiguous(channels_last)` call. This removes the 1.00 ms `copy_`.
+
+2. **Rewrite the fused kernel for NCHW.** In NCHW, each channel plane is contiguous over H·W, so a thread can read consecutive pixels with coalesced access. Give each thread 4 consecutive spatial pixels and load them as `float4` per channel:
+
+```cuda
+// y: [N, C, H, W] contiguous; HW4 = H*W/4; one thread per (n, 4 pixels)
+__global__ void fused_bias_min_tanh_nchw_kernel(const float4* __restrict__ y4,
+                                                const float* __restrict__ bias,
+                                                float4* __restrict__ out4,
+                                                int C, int HW4, int total4) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= total4) return;
+    int n = t / HW4, s = t - n * HW4;
+    const float4* base = y4 + (size_t)n * C * HW4 + s;
+    float4 m = make_float4(INFINITY, INFINITY, INFINITY, INFINITY);
+    #pragma unroll 4
+    for (int c = 0; c < C; ++c) {
+        float4 v = __ldg(base + (size_t)c * HW4);
+        float b = __ldg(bias + c);
+        m.x = fminf(m.x, v.x + b);
+        m.y = fminf(m.y, v.y + b);
+        m.z = fminf(m.z, v.z + b);
+        m.w = fminf(m.w, v.w + b);
+    }
+    float4 r;
+    r.x = tanh2(m.x); r.y = tanh2(m.y); r.z = tanh2(m.z); r.w = tanh2(m.w);
+    out4[t] = r;   // out is [N,1,H,W] contiguous, so t indexes 4 consecutive pixels
+}
+```
+
+3. **Guard the assumptions.** Add `TORCH_CHECK(y.is_contiguous())` and `TORCH_CHECK((H*W) % 4 == 0)`. The check is a hard requirement, not a fallback path. The output is `torch::empty({N,1,H,W})`, which is contiguous.
+
+4. **Keep the rest.** The min-then-tanh(tanh) identity, the bias addition inside the kernel, and the `load_inline` setup are unchanged. The TF32 and cudnn benchmark settings stay as they are.
+
+**Expected effect.** The `copy_` kernel disappears. The fused kernel keeps about the same DRAM traffic (it still reads y once and writes one plane), so it stays near 1.6 ms. The cuDNN `convertTensor` at 0.87 ms may also vanish if it was only serving the NHWC request. The conv may pick a different algorithm under NCHW, so the benchmark-mode choice must be verified against the 3.40 ms baseline. If the NCHW conv is slower, this optimization should be reverted rather than kept behind a fallback.
+
+**Prediction:** aten::copy_ (direct_copy NCHW→NHWC transpose of the input): 1.00 ms -> 0.0 ms; total 6.92 ms -> 5.9 ms; because the explicit layout transpose of the input is pure DRAM read/write traffic with no arithmetic.

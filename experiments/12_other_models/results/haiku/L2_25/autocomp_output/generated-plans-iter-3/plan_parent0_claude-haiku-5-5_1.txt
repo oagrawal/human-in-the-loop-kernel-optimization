@@ -1,0 +1,41 @@
+## Plan: Tensor-core GEMM (Optimization 3, implemented with WMMA TF32 inside the fused kernel)
+
+### Why this is the bottleneck
+
+- The kernel performs 152 GFLOP on FP32 CUDA cores. At 13.94 ms (Nsight), that is about 10.9 TFLOP/s, or roughly 61% of the 18 TFLOP/s FP32 peak. The FP32 FMA path is nearly saturated, so tuning it further (unrolling, register blocking, occupancy) can only recover the remaining ~40%. Even at 100% of FP32 peak the kernel would need about 8.5 ms.
+- The A100 Tensor Cores deliver 129 TFLOP/s in TF32 (7x the FP32 peak). Moving the convolution's multiply-accumulate onto Tensor Cores is the only change that closes the gap to T_SOL (0.60 ms) in a meaningful way.
+- A cuBLASLt route would require materializing im2col: 128 × 254 × 254 × 144 × 4 B ≈ 4.8 GB, which costs about 7 ms of DRAM traffic alone. So the convolution must stay fused. I will use WMMA fragments inside the existing custom kernel instead of calling cuBLASLt.
+
+### Changes to the kernel
+
+1. **Implicit GEMM mapping.** View the conv as C[pixels × 64] = A[pixels × 144] · B[144 × 64], where k = c·9 + ky·3 + kx.
+   - A is the im2col patch, built on the fly from shared memory and never written to global memory.
+   - B is the weight matrix, pre-permuted on the host side in `forward` to `[144][64]` row-major (a 36 KB tensor, cheap to permute each call).
+
+2. **Block and warp tiling.** Use 256 threads (8 warps) per block, with a 16×16 output-pixel tile and all 64 output channels.
+   - Warp `w` owns output rows `2w` and `2w+1`, which gives 2 M-tiles of 16 pixels each.
+   - Each warp keeps 2 × 4 = 8 `wmma::fragment<accumulator, 16,16,8, float>` accumulators (64 registers).
+   - Use `__launch_bounds__(256, 2)` to keep register use bounded.
+
+3. **Shared-memory staging.**
+   - Stage the 16 × 18 × 18 input halo once into dynamic shared memory (about 21 KB), pre-rounded to TF32 with `wmma::__float_to_tf32`. Out-of-range entries are zero-filled, as in the current code.
+   - Each warp keeps a private `As[16][8]` tile per M-tile (about 0.5 KB per warp). Each k-step (18 steps for K = 144, step size 8), the lanes gather the 8 k-values for their 16 pixels from the halo. Only `__syncwarp()` is needed, not a block barrier.
+   - B fragments are loaded directly from the permuted weights in global memory with `wmma::load_matrix_sync` (ldm = 64). They are L1/L2 resident (36 KB), so no B shared-memory tile is needed.
+
+4. **Main loop.** For each of the 18 k-steps: build the A fragments, load the 4 B fragments, then issue 8 `wmma::mma_sync` operations with TF32 inputs and FP32 accumulation.
+
+5. **Fused epilogue.** For each M-tile, `store_matrix_sync` the accumulators into a per-warp scratch `Cs[16][64]` (4 KB). Then, for each pixel, the lane pair computes the min over the 64 channels, combines the pair with `__shfl_xor_sync(…, 1)`, applies `tanhf(tanhf(·))`, and writes one coalesced row segment to `out`. Bounds checks against OH and OW are kept.
+
+6. **Unchanged.** The host wrapper, tensor checks, output shape `[N, 1, OH, OW]`, the `ModelNew` interface, and the use of `nn.Conv2d` for parameter storage all stay the same.
+
+### Expected effect
+
+- Shared-memory footprint drops to about 30–40 KB per block, which removes the current 74 KB-per-block occupancy limit (25%).
+- Work moves from FP32 FMA (18 TFLOP/s peak) to TF32 MMA (129 TFLOP/s peak). A realistic WMMA kernel reaches roughly 35–45% of TF32 peak, which is about 3–4 ms of MMA time, plus staging and epilogue overhead.
+
+### Risks and validation
+
+- TF32 rounds inputs and weights to a 10-bit mantissa, with FP32 accumulation. Check against the original `nn.Conv2d` + min + tanh + tanh reference with `atol≈1e-2`. The outputs are bounded in [-1, 1], so the error stays small.
+- If the TF32 error is larger than expected, the fix is to stay within this same optimization (for example, splitting operands into hi/lo TF32 pairs). Do not add a fallback path to the original FP32 kernel.
+
+Prediction: fused_conv_min_tanh_kernel: 19.23 ms -> 5.0 ms; total 19.24 ms -> 5.0 ms; because the 8-wide FP32 FMA path is compute-bound at about 61% of FP32 peak and limited to 25% occupancy by shared memory, and Tensor Core TF32 MMA removes that ceiling.

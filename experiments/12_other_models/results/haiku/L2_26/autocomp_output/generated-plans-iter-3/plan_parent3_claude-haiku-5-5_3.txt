@@ -1,0 +1,33 @@
+## Plan: Fold the NHWC→NCHW layout conversion into the epilogue (optimization #10: reduce passes over global memory)
+
+**Bottleneck.** The profile shows three kernels that each make a full pass over the 1.07 GB conv output (128×64×32³ fp32):
+
+- `cudnn::nhwcToNchwKernel`, 1.54 ms. cuDNN's dgrad writes its output in NHWC, and PyTorch converts it back to NCHW in a separate pass. That pass reads and writes about 2.1 GB and does no arithmetic.
+- `epi_bias_vec4_kernel`, 2.35 ms. It reads the NCHW conv output and the NCHW `add_input`, then writes the NCHW result. It already runs at 88% of DRAM peak, so its own traffic is near the floor.
+
+The layout conversion is a pure extra round trip. Its traffic can be absorbed into the epilogue that already reads the conv output, which removes one full read+write pass. The epilogue still reads `add_input` and writes the final NCDHW output, so its own traffic does not grow.
+
+**Change 1: request channels-last conv output and skip the explicit conversion.**
+
+In `ModelNew.forward`:
+- Convert the input to `torch.channels_last_3d` before the transposed conv (`x.contiguous(memory_format=torch.channels_last_3d)`). The 0.11 ms input conversion stays, since cuDNN needs NHWC input.
+- Stop calling `.contiguous()` on the conv output. Keep the output in its native channels-last layout and pass it to the kernel.
+- Keep `add_input` and `out` in standard NCDHW layout. The output must still be NCDHW-contiguous so downstream semantics are unchanged.
+
+**Change 2: replace `epi_bias_vec4_kernel` with a shared-memory tiled transpose-epilogue.**
+
+Each block handles one batch index `n`, a 32-channel tile `c0`, and a 32-position spatial tile `s0`. Block shape is (32, 8), and `S = D·H·W` and `C` must be multiples of 32. The wrapper will `TORCH_CHECK` these conditions. Both shapes are fixed by this problem, so no fallback path is needed.
+
+1. **Load phase:** `threadIdx.x` indexes channel, which is the fast dimension of the NDHWC conv tensor, so the global reads are coalesced. Each thread loops over spatial rows, computes `t = conv + bias[c] + add`, and writes the activated value to shared memory `tile[s][c]`. The `add` read is strided here, so it is staged through the same tile. Pad the tile to `[32][33]` to avoid bank conflicts.
+2. **Store phase:** `threadIdx.x` indexes spatial position, which is the fast dimension of NCDHW, so the output writes are coalesced. Each thread reads `tile[s][c]` transposed and writes `out[n, c, s]`.
+
+Keep the arithmetic identical: `t * t * clamp(t+3, 0, 6) / 6`, with the bias folded in before the activation. Numerical behavior therefore stays within the current tolerance.
+
+**Expected effect.**
+- The `nhwcToNchwKernel` launch disappears.
+- The fused epilogue reads the conv output once, reads `add_input` once, and writes the output once, the same total traffic as before but with one fewer full pass in the pipeline.
+- The cuDNN dgrad kernel (1.66 ms) is unchanged. Its algorithm may shift slightly with the channels-last layout, so that is a risk to verify.
+
+**Verification.** Compare against the original reference with `torch.allclose` on the output. Confirm with `torch.profiler` that `nhwcToNchwKernel` no longer appears and that the output strides are NCDHW-contiguous.
+
+**Prediction:** fused conv-output epilogue (`epi_bias_vec4_kernel` 2.35 ms + `nhwcToNchwKernel` 1.54 ms): 3.89 ms -> 2.5 ms; total 5.69 ms -> 4.2 ms; because the separate NHWC→NCHW read+write pass over the 1.07 GB conv output is folded into the epilogue that already reads that tensor.

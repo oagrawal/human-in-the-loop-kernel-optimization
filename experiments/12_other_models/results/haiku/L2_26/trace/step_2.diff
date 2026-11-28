@@ -1,0 +1,172 @@
+--- 1.0 (parent)
++++ 2.6
+@@ -1,5 +1,6 @@
+ import torch
+ import torch.nn as nn
++import torch.nn.functional as F
+ from torch.utils.cpp_extension import load_inline
+ 
+ cuda_src = r"""
+@@ -8,45 +9,66 @@
+ #include <cuda_runtime.h>
+ #include <algorithm>
+ 
+-// t = conv + add; returns t * hardswish(t) = t^2 * clamp(t+3, 0, 6) / 6
++// t = conv + bias[c] + add; returns t * hardswish(t) = t^2 * clamp(t+3, 0, 6) / 6
+ __device__ __forceinline__ float epi(float c, float a) {
+     float t = c + a;
+     float r = fminf(fmaxf(t + 3.0f, 0.0f), 6.0f);
+     return t * t * r * (1.0f / 6.0f);
+ }
+ 
+-__global__ void epi_vec4_kernel(const float4* __restrict__ c,
+-                                const float4* __restrict__ a,
+-                                float4* __restrict__ o,
+-                                int64_t n4) {
++// Vector path: each float4 lies entirely within one (n, c) plane because DHW % 4 == 0.
++// dhw4 = DHW / 4 (number of float4 per channel plane), C_out = number of channels.
++__global__ void epi_bias_vec4_kernel(const float4* __restrict__ c,
++                                     const float* __restrict__ bias,
++                                     const float4* __restrict__ a,
++                                     float4* __restrict__ o,
++                                     int64_t n4,
++                                     unsigned dhw4,
++                                     unsigned C_out) {
+     int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+     int64_t stride = (int64_t)gridDim.x * blockDim.x;
+     for (int64_t i = idx; i < n4; i += stride) {
++        unsigned ch = ((unsigned)i / dhw4) % C_out;
++        float b = __ldg(bias + ch);
+         float4 cv = c[i];
+         float4 av = a[i];
+         float4 ov;
+-        ov.x = epi(cv.x, av.x);
+-        ov.y = epi(cv.y, av.y);
+-        ov.z = epi(cv.z, av.z);
+-        ov.w = epi(cv.w, av.w);
++        ov.x = epi(cv.x + b, av.x);
++        ov.y = epi(cv.y + b, av.y);
++        ov.z = epi(cv.z + b, av.z);
++        ov.w = epi(cv.w + b, av.w);
+         o[i] = ov;
+     }
+ }
+ 
+-__global__ void epi_tail_kernel(const float* __restrict__ c,
+-                                const float* __restrict__ a,
+-                                float* __restrict__ o,
+-                                int64_t start, int64_t n) {
++// Scalar tail path for any leftover elements.
++__global__ void epi_bias_tail_kernel(const float* __restrict__ c,
++                                     const float* __restrict__ bias,
++                                     const float* __restrict__ a,
++                                     float* __restrict__ o,
++                                     int64_t start, int64_t n,
++                                     unsigned dhw,
++                                     unsigned C_out) {
+     int64_t i = start + (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i < n) o[i] = epi(c[i], a[i]);
++    if (i < n) {
++        unsigned ch = ((unsigned)i / dhw) % C_out;
++        o[i] = epi(c[i] + __ldg(bias + ch), a[i]);
++    }
+ }
+ 
+-torch::Tensor fused_add_hardswish_mul(torch::Tensor conv, torch::Tensor add) {
+-    TORCH_CHECK(conv.is_cuda() && add.is_cuda(), "inputs must be CUDA tensors");
+-    TORCH_CHECK(conv.scalar_type() == torch::kFloat32 && add.scalar_type() == torch::kFloat32,
+-                "float32 inputs required");
+-    TORCH_CHECK(conv.is_contiguous() && add.is_contiguous(), "contiguous inputs required");
++torch::Tensor fused_bias_add_hardswish_mul(torch::Tensor conv, torch::Tensor add, torch::Tensor bias) {
++    TORCH_CHECK(conv.is_cuda() && add.is_cuda() && bias.is_cuda(), "inputs must be CUDA tensors");
++    TORCH_CHECK(conv.scalar_type() == torch::kFloat32 && add.scalar_type() == torch::kFloat32 &&
++                bias.scalar_type() == torch::kFloat32, "float32 inputs required");
++    TORCH_CHECK(conv.is_contiguous() && add.is_contiguous() && bias.is_contiguous(),
++                "contiguous inputs required");
+     TORCH_CHECK(conv.sizes() == add.sizes(), "shape mismatch");
++    TORCH_CHECK(conv.dim() == 5, "conv must be 5D (NCDHW)");
++
++    const int64_t C_out = conv.size(1);
++    const int64_t DHW = conv.size(2) * conv.size(3) * conv.size(4);
++    TORCH_CHECK(bias.numel() == C_out, "bias must have C_out elements");
++    TORCH_CHECK(DHW % 4 == 0, "D*H*W must be divisible by 4");
+ 
+     auto out = torch::empty_like(conv);
+     int64_t n = conv.numel();
+@@ -54,33 +76,41 @@
+     const int threads = 256;
+     auto stream = at::cuda::getCurrentCUDAStream().stream();
+ 
++    const float* conv_p = conv.data_ptr<float>();
++    const float* add_p = add.data_ptr<float>();
++    const float* bias_p = bias.data_ptr<float>();
++    float* out_p = out.data_ptr<float>();
++
+     if (n4 > 0) {
+         int64_t blocks = std::min<int64_t>((n4 + threads - 1) / threads, (int64_t)1 << 16);
+-        epi_vec4_kernel<<<(unsigned)blocks, threads, 0, stream>>>(
+-            reinterpret_cast<const float4*>(conv.data_ptr<float>()),
+-            reinterpret_cast<const float4*>(add.data_ptr<float>()),
+-            reinterpret_cast<float4*>(out.data_ptr<float>()),
+-            n4);
++        epi_bias_vec4_kernel<<<(unsigned)blocks, threads, 0, stream>>>(
++            reinterpret_cast<const float4*>(conv_p),
++            bias_p,
++            reinterpret_cast<const float4*>(add_p),
++            reinterpret_cast<float4*>(out_p),
++            n4,
++            (unsigned)(DHW / 4),
++            (unsigned)C_out);
+     }
+ 
+     int64_t start = n4 * 4;
+     int64_t tail = n - start;
+     if (tail > 0) {
+         unsigned blocks = (unsigned)((tail + threads - 1) / threads);
+-        epi_tail_kernel<<<blocks, threads, 0, stream>>>(
+-            conv.data_ptr<float>(), add.data_ptr<float>(), out.data_ptr<float>(), start, n);
++        epi_bias_tail_kernel<<<blocks, threads, 0, stream>>>(
++            conv_p, bias_p, add_p, out_p, start, n, (unsigned)DHW, (unsigned)C_out);
+     }
+     return out;
+ }
+ """
+ 
+-cpp_src = "torch::Tensor fused_add_hardswish_mul(torch::Tensor conv, torch::Tensor add);"
++cpp_src = "torch::Tensor fused_bias_add_hardswish_mul(torch::Tensor conv, torch::Tensor add, torch::Tensor bias);"
+ 
+ fused_ext = load_inline(
+-    name="fused_add_hardswish_mul_ext",
++    name="fused_bias_add_hardswish_mul_ext",
+     cpp_sources=cpp_src,
+     cuda_sources=cuda_src,
+-    functions=["fused_add_hardswish_mul"],
++    functions=["fused_bias_add_hardswish_mul"],
+     extra_cuda_cflags=["-O3", "--use_fast_math"],
+     verbose=False,
+ )
+@@ -88,7 +118,8 @@
+ 
+ class ModelNew(nn.Module):
+     """
+-    ConvTranspose3d followed by a fused (x + add) -> x * hardswish(x) epilogue.
++    ConvTranspose3d (bias applied inside the fused epilogue) followed by
++    t = conv + bias + add -> t * hardswish(t).
+     """
+     def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+         super(ModelNew, self).__init__()
+@@ -98,8 +129,12 @@
+         self.bias = nn.Parameter(torch.randn(bias_shape))  # unused in forward, kept for parity
+ 
+     def forward(self, x, add_input):
+-        x = self.conv_transpose(x).contiguous()
+-        return fused_ext.fused_add_hardswish_mul(x, add_input.contiguous())
++        conv = F.conv_transpose3d(x, self.conv_transpose.weight, None,
++                                  self.conv_transpose.stride, self.conv_transpose.padding,
++                                  self.conv_transpose.output_padding)
++        return fused_ext.fused_bias_add_hardswish_mul(conv.contiguous(),
++                                                      add_input.contiguous(),
++                                                      self.conv_transpose.bias.contiguous())
+ 
+ 
+ batch_size = 128

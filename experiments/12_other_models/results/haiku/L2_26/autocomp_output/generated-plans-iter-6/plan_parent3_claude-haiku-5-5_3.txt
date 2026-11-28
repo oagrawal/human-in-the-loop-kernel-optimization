@@ -1,0 +1,39 @@
+## Plan: vectorize the NHWC→NCDHW epilogue with 16-byte float4 accesses
+
+**Selected optimization: #13, vectorize operations with wider data types.**
+
+### Why this kernel
+
+- `nhwc_to_nchw_epi_kernel` is 2.60 ms of GPU time, about 44% of the forward pass and the second-largest cost after the cuDNN dgrad kernel (2.85 ms).
+- The kernel already runs at 86% of DRAM peak, so it is bandwidth-heavy. But it issues scalar 4-byte loads and stores: 4 conv loads, 4 add loads, and 4 output stores per thread, plus 4 separate bias loads. That is many LSU instructions and few bytes in flight per request. SM utilization is only 29%.
+- Wider accesses keep the same bytes moved and the same shared-memory transpose, but cut the instruction count roughly 4x and raise per-request bytes in flight. This should push DRAM utilization closer to peak.
+- The fix stays inside the existing kernel. The cuDNN dgrad and the PyTorch copies are not touched.
+
+### Changes
+
+1. **Keep the tile and launch config.** Use a 32 spatial × 32 channel tile in `__shared__ float tile[32][33]`, with block (32, 8) and grid (S/32, C/32, N). Each block still moves one tile through shared memory.
+
+2. **Vectorized load (NDHWC, channel-contiguous).** Map the 256 threads to 32 spatial rows × 8 channel quads. Thread `tid` does one `float4` load:
+   - `cq = tid & 7` (channels `c0+4cq .. c0+4cq+3`)
+   - `sr = tid >> 3` (spatial row)
+   - Load `*(float4*)(conv_nd + (n*S + s0 + sr)*C + c0 + 4*cq)` and scatter the four components into `tile[sr][4cq+k]`.
+   - A warp reads four 128-byte contiguous segments, so it is fully coalesced.
+
+3. **Vectorized store (NCDHW, spatial-contiguous).** Map threads to 32 channels × 8 spatial quads:
+   - `sq = tid & 7` (spatial `s0+4sq .. s0+4sq+3`)
+   - `c = tid >> 3` (channel within tile)
+   - Read `tile[4sq+k][c]` for k = 0..3, load `bias[c0+c]` once with `__ldg`, and load `add` as a `float4` at `idx = (n*C + c_g)*S + s0 + 4sq`.
+   - Compute `t = conv + bias + add` and `out = t * t * clamp(t+3, 0, 6) / 6` per component, then store one `float4`.
+   - Each group of 8 threads writes 128 contiguous bytes.
+
+4. **Bank conflicts.** The padded stride of 33 keeps both the scalar scatter and the column gather conflict-free. For the store phase, `(33·(4sq+k) + c) mod 32 = (4sq + c) mod 32`, which is unique across the warp.
+
+5. **Host-side checks.** Replace the existing shape checks with `TORCH_CHECK(C % 32 == 0 && S % 4 == 0)`. The current shapes (C=64, S=32768) satisfy this, and `cudaMalloc` pointers are 16-byte aligned. Keep the same `-O3 --use_fast_math` flags and the same Python `ModelNew` interface.
+
+6. **Not changed.** The conv is still cuDNN, and the NDHWC round trip stays as is. This phase only changes the memory instruction width of the epilogue.
+
+### Expected effect
+
+The epilogue should move the same ~3.2 GB at higher effective bandwidth, with fewer LSU instructions and more bytes in flight per warp. The 2.40 ms NCU time should drop to roughly 2.1–2.2 ms. The residual cost is the NDHWC intermediate round trip, which vectorization does not remove and which a later phase would need to address.
+
+Prediction: nhwc_to_nchw_epi_kernel: 2.60 ms -> 2.20 ms; total 5.87 ms -> 5.47 ms; because scalar 4-byte LSU accesses limit bytes in flight and instruction throughput, leaving the epilogue at 86% DRAM peak with only 29% SM utilization.

@@ -1,0 +1,27 @@
+## Plan: Overlap the cuDNN dgrad with the fused epilogue using batch-chunked CUDA streams (optimization 7)
+
+**Bottleneck.** The profile shows two kernels running back to back on one stream:
+
+- `sm80_xmma_dgrad...` (2.50 ms): DRAM 63%, SM 37%, tensor pipe 23%, occupancy 12%. It is not saturating DRAM or the tensor pipe, so a large share of its time is latency and compute stalls.
+- `bias_hardswish_mul_tiled_kernel` (2.27 ms): DRAM 89%. It is a pure streaming pass over conv, add_input, and out, and it is already coalesced and conflict-free, so it is close to its memory limit.
+
+Because they are serialized, the elementwise kernel's DRAM streaming cannot hide the convolution's idle DRAM and SM time. The convolution is independent per sample, and the epilogue for a batch slice depends only on that slice of the convolution output. So the work can be pipelined.
+
+**Change.**
+
+1. **Create a side stream in `__init__`:** `self.ew_stream = torch.cuda.Stream()`.
+
+2. **Split the batch into `NCHUNK = 4` slices** (N=128 gives 32 per chunk; assert divisibility). Slicing along dim 0 of a channels-last tensor keeps it channels-last contiguous, and slicing `add_input` and `out` along dim 0 keeps them contiguous, so the existing layout checks still pass.
+
+3. **Pre-allocate the output** in `forward` as NCDHW contiguous (`torch.empty_like(add_input, memory_format=torch.contiguous_format)`). Change the C++ wrapper to take `out` as an argument instead of allocating it. The kernel body is unchanged. Its grid `z` dimension is simply the chunk batch size, and the pointers are offset by the slice.
+
+4. **Pipeline per chunk:**
+   - On the main stream, run `F.conv_transpose3d` on `x[sl]`, then `ev = main.record_event()`.
+   - Inside `with torch.cuda.stream(self.ew_stream)`: call `ew_stream.wait_event(ev)`, call `conv.record_stream(ew_stream)` so the caching allocator does not reuse the conv buffer early, then call `fused.fused_bias_hardswish_mul_cuda(conv, add_input[sl], bias, out[sl])`. The wrapper uses `at::cuda::getCurrentCUDAStream()`, so it launches on the side stream.
+   - After the loop, `main.wait_stream(self.ew_stream)` and return `out`.
+
+5. **Keep the copies on the main stream:** the `x.contiguous(channels_last_3d)` copy and weight conversion stay before the loop. Nothing else changes, and there is no fallback path.
+
+**Expected effect.** With four chunks, the convolution of chunk i+1 overlaps the epilogue of chunk i. The convolution's roughly 0.6 ms of non-DRAM-bound time is hidden under the elementwise streaming. The total stays bounded by DRAM traffic (about 3.4 ms of DRAM-busy time summed across kernels), so the realistic gain is about 1.2 ms, not the full overlap. The first chunk's convolution and the last chunk's epilogue remain exposed.
+
+Prediction: bias_hardswish_mul_tiled_kernel: 2.27 ms -> 2.27 ms per-launch (about 1.2 ms of it becomes hidden under the dgrad, so exposed time drops to about 1.0 ms); total 5.14 ms -> 3.9 ms; because the convolution's latency-bound, low-occupancy time and the elementwise DRAM streaming run serially on one stream, leaving both unoverlapped.

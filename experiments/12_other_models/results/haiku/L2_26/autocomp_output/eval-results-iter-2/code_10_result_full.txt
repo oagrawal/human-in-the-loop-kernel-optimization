@@ -1,0 +1,499 @@
+{'correct': False}
+Prev latency: 7.48
+New latency: N/A
+Plan: ## Plan: Fuse the NHWC→NCHW layout conversion into the inline CUDA elementwise kernel
+
+**Optimization applied:** Convert a PyTorch operation to inline CUDA C++. The layout transpose that PyTorch/cuDNN performs as a separate pass will be folded into the existing custom kernel, which is rewritten to read the convolution output directly in its channels-last order.
+
+### Diagnosis
+
+- The profile shows `nhwcToNchwKernel` at 1.53 ms (21%) and `nchwToNhwcKernel` at 0.11 ms. cuDNN's dgrad runs in NHWC internally, and PyTorch then materializes the result as NCHW. That is a full read and write of the 1.07 GB conv output, and it does no useful arithmetic.
+- The custom kernel (2.42 ms) is already at 86% of DRAM peak, so it is close to its memory roofline. Making it faster on its own yields little.
+- The largest removable cost is therefore the standalone layout pass, not the math. Its traffic can be absorbed into the kernel that must already read the conv output.
+- The profile also lists `aten::add_` at 1.60 ms, but the current `forward` never calls `add_`. Verify after the change that no separate add kernel remains, since the fused kernel is meant to replace it.
+
+### Changes
+
+**1. Run the transposed convolution in channels-last 3D.**
+In `__init__`, convert the conv module once: `self.conv_transpose = self.conv_transpose.to(memory_format=torch.channels_last_3d)`.
+In `forward`, pass `x.contiguous(memory_format=torch.channels_last_3d)` to the conv. cuDNN then returns an NDHWC-strided output without a conversion kernel.
+
+**2. Rewrite the CUDA kernel as a tiled transpose-fused elementwise kernel.**
+The conv output is NDHWC, so for a fixed batch `n`, a block of `TS = 32` consecutive spatial positions across all `C = 64` channels is one contiguous chunk of `32*64` floats. The `add` input and `out` are NCHW, where each channel's 32 spatial values are contiguous. The kernel does the following:
+
+- **Grid and block:** grid = `(S/32, N)` with `S = D*H*W`, block = 256 threads, dynamic shared memory = `32 * (C+1) * 4` bytes (about 8.3 KB).
+- **Phase 1 (coalesced load):** threads load the contiguous NDHWC chunk into shared memory as `tile[s*(C+1)+c]`. The `+1` padding keeps the phase-2 reads conflict-free.
+- **`__syncthreads()`**
+- **Phase 2 (coalesced store):** iterate over `(c, s)` with `s` fastest, so threads read `tile[s*(C+1)+c]`, read `add[n,c,s0+s]`, compute `y = conv + add`, apply `y * (y * clamp(y+3, 0, 6) / 6)` as before, and write `out[n,c,s0+s]`. Reads and writes of `add` and `out` are coalesced along `s`.
+
+This keeps the same numerical formula. The only change is the memory access pattern.
+
+**3. Update the host wrapper.**
+- `auto cl = conv.permute({0,2,3,4,1}).contiguous();` A permute of a channels-last-3D tensor is already contiguous in NDHWC order, so this is a view with no copy. If the conv output is not channels-last, `.contiguous()` still gives a correct result.
+- `add = add.contiguous()` and `out = torch::empty(conv.sizes(), conv.options())`, so `out` is NCHW.
+- Keep the float32, CUDA, and shape checks. Add `TORCH_CHECK(S % 32 == 0)`, which holds for this problem (`S = 32768`).
+- Launch with `<<<dim3(S/32, N), 256, 32*(C+1)*sizeof(float), stream>>>`.
+
+Remove the old `conv.contiguous()` call, which is what triggered the layout copy.
+
+### Expected effect
+
+- Removes the cuDNN `nhwcToNchwKernel` (1.53 ms) and most of the `nchwToNhwc` cost (0.11 ms, moved to the input side).
+- The fused kernel stays near its DRAM roofline (about 2.4 ms), since its traffic is essentially unchanged.
+- Estimated total: about 7.4 ms → about 5.8–6.2 ms. The remaining gap comes mostly from the cuDNN dgrad (1.66 ms) and the fused kernel's memory floor, which this change does not address.
+
+### Risks and verification
+
+- Confirm with `torch.profiler` that the `nhwcToNchw` kernel is gone and that no `aten::add_` appears.
+- Check numerical agreement against the original `ModelNew` (same weights, same inputs) within a small tolerance, for example `atol=1e-4` on float32.
+- Confirm that the conv output actually has channels-last strides before the permute, since that is what makes the copy-free view valid.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a 3D transposed convolution, adds an input tensor, and applies HardSwish activation.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        self.conv_transpose = nn.ConvTranspose3d(in_channels, out_channels, kernel_size, stride=stride, padding=padding, output_padding=output_padding)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+
+    def forward(self, x, add_input):
+        """
+        Args:
+            x (torch.Tensor): Input tensor of shape (batch_size, in_channels, D, H, W).
+            add_input (torch.Tensor): Input tensor to be added after transposed convolution, of shape (batch_size, out_channels, D, H, W).
+        Returns:
+            torch.Tensor: Output tensor of shape (batch_size, out_channels, D, H, W) after HardSwish activation.
+        """
+        x = self.conv_transpose(x)
+        x = x + add_input
+        x = x * torch.nn.functional.hardswish(x)
+        return x
+
+
+batch_size = 128
+in_channels = 32
+out_channels = 64
+D, H, W = 16, 16, 16
+kernel_size = 3
+stride = 2
+padding = 1
+output_padding = 1
+bias_shape = (out_channels, 1, 1, 1, 1)
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, D, H, W), torch.rand(batch_size, out_channels, D*stride, H*stride, W*stride)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape]''',
+score=11.3,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 13.07 ms):', 'GPU kernels: sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x32_stage3_warpsize4x... 2.97 ms (23%); void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul... 2.30 ms (18%); void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native... 2.30 ms (18%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 2.23 ms (17%); void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::hardswish_kernel(at::T... 1.54 ms (12%); void cudnn::engines_precompiled::nhwcToNchwKernel<float, float, float, true, false, (cudnnKernelDataType_t)... 1.54 ms (12%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution_transpose 4.71 ms (36%); aten::add 2.30 ms (18%); aten::mul 2.30 ms (18%); aten::add_ 2.23 ms (17%); aten::hardswish 1.54 ms (12%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void at::vectorized_elementwise_kernel<4, at::CUDAFunctor_add<float>, std::array<char *...: 2.36 ms, DRAM 88% of peak, SM 3%, occupancy 86%, tensor pipe 0%, L1 hit 0%, L2 hit 50%, 32 registers/thread', 'void at::vectorized_elementwise_kernel<4, at::BinaryFunctor<float, float, float, binary...: 2.35 ms, DRAM 88% of peak, SM 3%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 50%, 32 registers/thread', 'sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x...: 1.63 ms, DRAM 63% of peak, SM 37%, occupancy 12%, tensor pipe 23%, L1 hit 2%, L2 hit 83%, 227 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.58 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''## Plan: Fuse the post-convolution elementwise chain into one custom CUDA kernel
+
+**Optimization applied:** Convert PyTorch operations to inline CUDA C++ (`torch.utils.cpp_extension.load_inline`).
+
+### Inefficiency
+
+The profile shows that the transposed convolution (about 4.7 ms) is not the main problem. The bigger issue is the chain of elementwise operations after it, which costs about 8.4 ms of GPU time:
+
+- `x = x + add_input` runs as an out-of-place add (`aten::add`, 2.30 ms) plus a second add-kernel path (`aten::add_`, 2.23 ms).
+- `hardswish(x)` runs as a separate kernel (1.54 ms).
+- `x * hardswish(x)` runs as a separate multiply (`aten::mul`, 2.30 ms).
+
+Each of these kernels reads and writes the full tensor. The output has 128×64×32×32×32 ≈ 268M float32 elements, about 1 GB per tensor. Each pass is DRAM-bound at roughly 88% of peak, and the intermediate tensors make the total traffic several times larger than necessary. The minimum traffic for this stage is one read of the conv output, one read of `add_input`, and one write of the result, about 3 GB, or roughly 2.2 ms at the measured DRAM bandwidth.
+
+### Change
+
+1. **Keep `nn.ConvTranspose3d` in PyTorch.** cuDNN handles the convolution well, and rewriting it is outside the scope of this single optimization.
+
+2. **Replace the add, hardswish, and multiply with one custom kernel.** For each element, compute:
+   - `y = conv[i] + add[i]`
+   - `hs = y * clamp(y + 3, 0, 6) / 6`, which is HardSwish
+   - `out[i] = y * hs`
+
+   This reads both inputs once and writes the output once, with no intermediate tensors.
+
+3. **Kernel sketch:**
+
+```cpp
+// cuda_sources
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+
+__global__ void fused_add_hardswish_mul_kernel(const float* __restrict__ conv,
+                                               const float* __restrict__ add,
+                                               float* __restrict__ out,
+                                               int64_t n) {
+    int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float y = conv[i] + add[i];
+        float t = fminf(fmaxf(y + 3.0f, 0.0f), 6.0f);
+        out[i] = y * (y * t * (1.0f / 6.0f));
+    }
+}
+
+torch::Tensor fused_forward(torch::Tensor conv, torch::Tensor add) {
+    auto c = conv.contiguous();
+    auto a = add.contiguous();
+    TORCH_CHECK(c.sizes() == a.sizes(), "shape mismatch");
+    auto out = torch::empty_like(c);
+    int64_t n = c.numel();
+    int threads = 256;
+    int64_t blocks = std::min<int64_t>((n + threads - 1) / threads, 4096);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    fused_add_hardswish_mul_kernel<<<blocks, threads, 0, stream>>>(
+        c.data_ptr<float>(), a.data_ptr<float>(), out.data_ptr<float>(), n);
+    return out;
+}
+```
+
+```python
+# cpp_sources
+cpp_src = "torch::Tensor fused_forward(torch::Tensor conv, torch::Tensor add);"
+
+fused = load_inline(name="fused_add_hardswish_mul", cpp_sources=cpp_src,
+                    cuda_sources=cuda_src, functions=["fused_forward"],
+                    verbose=False)
+```
+
+4. **Update `ModelNew.forward`:**
+
+```python
+def forward(self, x, add_input):
+    x = self.conv_transpose(x)
+    return fused.fused_forward(x, add_input)
+```
+
+5. **Preserve the rest of the module.** Keep `self.bias` as a parameter so the state dict matches the original, even though the original `forward` never uses it. Keep the same `__init__` signature and the same `get_inputs` and `get_init_inputs` interface.
+
+### Expected effect
+
+- The elementwise stage should drop from about 8.4 ms to about 2.3–2.5 ms, since it becomes one bandwidth-bound pass over about 3 GB.
+- The total should fall from about 13 ms of GPU time to roughly 7 ms. The convolution and its NCHW↔NHWC conversion kernels (about 6.2 ms together) stay as they are.
+- Numerics match the original within float32 tolerance, because the formula is the same HardSwish expression, just evaluated in one pass.
+
+### Constraints
+
+- Inputs must be float32 CUDA tensors. Add a `TORCH_CHECK` for dtype and device if needed.
+- Use `.contiguous()` so the raw-pointer kernel reads the correct memory layout.
+- Do not add a fallback to the original PyTorch ops. The fused kernel is the only path.
+- Do not change the convolution call or its arguments in this step.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# Fused kernel: out = y * hardswish(y), where y = conv + add.
+# hardswish(y) = y * clamp(y + 3, 0, 6) / 6, so out = y * (y * clamp(y + 3, 0, 6) / 6).
+# One read of conv, one read of add, one write of out, with no intermediate tensors.
+fused_cuda_src = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+
+__global__ void fused_add_hardswish_mul_kernel(const float* __restrict__ conv,
+                                               const float* __restrict__ add,
+                                               float* __restrict__ out,
+                                               int64_t n) {
+    int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) {
+        float y = conv[i] + add[i];
+        float t = fminf(fmaxf(y + 3.0f, 0.0f), 6.0f);
+        out[i] = y * (y * t * (1.0f / 6.0f));
+    }
+}
+
+torch::Tensor fused_forward(torch::Tensor conv, torch::Tensor add) {
+    TORCH_CHECK(conv.is_cuda() && add.is_cuda(), "fused_forward: inputs must be CUDA tensors");
+    TORCH_CHECK(conv.scalar_type() == torch::kFloat32 && add.scalar_type() == torch::kFloat32,
+                "fused_forward: inputs must be float32");
+    TORCH_CHECK(conv.sizes() == add.sizes(), "fused_forward: shape mismatch");
+
+    auto c = conv.contiguous();
+    auto a = add.contiguous();
+    auto out = torch::empty_like(c);
+
+    int64_t n = c.numel();
+    if (n == 0) {
+        return out;
+    }
+
+    const int threads = 256;
+    int64_t blocks = (n + threads - 1) / threads;
+    if (blocks > 4096) blocks = 4096;
+
+    c10::cuda::CUDAGuard guard(c.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    fused_add_hardswish_mul_kernel<<<(unsigned int)blocks, threads, 0, stream>>>(
+        c.data_ptr<float>(), a.data_ptr<float>(), out.data_ptr<float>(), n);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+fused_cpp_src = "torch::Tensor fused_forward(torch::Tensor conv, torch::Tensor add);"
+
+fused_ops = load_inline(
+    name="fused_add_hardswish_mul",
+    cpp_sources=fused_cpp_src,
+    cuda_sources=fused_cuda_src,
+    functions=["fused_forward"],
+    verbose=False,
+    extra_cuda_cflags=["-O3"],
+)
+
+
+class ModelNew(nn.Module):
+    """
+    Performs a 3D transposed convolution (PyTorch/cuDNN), then fuses
+    the add, HardSwish, and multiply into a single custom CUDA kernel.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels, out_channels, kernel_size,
+            stride=stride, padding=padding, output_padding=output_padding
+        )
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+
+    def forward(self, x, add_input):
+        x = self.conv_transpose(x)
+        return fused_ops.fused_forward(x, add_input)
+
+
+batch_size = 128
+in_channels = 32
+out_channels = 64
+D, H, W = 16, 16, 16
+kernel_size = 3
+stride = 2
+padding = 1
+output_padding = 1
+bias_shape = (out_channels, 1, 1, 1, 1)
+
+
+def get_inputs():
+    return [
+        torch.rand(batch_size, in_channels, D, H, W),
+        torch.rand(batch_size, out_channels, D * stride, H * stride, W * stride),
+    ]
+
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape]
+''',
+score=7.48,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 7.36 ms):', 'GPU kernels: fused_add_hardswish_mul_kernel(float const*, float const*, float*, long) 2.42 ms (33%); sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x32_stage3_warpsize4x... 1.66 ms (22%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 1.60 ms (22%); void cudnn::engines_precompiled::nhwcToNchwKernel<float, float, float, true, false, (cudnnKernelDataType_t)... 1.53 ms (21%); void cudnn::engines_precompiled::nchwToNhwcKernel<float, float, float, false, true, (cudnnKernelDataType_t)... 0.11 ms (2%); void xmma__5x_cudnn::implicit_gemm::strided_dgrad_indexed::kernel_helper_stage_3<xmma__5x_cudnn::implicit_g... 0.02 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution_transpose 3.33 ms (45%); aten::add_ 1.60 ms (22%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'fused_add_hardswish_mul_kernel(const float *, const float *, float *, long): 2.42 ms, DRAM 86% of peak, SM 11%, occupancy 94%, tensor pipe 0%, L1 hit 0%, L2 hit 50%, 32 registers/thread', 'sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x...: 1.64 ms, DRAM 63% of peak, SM 37%, occupancy 12%, tensor pipe 23%, L1 hit 2%, L2 hit 83%, 227 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.57 ms, DRAM 87% of peak, SM 47%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread', 'void cudnn::nhwcToNchwKernel<float, float, float, 1, 0, 0>(cudnn::nhwc2nchw_params_t<T3...: 1.54 ms, DRAM 90% of peak, SM 23%, occupancy 96%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 32 registers/thread'],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None),
+plan='''## Plan: Fuse the NHWC→NCHW layout conversion into the inline CUDA elementwise kernel
+
+**Optimization applied:** Convert a PyTorch operation to inline CUDA C++. The layout transpose that PyTorch/cuDNN performs as a separate pass will be folded into the existing custom kernel, which is rewritten to read the convolution output directly in its channels-last order.
+
+### Diagnosis
+
+- The profile shows `nhwcToNchwKernel` at 1.53 ms (21%) and `nchwToNhwcKernel` at 0.11 ms. cuDNN\'s dgrad runs in NHWC internally, and PyTorch then materializes the result as NCHW. That is a full read and write of the 1.07 GB conv output, and it does no useful arithmetic.
+- The custom kernel (2.42 ms) is already at 86% of DRAM peak, so it is close to its memory roofline. Making it faster on its own yields little.
+- The largest removable cost is therefore the standalone layout pass, not the math. Its traffic can be absorbed into the kernel that must already read the conv output.
+- The profile also lists `aten::add_` at 1.60 ms, but the current `forward` never calls `add_`. Verify after the change that no separate add kernel remains, since the fused kernel is meant to replace it.
+
+### Changes
+
+**1. Run the transposed convolution in channels-last 3D.**
+In `__init__`, convert the conv module once: `self.conv_transpose = self.conv_transpose.to(memory_format=torch.channels_last_3d)`.
+In `forward`, pass `x.contiguous(memory_format=torch.channels_last_3d)` to the conv. cuDNN then returns an NDHWC-strided output without a conversion kernel.
+
+**2. Rewrite the CUDA kernel as a tiled transpose-fused elementwise kernel.**
+The conv output is NDHWC, so for a fixed batch `n`, a block of `TS = 32` consecutive spatial positions across all `C = 64` channels is one contiguous chunk of `32*64` floats. The `add` input and `out` are NCHW, where each channel\'s 32 spatial values are contiguous. The kernel does the following:
+
+- **Grid and block:** grid = `(S/32, N)` with `S = D*H*W`, block = 256 threads, dynamic shared memory = `32 * (C+1) * 4` bytes (about 8.3 KB).
+- **Phase 1 (coalesced load):** threads load the contiguous NDHWC chunk into shared memory as `tile[s*(C+1)+c]`. The `+1` padding keeps the phase-2 reads conflict-free.
+- **`__syncthreads()`**
+- **Phase 2 (coalesced store):** iterate over `(c, s)` with `s` fastest, so threads read `tile[s*(C+1)+c]`, read `add[n,c,s0+s]`, compute `y = conv + add`, apply `y * (y * clamp(y+3, 0, 6) / 6)` as before, and write `out[n,c,s0+s]`. Reads and writes of `add` and `out` are coalesced along `s`.
+
+This keeps the same numerical formula. The only change is the memory access pattern.
+
+**3. Update the host wrapper.**
+- `auto cl = conv.permute({0,2,3,4,1}).contiguous();` A permute of a channels-last-3D tensor is already contiguous in NDHWC order, so this is a view with no copy. If the conv output is not channels-last, `.contiguous()` still gives a correct result.
+- `add = add.contiguous()` and `out = torch::empty(conv.sizes(), conv.options())`, so `out` is NCHW.
+- Keep the float32, CUDA, and shape checks. Add `TORCH_CHECK(S % 32 == 0)`, which holds for this problem (`S = 32768`).
+- Launch with `<<<dim3(S/32, N), 256, 32*(C+1)*sizeof(float), stream>>>`.
+
+Remove the old `conv.contiguous()` call, which is what triggered the layout copy.
+
+### Expected effect
+
+- Removes the cuDNN `nhwcToNchwKernel` (1.53 ms) and most of the `nchwToNhwc` cost (0.11 ms, moved to the input side).
+- The fused kernel stays near its DRAM roofline (about 2.4 ms), since its traffic is essentially unchanged.
+- Estimated total: about 7.4 ms → about 5.8–6.2 ms. The remaining gap comes mostly from the cuDNN dgrad (1.66 ms) and the fused kernel\'s memory floor, which this change does not address.
+
+### Risks and verification
+
+- Confirm with `torch.profiler` that the `nhwcToNchw` kernel is gone and that no `aten::add_` appears.
+- Check numerical agreement against the original `ModelNew` (same weights, same inputs) within a small tolerance, for example `atol=1e-4` on float32.
+- Confirm that the conv output actually has channels-last strides before the permute, since that is what makes the copy-free view valid.''',
+code='''import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+# Fused kernel with layout-aware tiling:
+#   conv output is NDHWC-strided (channels_last_3d), so permute(0,2,3,4,1) is a
+#   contiguous (N, S, C) view. Each block handles TS=32 consecutive spatial positions
+#   across all C channels, which is one contiguous chunk of 32*C floats. The chunk is
+#   staged in shared memory (padded to avoid bank conflicts), then written out in NCHW
+#   order so that the `add` reads and `out` writes are coalesced along the spatial axis.
+#   Computes out = y * hardswish(y), where y = conv + add.
+fused_cuda_src = r"""
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
+
+#define TS 32
+
+__global__ void fused_nhwc_add_hardswish_mul_kernel(const float* __restrict__ cl,   // (N, S, C) contiguous
+                                                    const float* __restrict__ add,  // (N, C, S) contiguous
+                                                    float* __restrict__ out,        // (N, C, S) contiguous
+                                                    int C, int S) {
+    extern __shared__ float tile[];   // TS * (C+1) floats
+
+    const int s0 = blockIdx.x * TS;
+    const int n  = blockIdx.y;
+    const int chunk = TS * C;
+
+    // Phase 1: coalesced load of the contiguous NDHWC chunk into shared memory.
+    const float* src = cl + ((int64_t)n * S + s0) * C;
+    for (int j = threadIdx.x; j < chunk; j += blockDim.x) {
+        int s = j / C;
+        int c = j - s * C;
+        tile[s * (C + 1) + c] = src[j];
+    }
+    __syncthreads();
+
+    // Phase 2: iterate with s fastest so add/out accesses are coalesced along spatial.
+    for (int idx = threadIdx.x; idx < chunk; idx += blockDim.x) {
+        int s = idx & (TS - 1);
+        int c = idx >> 5;
+        int64_t g = ((int64_t)n * C + c) * S + s0 + s;
+        float conv_v = tile[s * (C + 1) + c];
+        float y = conv_v + add[g];
+        float t = fminf(fmaxf(y + 3.0f, 0.0f), 6.0f);
+        out[g] = y * (y * t * (1.0f / 6.0f));
+    }
+}
+
+torch::Tensor fused_forward(torch::Tensor conv, torch::Tensor add) {
+    TORCH_CHECK(conv.is_cuda() && add.is_cuda(), "fused_forward: inputs must be CUDA tensors");
+    TORCH_CHECK(conv.scalar_type() == torch::kFloat32 && add.scalar_type() == torch::kFloat32,
+                "fused_forward: inputs must be float32");
+    TORCH_CHECK(conv.dim() == 5 && add.dim() == 5, "fused_forward: expected 5D inputs");
+    TORCH_CHECK(conv.sizes() == add.sizes(), "fused_forward: shape mismatch");
+
+    const int64_t N = conv.size(0);
+    const int64_t C = conv.size(1);
+    const int64_t S = conv.size(2) * conv.size(3) * conv.size(4);
+    TORCH_CHECK(S % TS == 0, "fused_forward: S must be divisible by 32");
+
+    // Copy-free view when conv is channels-last_3d (NDHWC strides).
+    auto cl = conv.permute({0, 2, 3, 4, 1}).contiguous();
+    auto a  = add.contiguous();
+    auto out = torch::empty(conv.sizes(), conv.options());  // NCHW-contiguous output
+
+    if (N == 0 || C == 0 || S == 0) {
+        return out;
+    }
+
+    c10::cuda::CUDAGuard guard(conv.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+
+    dim3 grid((unsigned int)(S / TS), (unsigned int)N);
+    dim3 block(256);
+    size_t smem = (size_t)TS * (size_t)(C + 1) * sizeof(float);
+
+    fused_nhwc_add_hardswish_mul_kernel<<<grid, block, smem, stream>>>(
+        cl.data_ptr<float>(), a.data_ptr<float>(), out.data_ptr<float>(),
+        (int)C, (int)S);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    return out;
+}
+"""
+
+fused_cpp_src = "torch::Tensor fused_forward(torch::Tensor conv, torch::Tensor add);"
+
+fused_ops = load_inline(
+    name="fused_nhwc_add_hardswish_mul",
+    cpp_sources=fused_cpp_src,
+    cuda_sources=fused_cuda_src,
+    functions=["fused_forward"],
+    verbose=False,
+    extra_cuda_cflags=["-O3"],
+)
+
+
+class ModelNew(nn.Module):
+    """
+    3D transposed convolution run in channels-last-3D so cuDNN returns NDHWC output
+    directly. The custom kernel then folds the NDHWC->NCHW layout conversion into the
+    fused add + HardSwish + multiply pass, so no standalone transpose kernel is needed.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels, out_channels, kernel_size,
+            stride=stride, padding=padding, output_padding=output_padding
+        )
+        self.conv_transpose = self.conv_transpose.to(memory_format=torch.channels_last_3d)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+
+    def forward(self, x, add_input):
+        x = x.contiguous(memory_format=torch.channels_last_3d)
+        x = self.conv_transpose(x)
+        return fused_ops.fused_forward(x, add_input)
+
+
+batch_size = 128
+in_channels = 32
+out_channels = 64
+D, H, W = 16, 16, 16
+kernel_size = 3
+stride = 2
+padding = 1
+output_padding = 1
+bias_shape = (out_channels, 1, 1, 1, 1)
+
+
+def get_inputs():
+    return [
+        torch.rand(batch_size, in_channels, D, H, W),
+        torch.rand(batch_size, out_channels, D * stride, H * stride, W * stride),
+    ]
+
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape]
+''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None)

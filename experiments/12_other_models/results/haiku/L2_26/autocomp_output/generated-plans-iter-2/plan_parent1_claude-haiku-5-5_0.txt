@@ -1,0 +1,36 @@
+## Plan: fold the conv bias add into the custom fused epilogue kernel
+
+**Optimization applied:** Convert a PyTorch operation to inline CUDA C++ code. The PyTorch bias add that runs after the transposed convolution becomes part of the existing inline CUDA kernel.
+
+### Inefficiency
+
+The profile shows two separate elementwise passes over the 268M-element (about 1.07 GB) output tensor:
+
+- `aten::add_` / `CUDAFunctor_add`, 2.19 ms (22%). This is the per-channel bias that `nn.ConvTranspose3d` (with its default `bias=True`) adds after cuDNN returns. It is a full read-modify-write pass over DRAM.
+- `epi_vec4_kernel`, 2.27 ms (23%), which is already DRAM-bound at 89% of peak. It reads the conv output and the add input, then writes the result.
+
+The bias add is memory-bound work that the custom kernel can absorb at almost no extra cost. Removing it eliminates one full DRAM round trip, roughly 2.2 ms.
+
+### Changes
+
+1. **Remove the bias from cuDNN.** Construct `nn.ConvTranspose3d(..., bias=False)` so `aten::cudnn_convolution_transpose` produces no bias add and `aten::add_` disappears.
+
+2. **Hold the conv bias as a parameter.** Replace the unused `self.bias` (shape `(C,1,1,1,1)`, never read in forward) with `self.conv_bias = nn.Parameter(torch.empty(out_channels))`, initialized with `uniform_(-b, b)`, where `b = 1/sqrt(out_channels * kernel_size**3)`. That is the same bound PyTorch uses for ConvTranspose, since its fan-in is computed from `weight.size(1)`. This keeps the semantics of the original layer, which applied a learned bias.
+
+3. **Extend the kernel to take the bias.** Add a `const float* bias` argument and a channel count `C`. Since the output is contiguous NCDHW and `S = D*H*W` (here 32768) is a multiple of 4, each float4 lies inside a single (n, c) slab. The kernel computes `c = (4*i / S) % C` once per vector and computes:
+   ```
+   t = conv + bias[c] + add
+   out = t * t * clamp(t + 3, 0, 6) / 6
+   ```
+   The scalar tail computes `c` per element. Add `TORCH_CHECK(S % 4 == 0)` in the host function, and check that `bias` is a contiguous float32 CUDA tensor with `C` elements. The bias is 256 bytes and is served from L1 or constant-like cache, so it adds negligible traffic.
+
+4. **Update the Python forward:**
+   ```python
+   x = self.conv_transpose(x).contiguous()
+   return fused_ext.fused_bias_add_hardswish_mul(x, add_input.contiguous(), self.conv_bias.contiguous())
+   ```
+   Update `cpp_src` and `functions=[...]` to match the new signature.
+
+### Expected effect
+
+GPU time per forward drops from about 10.0 ms to about 7.8 ms, because the 2.19 ms `aten::add_` pass is gone and the fused kernel runs at about the same DRAM-bound speed as before. The remaining gaps are the cuDNN dgrad kernel (about 3 ms) and the NHWC-to-NCHW layout conversion (about 2.4 ms). Those belong to cuDNN's internal layout choices and are outside the scope of this single optimization.

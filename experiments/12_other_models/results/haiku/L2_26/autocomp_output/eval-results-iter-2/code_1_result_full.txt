@@ -1,0 +1,501 @@
+{'correct': False}
+Prev latency: 6.95
+New latency: N/A
+Plan: ## Diagnosis
+
+The profile shows three separate costs, all caused by the split between cuDNN and the elementwise kernel:
+
+1. **`fused_bias_hardswish_mul_kernel`, 5.59 ms (54%).** This is a pure memory-bound pass over 268M floats. It reads the full conv output (1 GB), reads `add_input` (1 GB), and writes `out` (1 GB). The conv output round trip exists only because cuDNN produces it as a separate tensor. The kernel also computes `(i / DHW) % C` with 64-bit integer division for every element, which adds integer-ALU cost on top of the traffic.
+2. **Layout conversions, 1.67 ms (~16%).** `nhwcToNchwKernel` (1.54 ms) and `nchwToNhwcKernel` (0.13 ms) exist because cuDNN's TF32 dgrad kernel runs in NHWC, while the model's tensors are NCDHW. These are pure data movement with no arithmetic.
+3. **`cudnn_convolution_transpose`, 4.69 ms.** This includes the dgrad GEMM (2.96 ms, 23% tensor-pipe use, 12% occupancy from 227 registers/thread) and the layout kernels above.
+
+Taken together, the memory traffic is roughly 2 GB of conv-output round trips and layout passes beyond the mandatory input, output, and `add_input` traffic. That explains the 4.3× gap to T_SOL.
+
+## Chosen optimization: convert `F.conv_transpose3d` into inline CUDA, with the epilogue fused
+
+Replace the cuDNN call and the separate elementwise kernel with one custom `__global__` kernel. It reads `x`, the weight, and `add_input` in NCDHW, computes the transposed convolution on tensor cores, and applies `t = acc + bias[c] + add_input`, then `out = t * hardswish(t)` in registers before a single write of `out`. The conv output is never materialized, and no layout transposes are needed.
+
+### Kernel design
+
+**Exact decomposition for this configuration (stride 2, kernel 3, pad 1, output_pad 1).** Output index `o = 2i − 1 + k` with input `i ∈ [0,16)` and tap `k ∈ {0,1,2}`, which gives per spatial dimension:
+- even output `o = 2m`: one tap, `(i=m, k=1)`
+- odd output `o = 2m+1`: two taps, `(i=m+1, k=0)` and `(i=m, k=2)`, with bounds checks
+
+So the 32³ output splits into 8 parity phases `(pd,ph,pw) ∈ {0,1}³`. Each phase is a small dense GEMM, with M = output positions in that phase, N = 64 output channels, and K = 32 input channels × (1 to 8) taps. The taps total 27 across phases. This removes the integer division and the generic modulo test from the inner loop.
+
+**Tiling and mapping (suggested starting point):**
+- Block = one batch index `n` × one 8×8×8 output tile (64 blocks per sample, 8192 blocks total). Each tile contains 2×2×2 phases of 4×4×4 positions each.
+- The input halo for the tile is 5×5×5 positions × 32 input channels, about 16 KB. Stage it in shared memory once.
+- Weights are re-laid out so each tap is a contiguous `[cout][cin]` 64×32 tile (8 KB). Stage one tap at a time in shared memory, since all 27 taps together (~216 KB) do not fit.
+- Use `nvcuda::wmma` with TF32 inputs and FP32 accumulators (16×16×8 fragments). Each phase is 4 M-tiles × 4 N-tiles of accumulators, distributed across the block's warps. TF32 matches what cuDNN already uses for this model, so numerical behavior is comparable.
+
+**Epilogue:**
+- After a phase's K-loop finishes, write accumulators to shared memory in `[c][d][h][w]` order.
+- For each output element, the bias index `c` comes directly from the N-column of the fragment, so no integer division is needed.
+- Read `add_input` and write `out` with coalesced accesses along W, applying the hardswish-multiply formula from the original kernel.
+
+### Changes to `ModelNew`
+
+- Remove the `F.conv_transpose3d` call and the `.contiguous()` calls, since the new kernel handles the NCDHW layout directly.
+- Pass `x`, `self.conv_transpose.weight`, `self.conv_transpose.bias`, and `add_input` to a single exported function. Keep `self.bias` registered so the state dict is unchanged, even though `forward` does not use it, as in the original code.
+- Keep the `load_inline` structure with the C++ prototype in `cpp_sources` and the kernel in `cuda_sources`. Add `-O3` to `extra_cuda_cflags`.
+- Keep the TORCH_CHECKs for dtype, device, and shape. Do not add a fallback path to the original code.
+
+## Expected outcome and risks
+
+- **Traffic savings:** the 1 GB conv-output round trip and the two layout kernels (~1.67 ms) disappear. The remaining mandatory traffic is about 2.2 GB (read `x`, read `add_input`, write `out`), which is near the 1.6 ms T_SOL.
+- **Compute:** 58 GFLOP on tensor cores at TF32 is well under 1 ms of math at achievable rates, so the kernel should be memory-bound and close to the bandwidth floor if the staging is coalesced.
+- **Target:** roughly 2–2.5 ms, down from 6.95 ms.
+- **Risks:** the hand-written WMMA path is the most error-prone part. Verify each phase against `F.conv_transpose3d` on random inputs before benchmarking. The main pitfalls are the parity index mapping at the boundaries (`i = m+1 = 16` must be skipped) and the shared-memory halo indexing.
+
+CodeCandidate(parent=CodeCandidate(parent=CodeCandidate(parent=None,
+plan=None,
+code='''import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    """
+    ModelNew that performs a 3D transposed convolution, adds an input tensor, and applies HardSwish activation.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        self.conv_transpose = nn.ConvTranspose3d(in_channels, out_channels, kernel_size, stride=stride, padding=padding, output_padding=output_padding)
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+
+    def forward(self, x, add_input):
+        """
+        Args:
+            x (torch.Tensor): Input tensor of shape (batch_size, in_channels, D, H, W).
+            add_input (torch.Tensor): Input tensor to be added after transposed convolution, of shape (batch_size, out_channels, D, H, W).
+        Returns:
+            torch.Tensor: Output tensor of shape (batch_size, out_channels, D, H, W) after HardSwish activation.
+        """
+        x = self.conv_transpose(x)
+        x = x + add_input
+        x = x * torch.nn.functional.hardswish(x)
+        return x
+
+
+batch_size = 128
+in_channels = 32
+out_channels = 64
+D, H, W = 16, 16, 16
+kernel_size = 3
+stride = 2
+padding = 1
+output_padding = 1
+bias_shape = (out_channels, 1, 1, 1, 1)
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, D, H, W), torch.rand(batch_size, out_channels, D*stride, H*stride, W*stride)]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape]''',
+score=11.3,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 13.07 ms):', 'GPU kernels: sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x32_stage3_warpsize4x... 2.97 ms (23%); void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul... 2.30 ms (18%); void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, float, at::native... 2.30 ms (18%); void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<... 2.23 ms (17%); void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::hardswish_kernel(at::T... 1.54 ms (12%); void cudnn::engines_precompiled::nhwcToNchwKernel<float, float, float, true, false, (cudnnKernelDataType_t)... 1.54 ms (12%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution_transpose 4.71 ms (36%); aten::add 2.30 ms (18%); aten::mul 2.30 ms (18%); aten::add_ 2.23 ms (17%); aten::hardswish 1.54 ms (12%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'void at::vectorized_elementwise_kernel<4, at::CUDAFunctor_add<float>, std::array<char *...: 2.36 ms, DRAM 88% of peak, SM 3%, occupancy 86%, tensor pipe 0%, L1 hit 0%, L2 hit 50%, 32 registers/thread', 'void at::vectorized_elementwise_kernel<4, at::BinaryFunctor<float, float, float, binary...: 2.35 ms, DRAM 88% of peak, SM 3%, occupancy 84%, tensor pipe 0%, L1 hit 0%, L2 hit 50%, 32 registers/thread', 'sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x...: 1.63 ms, DRAM 63% of peak, SM 37%, occupancy 12%, tensor pipe 23%, L1 hit 2%, L2 hit 83%, 227 registers/thread', 'void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::CUDAFunctor_add...: 1.58 ms, DRAM 87% of peak, SM 46%, occupancy 92%, tensor pipe 4%, L1 hit 56%, L2 hit 57%, 16 registers/thread'],
+plan_gen_model='None',
+code_gen_model='None',
+stdout=None,
+stderr=None),
+plan='''## Plan: Fuse the post-convolution elementwise chain into one inline CUDA kernel
+
+### What is inefficient
+
+The forward pass runs the cuDNN transposed convolution and then four separate elementwise PyTorch ops, each a full pass over the output tensor. The output has 128 × 64 × 32³ ≈ 268M floats, so each pass moves about 2 GB through DRAM:
+
+| Op | Profiled GPU time | Role |
+|---|---|---|
+| `aten::add_` | 2.23 ms | Conv bias broadcast add, inside `ConvTranspose3d` |
+| `aten::add` | 2.30 ms | `x + add_input` |
+| `aten::hardswish` | 1.54 ms | `hardswish(x)` |
+| `aten::mul` | 2.30 ms | `x * hardswish(x)` |
+
+These four kernels account for roughly 8.4 ms of the 13 ms profile. Each reads and writes the full tensor, and each runs at about 88% of peak DRAM bandwidth, so the problem is memory traffic, not arithmetic. The cuDNN convolution itself is about 3 ms. Fusing the chain into one kernel cuts the elementwise work from four round trips to one read of the conv output, one read of `add_input`, and one write.
+
+### Which optimization to apply
+
+Convert the PyTorch elementwise sequence (conv bias add, residual add, HardSwish, and multiply) into a single custom `__global__` kernel compiled with `load_inline`. The convolution stays on cuDNN, since it is already compute-efficient and rewriting it is out of scope.
+
+### Concrete changes
+
+1. **Keep the parameters identical.** Keep `self.conv_transpose` (with `bias=True`) so the weight and bias parameters and the state_dict are unchanged. In `forward`, call `torch.nn.functional.conv_transpose3d(x, self.conv_transpose.weight, None, stride, padding, output_padding)` so the conv does not add its bias. The bias is then passed into the fused kernel. The unused `self.bias` parameter stays as is.
+
+2. **Fused kernel.** For each element index `i` in NCDHW layout, with `DHW = D*H*W` and `C = out_channels`:
+   - `c = (i / DHW) % C`
+   - `t = conv[i] + bias[c] + add_input[i]`
+   - `hs = t * clamp(t + 3, 0, 6) / 6` (this is HardSwish)
+   - `out[i] = t * hs`
+
+   Use a grid-stride loop over `int64_t total = N*C*DHW` with `__restrict__` pointers and fp32 math. The kernel reads three tensors and writes one, so the traffic is about 3.2 GB, roughly 2.3 ms at 1381 GB/s, versus about 8.4 ms now.
+
+3. **Host wrapper.** Write `torch::Tensor fused_bias_hardswish_mul(conv, add_input, bias)` in `cpp_sources`. It should check that the inputs are CUDA, contiguous, and fp32. It allocates `torch::empty_like(conv)`, launches with 256 threads per block and a capped grid size, and returns the output. Load it with `load_inline`, declaring the function in `cpp_sources` and the kernel in `cuda_sources`.
+
+4. **ModelNew.forward.**
+   ```python
+   x = F.conv_transpose3d(x, self.conv_transpose.weight, None,
+                          self.conv_transpose.stride, self.conv_transpose.padding,
+                          self.conv_transpose.output_padding)
+   return fused.fused_bias_hardswish_mul(x, add_input, self.conv_transpose.bias)
+   ```
+   The original `x + add_input`, `hardswish`, and `mul` calls are replaced by the kernel.
+
+### Expected gain and checks
+
+- Elementwise time drops from about 8.4 ms to about 2.5 ms. The total should fall from about 11.3 ms to roughly 5.5 to 6 ms. The remaining gap is the cuDNN conv (about 3 ms) and its NHWC→NCHW conversion kernel (about 1.5 ms), which are outside this optimization.
+- Numerics match the original within fp32 tolerance. The only difference is the order of the bias add, which is a rounding-level change.
+- The code defines and launches a `__global__` kernel through `load_inline`, uses no fallback to the original PyTorch path, and keeps the same parameters and interface for `get_inputs` and `get_init_inputs`.''',
+code='''import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+fused_cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <ATen/cuda/CUDAContext.h>
+
+// out = t * hardswish(t), where t = conv + bias[c] + add_input, in NCDHW layout.
+__global__ void fused_bias_hardswish_mul_kernel(
+    const float* __restrict__ conv,
+    const float* __restrict__ add_input,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int64_t total,
+    int64_t DHW,
+    int64_t C) {
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        int64_t c = (i / DHW) % C;
+        float t = conv[i] + bias[c] + add_input[i];
+        float clamped = fminf(fmaxf(t + 3.0f, 0.0f), 6.0f);
+        float hs = t * clamped / 6.0f;
+        out[i] = t * hs;
+    }
+}
+
+torch::Tensor fused_bias_hardswish_mul_cuda(torch::Tensor conv,
+                                            torch::Tensor add_input,
+                                            torch::Tensor bias) {
+    TORCH_CHECK(conv.is_cuda(), "conv must be a CUDA tensor");
+    TORCH_CHECK(add_input.is_cuda(), "add_input must be a CUDA tensor");
+    TORCH_CHECK(bias.is_cuda(), "bias must be a CUDA tensor");
+    TORCH_CHECK(conv.is_contiguous(), "conv must be contiguous");
+    TORCH_CHECK(add_input.is_contiguous(), "add_input must be contiguous");
+    TORCH_CHECK(bias.is_contiguous(), "bias must be contiguous");
+    TORCH_CHECK(conv.scalar_type() == torch::kFloat32, "conv must be float32");
+    TORCH_CHECK(add_input.scalar_type() == torch::kFloat32, "add_input must be float32");
+    TORCH_CHECK(bias.scalar_type() == torch::kFloat32, "bias must be float32");
+    TORCH_CHECK(conv.dim() == 5, "conv must be 5D (N,C,D,H,W)");
+    TORCH_CHECK(add_input.sizes() == conv.sizes(), "add_input shape must match conv");
+
+    int64_t N = conv.size(0);
+    int64_t C = conv.size(1);
+    int64_t total = conv.numel();
+    int64_t DHW = total / (N * C);
+    TORCH_CHECK(bias.numel() == C, "bias must have out_channels elements");
+
+    auto out = torch::empty_like(conv);
+
+    const int threads = 256;
+    int64_t blocks64 = (total + threads - 1) / threads;
+    int64_t max_blocks = 65535LL * 16;
+    int blocks = (int)(blocks64 < max_blocks ? blocks64 : max_blocks);
+    if (blocks < 1) blocks = 1;
+
+    auto stream = at::cuda::getCurrentCUDAStream();
+    fused_bias_hardswish_mul_kernel<<<blocks, threads, 0, stream>>>(
+        conv.data_ptr<float>(),
+        add_input.data_ptr<float>(),
+        bias.data_ptr<float>(),
+        out.data_ptr<float>(),
+        total,
+        DHW,
+        C);
+
+    return out;
+}
+"""
+
+fused_cpp_source = (
+    "torch::Tensor fused_bias_hardswish_mul_cuda(torch::Tensor conv, "
+    "torch::Tensor add_input, torch::Tensor bias);"
+)
+
+fused = load_inline(
+    name="fused_bias_hardswish_mul",
+    cpp_sources=fused_cpp_source,
+    cuda_sources=fused_cuda_source,
+    functions=["fused_bias_hardswish_mul_cuda"],
+    verbose=False,
+    extra_cflags=[""],
+    extra_ldflags=[""],
+)
+
+
+class ModelNew(nn.Module):
+    """
+    ConvTranspose3d -> add residual -> HardSwish-multiply, with the
+    post-convolution elementwise chain fused into one custom CUDA kernel.
+    """
+    def __init__(self, in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape):
+        super(ModelNew, self).__init__()
+        self.conv_transpose = nn.ConvTranspose3d(
+            in_channels, out_channels, kernel_size,
+            stride=stride, padding=padding, output_padding=output_padding
+        )
+        self.bias = nn.Parameter(torch.randn(bias_shape))
+        self.fused = fused
+
+    def forward(self, x, add_input):
+        # Conv without its bias; the conv bias is added inside the fused kernel.
+        x = F.conv_transpose3d(
+            x,
+            self.conv_transpose.weight,
+            None,
+            self.conv_transpose.stride,
+            self.conv_transpose.padding,
+            self.conv_transpose.output_padding,
+        )
+        x = x.contiguous()
+        add_input = add_input.contiguous()
+        bias = self.conv_transpose.bias.contiguous()
+        return self.fused.fused_bias_hardswish_mul_cuda(x, add_input, bias)
+
+
+batch_size = 128
+in_channels = 32
+out_channels = 64
+D, H, W = 16, 16, 16
+kernel_size = 3
+stride = 2
+padding = 1
+output_padding = 1
+bias_shape = (out_channels, 1, 1, 1, 1)
+
+
+def get_inputs():
+    return [
+        torch.rand(batch_size, in_channels, D, H, W).cuda(),
+        torch.rand(batch_size, out_channels, D * stride, H * stride, W * stride).cuda(),
+    ]
+
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size, stride, padding, output_padding, bias_shape]
+''',
+score=6.95,
+translation_score=None,
+hw_feedback=['Profile of this code (torch.profiler, GPU time per forward call, total 10.28 ms):', 'GPU kernels: fused_bias_hardswish_mul_kernel(float const*, float const*, float const*, float*, long, long, long) 5.59 ms (54%); sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x32_stage3_warpsize4x... 2.96 ms (29%); void cudnn::engines_precompiled::nhwcToNchwKernel<float, float, float, true, false, (cudnnKernelDataType_t)... 1.54 ms (15%); void cudnn::engines_precompiled::nchwToNhwcKernel<float, float, float, false, true, (cudnnKernelDataType_t)... 0.13 ms (1%); void xmma__5x_cudnn::implicit_gemm::strided_dgrad_indexed::kernel_helper_stage_3<xmma__5x_cudnn::implicit_g... 0.04 ms (0%); void xmma__5x_cudnn::implicit_gemm::strided_dgrad_indexed::kernel_helper_stage_1<xmma__5x_cudnn::implicit_g... 0.01 ms (0%)', 'PyTorch operators (self GPU time): aten::cudnn_convolution_transpose 4.69 ms (46%)', "Nsight Compute counters for one forward call (achieved, as % of this GPU's peak):", 'fused_bias_hardswish_mul_kernel(const float *, const float *, const float *, float *, l...: 3.03 ms, DRAM 69% of peak, SM 71%, occupancy 66%, tensor pipe 1%, L1 hit 8%, L2 hit 50%, 36 registers/thread', 'sm80_xmma_dgrad_implicit_gemm_indexed_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize256x64x...: 1.64 ms, DRAM 63% of peak, SM 37%, occupancy 12%, tensor pipe 23%, L1 hit 2%, L2 hit 83%, 227 registers/thread', 'void cudnn::nhwcToNchwKernel<float, float, float, 1, 0, 0>(cudnn::nhwc2nchw_params_t<T3...: 1.54 ms, DRAM 90% of peak, SM 23%, occupancy 96%, tensor pipe 0%, L1 hit 0%, L2 hit 62%, 32 registers/thread', 'void cudnn::nchwToNhwcKernel<float, float, float, 0, 1, 2>(cudnn::nchw2nhwc_params_t<T3...: 0.11 ms, DRAM 83% of peak, SM 26%, occupancy 95%, tensor pipe 0%, L1 hit 0%, L2 hit 60%, 32 registers/thread'],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None),
+plan='''## Diagnosis
+
+The profile shows three separate costs, all caused by the split between cuDNN and the elementwise kernel:
+
+1. **`fused_bias_hardswish_mul_kernel`, 5.59 ms (54%).** This is a pure memory-bound pass over 268M floats. It reads the full conv output (1 GB), reads `add_input` (1 GB), and writes `out` (1 GB). The conv output round trip exists only because cuDNN produces it as a separate tensor. The kernel also computes `(i / DHW) % C` with 64-bit integer division for every element, which adds integer-ALU cost on top of the traffic.
+2. **Layout conversions, 1.67 ms (~16%).** `nhwcToNchwKernel` (1.54 ms) and `nchwToNhwcKernel` (0.13 ms) exist because cuDNN\'s TF32 dgrad kernel runs in NHWC, while the model\'s tensors are NCDHW. These are pure data movement with no arithmetic.
+3. **`cudnn_convolution_transpose`, 4.69 ms.** This includes the dgrad GEMM (2.96 ms, 23% tensor-pipe use, 12% occupancy from 227 registers/thread) and the layout kernels above.
+
+Taken together, the memory traffic is roughly 2 GB of conv-output round trips and layout passes beyond the mandatory input, output, and `add_input` traffic. That explains the 4.3× gap to T_SOL.
+
+## Chosen optimization: convert `F.conv_transpose3d` into inline CUDA, with the epilogue fused
+
+Replace the cuDNN call and the separate elementwise kernel with one custom `__global__` kernel. It reads `x`, the weight, and `add_input` in NCDHW, computes the transposed convolution on tensor cores, and applies `t = acc + bias[c] + add_input`, then `out = t * hardswish(t)` in registers before a single write of `out`. The conv output is never materialized, and no layout transposes are needed.
+
+### Kernel design
+
+**Exact decomposition for this configuration (stride 2, kernel 3, pad 1, output_pad 1).** Output index `o = 2i − 1 + k` with input `i ∈ [0,16)` and tap `k ∈ {0,1,2}`, which gives per spatial dimension:
+- even output `o = 2m`: one tap, `(i=m, k=1)`
+- odd output `o = 2m+1`: two taps, `(i=m+1, k=0)` and `(i=m, k=2)`, with bounds checks
+
+So the 32³ output splits into 8 parity phases `(pd,ph,pw) ∈ {0,1}³`. Each phase is a small dense GEMM, with M = output positions in that phase, N = 64 output channels, and K = 32 input channels × (1 to 8) taps. The taps total 27 across phases. This removes the integer division and the generic modulo test from the inner loop.
+
+**Tiling and mapping (suggested starting point):**
+- Block = one batch index `n` × one 8×8×8 output tile (64 blocks per sample, 8192 blocks total). Each tile contains 2×2×2 phases of 4×4×4 positions each.
+- The input halo for the tile is 5×5×5 positions × 32 input channels, about 16 KB. Stage it in shared memory once.
+- Weights are re-laid out so each tap is a contiguous `[cout][cin]` 64×32 tile (8 KB). Stage one tap at a time in shared memory, since all 27 taps together (~216 KB) do not fit.
+- Use `nvcuda::wmma` with TF32 inputs and FP32 accumulators (16×16×8 fragments). Each phase is 4 M-tiles × 4 N-tiles of accumulators, distributed across the block\'s warps. TF32 matches what cuDNN already uses for this model, so numerical behavior is comparable.
+
+**Epilogue:**
+- After a phase\'s K-loop finishes, write accumulators to shared memory in `[c][d][h][w]` order.
+- For each output element, the bias index `c` comes directly from the N-column of the fragment, so no integer division is needed.
+- Read `add_input` and write `out` with coalesced accesses along W, applying the hardswish-multiply formula from the original kernel.
+
+### Changes to `ModelNew`
+
+- Remove the `F.conv_transpose3d` call and the `.contiguous()` calls, since the new kernel handles the NCDHW layout directly.
+- Pass `x`, `self.conv_transpose.weight`, `self.conv_transpose.bias`, and `add_input` to a single exported function. Keep `self.bias` registered so the state dict is unchanged, even though `forward` does not use it, as in the original code.
+- Keep the `load_inline` structure with the C++ prototype in `cpp_sources` and the kernel in `cuda_sources`. Add `-O3` to `extra_cuda_cflags`.
+- Keep the TORCH_CHECKs for dtype, device, and shape. Do not add a fallback path to the original code.
+
+## Expected outcome and risks
+
+- **Traffic savings:** the 1 GB conv-output round trip and the two layout kernels (~1.67 ms) disappear. The remaining mandatory traffic is about 2.2 GB (read `x`, read `add_input`, write `out`), which is near the 1.6 ms T_SOL.
+- **Compute:** 58 GFLOP on tensor cores at TF32 is well under 1 ms of math at achievable rates, so the kernel should be memory-bound and close to the bandwidth floor if the staging is coalesced.
+- **Target:** roughly 2–2.5 ms, down from 6.95 ms.
+- **Risks:** the hand-written WMMA path is the most error-prone part. Verify each phase against `F.conv_transpose3d` on random inputs before benchmarking. The main pitfalls are the parity index mapping at the boundaries (`i = m+1 = 16` must be skipped) and the shared-memory halo indexing.''',
+code='''```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.cpp_extension import load_inline
+
+# Fused ConvTranspose3d (stride 2, pad 1, output_pad 1, k=3, Cin=32, Cout=64, 16^3 -> 32^3)
+# + bias + residual add + HardSwish-multiply.
+#
+# Parity decomposition: output o = 2m + p per spatial dim.
+#   p = 0: o = 2m   <- input i = m,   tap k = 1
+#   p = 1: o = 2m+1 <- input i = m+1, tap k = 0  and  input i = m, tap k = 2
+# (input index 16 is out of range and treated as zero)
+#
+# Each block handles one batch sample and one 8x8x8 output tile (4x4x4 m-positions per phase).
+# It stages a 5x5x5x32 input halo in shared memory once, then for each of the 8 phases runs
+# an implicit GEMM (M=64 positions, N=64 channels, K=32 channels per tap) on TF32 tensor cores
+# via WMMA, accumulating in FP32. The epilogue applies bias, residual add and
+# t * hardswish(t) directly from the accumulators, so the conv output is never materialized.
+
+fused_cuda_source = r"""
+#include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <mma.h>
+#include <ATen/cuda/CUDAContext.h>
+
+#define CI 32
+#define CO 64
+#define IN_S 16
+#define OUT_S 32
+#define RS 125     // 5x5x5 input halo per tile
+#define AS 36      // A_s row stride (multiple of 4, padded)
+#define BS 72      // B_s row stride (multiple of 4, padded)
+
+__device__ __forceinline__ void tap_info(int par, int j, int &delta, int &kk) {
+    if (par == 0) { delta = 0; kk = 1; }
+    else if (j == 0) { delta = 1; kk = 0; }
+    else { delta = 0; kk = 2; }
+}
+
+__global__ void __launch_bounds__(128)
+convt3d_hs_kernel(const float* __restrict__ x,      // [N][32][16][16][16]
+                  const float* __restrict__ wt,     // [27][32][64]  (tap, ci, co)
+                  const float* __restrict__ bias,   // [64]
+                  const float* __restrict__ add_in, // [N][64][32][32][32]
+                  float* __restrict__ out)          // [N][64][32][32][32]
+{
+    namespace wmma = nvcuda::wmma;
+
+    __shared__ float xs[CI * RS];                 // input halo [ci][r]
+    __shared__ __align__(128) float buf[4608];    // A_s | B_s, aliased by C_s
+
+    float* A_s = buf;            // 64 x AS
+    float* B_s = buf + 2304;     // 32 x BS  (2304 = 64*36)
+    float* C_s = buf;            // 64 x 64, column-major [co][m]
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+
+    const int b  = blockIdx.x;
+    const int n  = b >> 6;
+    const int t  = b & 63;
+    const int ad = t >> 4, ah = (t >> 2) & 3, aw = t & 3;
+    const int bd = 4 * ad, bh = 4 * ah, bw = 4 * aw;   // input halo origin
+
+    // ---- stage input halo (zero outside the valid input range) ----
+    for (int e = tid; e < CI * RS; e += 128) {
+        int ci = e / RS;
+        int r  = e - ci * RS;
+        int i  = r / 25;
+        int j  = (r / 5) % 5;
+        int k  = r % 5;
+        int gi = bd + i, gj = bh + j, gk = bw + k;
+        float v = 0.0f;
+        if (gi < IN_S && gj < IN_S && gk < IN_S) {
+            size_t idx = ((size_t)(n * CI + ci) * IN_S + gi) * (IN_S * IN_S) + gj * IN_S + gk;
+            v = x[idx];
+        }
+        xs[e] = v;
+    }
+    __syncthreads();
+
+    for (int p = 0; p < 8; ++p) {
+        const int pd = (p >> 2) & 1, ph = (p >> 1) & 1, pw = p & 1;
+        const int cntd = pd ? 2 : 1, cnth = ph ? 2 : 1, cntw = pw ? 2 : 1;
+
+        wmma::fragment<wmma::accumulator, 16, 16, 8, float> acc[4];
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) wmma::fill_fragment(acc[ni], 0.0f);
+
+        for (int jd = 0; jd < cntd; ++jd) {
+            int dd, kd; tap_info(pd, jd, dd, kd);
+            for (int jh = 0; jh < cnth; ++jh) {
+                int dh, kh; tap_info(ph, jh, dh, kh);
+                for (int jw = 0; jw < cntw; ++jw) {
+                    int dw, kw; tap_info(pw, jw, dw, kw);
+                    const int tap  = kd * 9 + kh * 3 + kw;
+                    const int roff = dd * 25 + dh * 5 + dw;
+
+                    // A tile: A_s[m][ci] = xs[ci][(mi+dd)*25 + (mj+dh)*5 + (mk+dw)]
+                    for (int e = tid; e < 64 * CI; e += 128) {
+                        int m  = e >> 5;
+                        int ci = e & 31;
+                        int mi = m >> 4, mj = (m >> 2) & 3, mk = m & 3;
+                        int r  = mi * 25 + mj * 5 + mk + roff;
+                        A_s[m * AS + ci] = xs[ci * RS + r];
+                    }
+                    // B tile: B_s[ci][co] = wt[tap][ci][co]
+                    for (int e = tid; e < CI * CO; e += 128) {
+                        int ci = e >> 6;
+                        int co = e & 63;
+                        B_s[ci * BS + co] = wt[(tap * CI + ci) * CO + co];
+                    }
+                    __syncthreads();
+
+#pragma unroll
+                    for (int ki = 0; ki < 4; ++ki) {
+                        wmma::fragment<wmma::matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major> af;
+                        wmma::load_matrix_sync(af, A_s + warp * 16 * AS + ki * 8, AS);
+#pragma unroll
+                        for (int q = 0; q < af.num_elements; ++q)
+                            af.x[q] = wmma::__float_to_tf32(af.x[q]);
+#pragma unroll
+                        for (int ni = 0; ni < 4; ++ni) {
+                            wmma::fragment<wmma::matrix_b, 16, 16, 8, wmma::precision::tf32, wmma::row_major> bf;
+                            wmma::load_matrix_sync(bf, B_s + ki * 8 * BS + ni * 16, BS);
+#pragma unroll
+                            for (int q = 0; q < bf.num_elements; ++q)
+                                bf.x[q] = wmma::__float_to_tf32(bf.x[q]);
+                            wmma::mma_sync(acc[ni], af, bf, acc[ni]);
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+
+        // Store accumulators to smem as C_s[co][m] (column-major, ldm = 64)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+            wmma::store_matrix_sync(C_s + ni * 16 * 64 + warp * 16, acc[ni], 64, wmma::mem_col_major);
+        __syncthreads();
+
+        // Fused epilogue: t = conv + bias + add; out = t * hardswish(t)
+        for (int e = tid; e < 64 * CO; e += 128) {
+            int m  = e & 63;
+            int co = e >> 6;
+            int mi = m >> 4, mj = (m >> 2) & 3, mk = m & 3;
+            int od = 8 * ad + 2 * mi + pd;
+            int oh = 8 * ah + 2 * mj + ph;
+            int ow = 8 * aw + 2 * mk + pw;
+            size_t idx = ((size_t)(n * CO + co) * OUT_S + od) * (OUT_S * OUT_S) + oh * OUT_S + ow;
+            float tv = C_s[co * 64 + m];
+            float tt = tv + bias[co] + add_in[idx];
+            float clamped = fminf(fmaxf(tt''',
+score=None,
+translation_score=None,
+hw_feedback=[],
+plan_gen_model='claude-haiku-5-5',
+code_gen_model='claude-haiku-5-5',
+stdout=None,
+stderr=None)

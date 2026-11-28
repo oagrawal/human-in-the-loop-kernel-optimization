@@ -1,0 +1,63 @@
+## Plan: Overlap the dgrad and the epilogue with CUDA streams (optimization 10)
+
+### What the profile shows
+
+- **The two big kernels run back to back on one stream.** `sm80_xmma_dgrad` (2.31 ms) and `nhwc_to_nchw_epi_v4_kernel` (2.29 ms) account for about 93% of GPU time, and nothing overlaps them.
+- **They stress different resources.** The dgrad is latency-bound: 13% occupancy, 227 registers/thread, SM 37%, DRAM 63%. The epilogue is DRAM-bound: DRAM 89%, SM 14%. Running them concurrently can hide the dgrad's stalls behind the epilogue's memory traffic.
+- **The epilogue is already near bandwidth limits.** It moves about 3.2 GB (read conv, read add, write out), which takes about 2.3 ms at 1381 GB/s. Rewriting its arithmetic won't help, so the remaining gain is in scheduling.
+- **Small serial costs remain.** `direct_copy` (0.18 ms) and `convertTensor` (0.12 ms) also run serially. The chunking below does not change them.
+
+### Change
+
+1. **Split the batch into 4 chunks of 32** (`N = 128`). Batch is the outermost dimension in both NDHWC and NCDHW, so `x_cl[n0:n1]`, `add[n0:n1]`, and `out[n0:n1]` are contiguous slices and need no extra copies.
+
+2. **Create two side streams**, `conv_stream` and `epi_stream`. Allocate `out` (NCDHW) once on the current stream. Make both side streams wait on the current stream first.
+
+3. **Per chunk, in a loop:**
+   - Under `with torch.cuda.stream(conv_stream)`, run `F.conv_transpose3d` on `x_cl[n0:n1]`. Record a `torch.cuda.Event` on `conv_stream`. Call `conv.record_stream(epi_stream)` so the caching allocator doesn't reuse the buffer early.
+   - Under `with torch.cuda.stream(epi_stream)`, call `epi_stream.wait_event(ev)`, then launch the epilogue on the chunk.
+
+4. **Change the C++ wrapper to write into a caller-provided `out` slice** instead of allocating. The launch uses `at::cuda::getCurrentCUDAStream()`, which returns `epi_stream` inside the context manager, so the kernel itself does not change. The kernel still uses `blockIdx.z` as the local batch index, and `grid.z` is the chunk size. Keep the existing 16-byte alignment checks; they still hold because chunk offsets are multiples of `C*S*4` bytes.
+
+5. **Join at the end:** `current.wait_stream(conv_stream)` and `current.wait_stream(epi_stream)` before returning `out`.
+
+Sketch of the new `forward`:
+
+```python
+def forward(self, x, add_input):
+    x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+    add_c = add_input.contiguous()
+    bias = self.conv_transpose.bias.contiguous()
+    w = self.conv_transpose.weight
+    N = x.size(0)
+    out = torch.empty(add_c.shape, device=x.device, dtype=x.dtype)  # NCDHW
+    cur = torch.cuda.current_stream()
+    conv_s, epi_s = self.conv_stream, self.epi_stream
+    conv_s.wait_stream(cur); epi_s.wait_stream(cur)
+    chunk = N // NUM_CHUNKS
+    for i in range(NUM_CHUNKS):
+        n0, n1 = i * chunk, (i + 1) * chunk
+        with torch.cuda.stream(conv_s):
+            conv = F.conv_transpose3d(x_cl[n0:n1], w, None,
+                                      self.conv_transpose.stride,
+                                      self.conv_transpose.padding,
+                                      self.conv_transpose.output_padding)
+            conv = conv.contiguous(memory_format=torch.channels_last_3d)
+            ev = torch.cuda.Event(); ev.record(conv_s)
+            conv.record_stream(epi_s)
+        with torch.cuda.stream(epi_s):
+            epi_s.wait_event(ev)
+            fused_ext.fused_nhwc_epi_chunk_cuda(conv, add_c[n0:n1], bias, out[n0:n1])
+    cur.wait_stream(conv_s); cur.wait_stream(epi_s)
+    return out
+```
+
+`self.conv_stream` and `self.epi_stream` are created once in `__init__`. The kernel and its vectorization stay as they are.
+
+### Expected effect
+
+- The epilogue of chunk *i* overlaps the dgrad of chunk *i+1*. The dgrad's low-occupancy stalls are filled with the epilogue's DRAM traffic.
+- Both kernels still share DRAM bandwidth, so the gain is capped. The per-kernel times stay roughly the same; the win is in the exposed time. The critical path shrinks from about (conv + epilogue) toward (conv + one chunk of epilogue).
+- The overlap is limited by DRAM, so the expected gain is about 15–20%, not 2x.
+
+Prediction: nhwc_to_nchw_epi_v4_kernel: 2.29 ms -> 2.0 ms (exposed time, mostly hidden under dgrad); total 4.4 ms -> 3.8 ms; because the DRAM-bound epilogue and the latency-bound dgrad run serially on one stream, so neither hides the other's stalls.

@@ -1,0 +1,38 @@
+## Diagnosis
+
+The current kernel already fuses conv, channel-min, and double tanh into one inline CUDA kernel, so the PyTorch-to-CUDA conversion is done. The remaining gap is in how the convolution is computed:
+
+- **Wrong compute unit.** The 3x3 conv is a GEMM with M = N·OH·OW ≈ 8.26M pixels, N = 64 output channels, and K = 16·9 = 144. The kernel evaluates it with scalar FP32 `fmaf` on CUDA cores. The FP32 peak is 18 TFLOP/s, so this algorithm cannot run faster than about 152 GFLOP / 18 TFLOP/s ≈ 8.5 ms. The measured 13.9 ms is already about 60% of that ceiling, so tuning the FP32 loop can give at most a modest gain.
+- **Tensor cores are unused.** The tensor pipe is at 0%. TF32 peak is 129 TFLOP/s, about 7x FP32. The reference `nn.Conv2d` on A100 already runs in TF32 by default (`torch.backends.cudnn.allow_tf32` is True), so a TF32 kernel matches the reference numerically within tolerance.
+- **Low occupancy.** 25% occupancy with 32 registers and 74 KB of shared memory per block limits latency hiding for the scalar loop.
+
+## Plan: re-express the conv as an inline CUDA implicit GEMM on TF32 tensor cores
+
+Keep the single `load_inline` module, the `ModelNew` interface, and the `min` + double-`tanh` epilogue. Replace the body of `fused_conv_min_tanh_kernel` with a WMMA (`nvcuda::wmma`) implicit-GEMM kernel.
+
+**1. Tile and block layout**
+- Block = 128 threads (4 warps). Each block computes a 4-row × 32-column output tile (128 pixels) for one image. Warp `w` owns output row `w` of the tile, which is 32 pixels = two 16-row M-fragments.
+- Grid = (ceil(OW/32), ceil(OH/4), N). For this problem that is 8 × 64 × 128 blocks.
+- Out-of-range pixels are zero-filled on load and skipped on store, as in the current code.
+
+**2. Shared memory staging**
+- Input halo: 6 rows × 34 columns × 16 channels, about 13 KB. Load it once with the same bounds-checked loop as today.
+- Weights: reshape `[64][16][3][3]` to a K-major matrix `B[k][n]` with k = c·9 + ky·3 + kx and n = output channel, stored as TF32-compatible floats in shared memory, about 36 KB. Load once per block.
+- Per-warp staging buffers: one A tile (32 pixels × 8 k, about 1 KB) for the im2col gather, and one C tile (32 pixels × 64 channels, 8 KB) for the epilogue.
+- Total is about 65 KB per block, so 3 blocks can co-reside per SM. Use dynamic shared memory with `cudaFuncSetAttribute` as now.
+
+**3. Main loop over K = 144 in steps of 8**
+- Declare `wmma::fragment<matrix_a, 16, 16, 8, wmma::precision::tf32, wmma::row_major>` and `matrix_b` fragments with `col_major` layout, and use `wmma::mma_sync` with float accumulators.
+- For each k-step, each lane group gathers the 32×8 A tile from the halo: pixel m maps to (y, x) in the warp's row, and k maps to (c, ky, kx). It writes `A_s[m][k]` to the warp's staging buffer, then calls `load_matrix_sync` for each of the two M-fragments.
+- Load each B fragment (8 × 16 slice of weights, one per N-chunk of 16 channels) with `load_matrix_sync` from the shared weight matrix.
+- Each warp holds 2 M × 4 N = 8 accumulator fragments. Each A tile is reused across all 4 N-chunks, which is the main data-reuse gain.
+
+**4. Bias and channel-min epilogue**
+- Initialize accumulators with the bias, not zero. Write a 16×64 tile filled with `bias[n]` per column to staging and `load_matrix_sync` it into each accumulator, so the min sees `conv + bias` as before.
+- After the K loop, `store_matrix_sync` each accumulator into the warp's C staging tile (32 × 64 floats).
+- Then assign one lane per output pixel: lane `l` scans the 64 channels of pixel `l`, takes the running min, applies `tanhf(tanhf(min))`, and writes `out`. The 32 lanes write 32 consecutive pixels, so stores are coalesced.
+
+**5. Expected effect and checks**
+- The FP32 FMA work moves to TF32 tensor cores. Even at 30% of TF32 peak, the matmul takes about 152 GFLOP / 39 TFLOP/s ≈ 3.9 ms, versus 13.9 ms now, for roughly a 3x gain. The 0.60 ms SOL floor is not reachable with TF32.
+- Validate against `ModelNew`'s original PyTorch reference (`conv2d` → `amin` → `tanh` → `tanh`) with a tolerance of about 1e-3, since both use TF32 inputs with FP32 accumulation.
+- Keep the file to one Python module with `cpp_sources` for the declaration and `cuda_sources` for the kernel, and keep the `torch::empty` output allocation and the input contiguity and dtype checks unchanged.

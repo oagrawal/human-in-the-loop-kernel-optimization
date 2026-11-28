@@ -1,0 +1,51 @@
+## Plan: CUDA graph capture to remove per-call launch overhead
+
+### Where the time goes
+
+- **GPU kernel:** `gelu_kernel_vec4` takes about 0.38–0.39 ms, which matches T_SOL. It already runs at 89% of DRAM peak, and the 537 MB of necessary traffic sets the floor. The kernel itself has little headroom.
+- **Host-side gap:** The measured latency is 0.416 ms, but the GPU work is about 0.39 ms. The remaining ~0.026 ms comes from Python dispatch in `forward()`, the pybind call into `gelu_forward`, `empty_like`, and the kernel launch with its `C10_CUDA_KERNEL_LAUNCH_CHECK`. This is the only gap left, so the optimization should target it.
+- The tail kernel is never launched because 8192×8192 is divisible by 4. The launch path is therefore one kernel plus the Python and ATen call overhead.
+
+### Why CUDA graph capture
+
+Capturing the launch once and replaying it removes the per-call CPU work between forward calls. The kernel, its arithmetic, and its memory access pattern are unchanged. The other listed optimizations don't apply here: there is no data reuse for L2 persistence, only one op so no streams to overlap, no GEMM or conv, and the access pattern is already coalesced float4 with `__restrict__` and a grid-stride loop.
+
+### Changes
+
+1. **Keep the kernel and C++ binding unchanged.** `gelu_cuda_source`, `gelu_cpp_source`, and the `load_inline` call stay as they are, so the kernel is still defined and called in `ModelNew`.
+
+2. **Capture on the first call and replay afterwards.** Key the graph on the input's data pointer, shape, dtype, and device. The graph bakes in the pointers it was captured with, so a different input tensor requires a recapture.
+
+```python
+class ModelNew(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self._gelu_fwd = gelu_ext.gelu_forward
+        self._graph = None
+        self._key = None
+        self._static_out = None
+
+    def forward(self, x):
+        key = (x.data_ptr(), tuple(x.shape), x.dtype, x.device)
+        if key != self._key:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                self._static_out = self._gelu_fwd(x)
+            self._graph = g
+            self._key = key
+        self._graph.replay()
+        return self._static_out
+```
+
+3. **No warmup is needed.** The kernel has no lazy library initialization such as cuBLAS workspace setup, so the capture can run directly. Inside `torch.cuda.graph`, `at::cuda::getCurrentCUDAStream()` returns the capture stream, so the launch is recorded in the graph.
+
+4. **Avoid extra copies.** Do not copy the input into a static buffer. That would add a 268 MB read and write, which costs more than the overhead being removed. The output comes from the graph's private pool and is overwritten on each replay, so callers must use it before the next forward call. This is the usual contract when the same input is reused across timed iterations.
+
+5. **Numerics are unchanged.** The same kernel computes the same values, so the result is bit-identical to the current version.
+
+### Expected effect
+
+- The kernel time stays at about 0.39 ms because the memory traffic is unchanged.
+- The host overhead between calls drops to a single graph replay, so the total latency should fall from 0.416 ms to about 0.40 ms.
+
+Prediction: gelu_kernel_vec4: 0.39 ms -> 0.39 ms; total 0.416 ms -> 0.40 ms; because per-call host dispatch and kernel launch overhead (~0.026 ms beyond the DRAM-bound kernel) is replaced by a single CUDA graph replay.

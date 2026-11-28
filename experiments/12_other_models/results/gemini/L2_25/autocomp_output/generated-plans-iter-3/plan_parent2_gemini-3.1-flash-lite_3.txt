@@ -1,0 +1,123 @@
+To address the inefficiencies, we will merge the `aten::add_` kernel (which adds the bias) and the `min_tanh_tanh` kernel into a single fused CUDA kernel. This eliminates the kernel launch overhead and one pass over the input tensor in global memory, reducing total DRAM traffic and latency. 
+
+Currently, the `nn.Conv2d` layer performs the convolution and a separate `add_` operation (which adds the bias). By setting `bias=False` in the convolution and moving the bias addition into our custom `min_tanh_tanh` kernel, we can achieve this fusion.
+
+### Plan
+1.  **Refactor `ModelNew`**: Use `nn.Conv2d(..., bias=False)` to prevent the separate bias-addition `aten::add_` kernel launch. Explicitly create and initialize a `self.bias` parameter to match the original `nn.Conv2d` initialization.
+2.  **Fuse Operations**: Modify the custom CUDA kernel to accept the `bias` tensor. Within the same kernel, add the bias to each channel's output while iterating to find the minimum value. This effectively performs the addition, reduction, and activation in a single pass.
+3.  **Compile**: Use `load_inline` to compile the new fused kernel.
+
+```python
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+import math
+
+# Updated CUDA kernel to include bias addition
+cuda_source = """
+#include <torch/extension.h>
+#include <cuda.h>
+#include <cuda_runtime.h>
+#include <cmath>
+#include <limits>
+
+__global__ void min_tanh_tanh_fused_kernel(const float* __restrict__ input, const float* __restrict__ bias, float* __restrict__ output, int N, int C, int H, int W) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_elements = N * H * W;
+    if (idx >= total_elements) return;
+
+    // Convert 1D thread index to (n, h, w)
+    int n = idx / (H * W);
+    int hw = idx % (H * W);
+    int h = hw / W;
+    int w = hw % W;
+
+    float min_val = std::numeric_limits<float>::max();
+    int C_stride = H * W;
+    int N_stride = C * H * W;
+    
+    // Calculate the base index for the (n, 0, h, w) coordinate
+    int base_idx = n * N_stride + h * W + w;
+
+    // Fused: add bias + reduce min over channels
+    #pragma unroll
+    for (int c = 0; c < C; ++c) {
+        float val = input[base_idx + c * C_stride] + bias[c];
+        if (val < min_val) {
+            min_val = val;
+        }
+    }
+    
+    // Apply tanh twice
+    output[idx] = tanhf(tanhf(min_val));
+}
+
+torch::Tensor min_tanh_tanh_fused_cuda(torch::Tensor input, torch::Tensor bias) {
+    int N = input.size(0);
+    int C = input.size(1);
+    int H = input.size(2);
+    int W = input.size(3);
+    
+    auto output = torch::empty({N, 1, H, W}, input.options());
+    
+    int total_elements = N * H * W;
+    int threads = 256;
+    int blocks = (total_elements + threads - 1) / threads;
+    
+    min_tanh_tanh_fused_kernel<<<blocks, threads>>>(
+        input.data_ptr<float>(), 
+        bias.data_ptr<float>(), 
+        output.data_ptr<float>(), 
+        N, C, H, W
+    );
+    
+    return output;
+}
+"""
+
+cpp_source = "torch::Tensor min_tanh_tanh_fused_cuda(torch::Tensor input, torch::Tensor bias);"
+
+custom_ops = load_inline(
+    name='custom_ops',
+    cpp_sources=cpp_source,
+    cuda_sources=cuda_source,
+    functions=['min_tanh_tanh_fused_cuda'],
+    extra_cuda_cflags=['-O3'],
+    verbose=False,
+)
+
+class ModelNew(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size):
+        super(ModelNew, self).__init__()
+        # 1. Use bias=False to prevent separate bias-addition kernel
+        self.conv = nn.Conv2d(in_channels, out_channels, kernel_size, bias=False)
+        
+        # 2. Replicate standard Conv2d bias initialization
+        self.bias = nn.Parameter(torch.Tensor(out_channels))
+        fan_in = in_channels * kernel_size * kernel_size
+        bound = 1 / math.sqrt(fan_in)
+        nn.init.uniform_(self.bias, -bound, bound)
+
+    def forward(self, x):
+        # 1. Perform convolution (without bias)
+        x = self.conv(x)
+        
+        # 2. Call the fused custom CUDA kernel for bias add + min(dim=1) + tanh + tanh
+        x = custom_ops.min_tanh_tanh_fused_cuda(x, self.bias)
+        return x
+
+# Input helpers
+batch_size = 128
+in_channels = 16
+out_channels = 64
+height = width = 256
+kernel_size = 3
+
+def get_inputs():
+    return [torch.rand(batch_size, in_channels, height, width).cuda()]
+
+def get_init_inputs():
+    return [in_channels, out_channels, kernel_size]
+```
+
+Prediction: aten::add_ and min_tanh_tanh_kernel: 4.34 ms + 1.63 ms = 5.97 ms -> 1.7 ms; total 31.28 ms -> 26.9 ms; because fusing the bias addition and reduction removes an entire kernel launch and eliminates redundant DRAM traffic for the bias add.

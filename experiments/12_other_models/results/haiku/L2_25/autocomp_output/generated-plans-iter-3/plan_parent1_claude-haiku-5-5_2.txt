@@ -1,0 +1,21 @@
+## Plan: Fuse the convolution with the channel-min epilogue (optimization 16)
+
+**Bottleneck.** The profile splits into two passes over global memory. `cudnn_convolution` takes 14.12 ms (90%) and writes the full raw conv output `y` of shape [128, 64, 254, 254], about 529M floats or 2.1 GB. Then `fused_bias_min_tanh_kernel` takes 1.61 ms and reads that 2.1 GB back. It is DRAM-bound at 87% of peak. The intermediate exists only to be reduced over 64 channels to one value per pixel. Its round trip costs about 1.6 ms of pure bandwidth, and the conv's write traffic adds to the conv time. The conv kernel itself sits at 80% SM utilization with the tensor pipe at 1%, so it is limited by FP32 issue, not by memory.
+
+**Change.** Replace `F.conv2d` plus the separate epilogue kernel with one custom kernel that computes the convolution as an implicit GEMM and applies bias, channel-min, and both tanh calls in the accumulator epilogue. The 2.1 GB `y` is never materialized. Only the 1-channel output (33 MB) is written.
+
+**Why the GEMM tile fits this problem.** The GEMM is M = N·H_out·W_out (about 8.26M pixels), N = out_channels = 64, K = C_in·3·3 = 144. Because N = 64 equals the full output-channel count, one CTA can hold all 64 accumulators for a pixel tile. The channel-min is then a register reduction over the accumulators, not a cross-kernel reduction.
+
+**Concrete kernel design (`fused_conv_min_tanh_kernel`):**
+1. **Weights:** stage the full weight matrix [64 × 144] (36 KB fp32) in shared memory once per CTA. Keep the bias [64] in shared memory too.
+2. **Tiling:** one CTA handles 128 consecutive output pixels from one output row (254 wide, so two tiles per row, with a bounds guard). Use 128 threads, one pixel per thread, each holding 64 fp32 accumulators in registers. Launch `(ceil(254/128), 254, 128)` blocks, or flatten to a 1-D grid.
+3. **Input staging:** load the input halo for the tile, 3 rows × 130 columns × 16 channels, into shared memory in channel chunks (for example 4 channels at a time). Each input element is then reused across the 9 kernel taps instead of being re-read from DRAM.
+4. **Main loop:** iterate over K = 144 in steps of 4 (one `float4` weight load). For each step, read the weights as a warp-wide broadcast from shared memory and do 64 FMAs per thread into the accumulators. Unroll the loop over the 9 taps and 16 channels so the tap offsets are compile-time constants.
+5. **Epilogue:** for each pixel, compute `m = min_c(acc[c] + bias[c])` in registers, then write `out[n,0,h,w] = tanhf(tanhf(m))`. Use the same monotonicity argument as the original code.
+6. **Host side:** keep `nn.Conv2d` only as the parameter container. `forward` passes `x`, `conv.weight`, and `conv.bias` to the kernel. Add `TORCH_CHECK`s for float32, CUDA, contiguous 4-D inputs, C_in = 16, and K = 3 so the hard-coded tiling matches the shapes.
+
+**Scope.** This phase only fuses the convolution with its epilogue, which removes the intermediate round trip. It keeps FP32 FMA math, so the GEMM rate will be bounded by the FP32 peak (18 TFLOP/s) rather than by tensor cores. TF32 `mma` tiles and any pipelining or double buffering are left for later phases.
+
+**Expected outcome.** The FP32 compute cost of the conv is unchanged, so the gain comes from removing the 1.61 ms epilogue pass and the intermediate write, plus some conv write traffic. Recheck the Nsight Compute counters after the change. If the new kernel is still at about 80% SM with low tensor utilization, that confirms the next phase should move the inner product to TF32 tensor cores.
+
+Prediction: conv (cudnn 14.12 ms) + fused_bias_min_tanh (1.61 ms) -> one fused conv+epilogue kernel: 15.73 ms -> 13.0 ms; total 15.73 ms -> 13.0 ms; because the 2.1 GB intermediate `y` is written and then re-read from DRAM, and that round trip is removed along with the separate epilogue pass.

@@ -1,0 +1,41 @@
+## Diagnosis
+
+The GELU expression is written as a chain of separate PyTorch ops: `pow`, `mul`, `add`, `mul`, `tanh`, `add`, `mul`, and `mul`. Each one is a separate CUDA kernel that reads a full 268 MB tensor (8192×8192 FP32) from DRAM and writes a full 268 MB tensor back. That is roughly 8 round trips, about 4.3 GB of traffic, against the 537 MB minimum (one read of `x` and one write of `y`).
+
+The profile confirms this. The kernels are at about 88% of peak DRAM bandwidth, so they are memory-bound, and the 3.55 ms runtime is about 9× the 0.39 ms floor. Almost all of the gap comes from intermediate tensors being materialized in global memory. Nothing is wrong with the individual kernels.
+
+## Chosen optimization
+
+**Convert the PyTorch operation to inline CUDA C++ code.** Replace the whole GELU expression with one custom `__global__` kernel, built with `torch.utils.cpp_extension.load_inline`. The kernel reads each input element once, computes the full tanh-GELU in registers, and writes each output element once. This removes all intermediate tensors and brings the traffic down to the 537 MB minimum.
+
+## Plan
+
+1. **Keep the interface unchanged.** `ModelNew` keeps the same name, `__init__`, `get_inputs`, `get_init_inputs`, and the shapes. `forward(x)` returns the same result.
+
+2. **Write the CUDA source (`cuda_sources`).**
+   - Define a device helper `gelu_f(float v)` that computes `0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)))`. Using `v*v*v` instead of `pow(v, 3)` is equivalent and avoids the slower `pow` path.
+   - Define `gelu_fwd_kernel(const float4* __restrict__ in, float4* __restrict__ out, int64_t n4)` with a grid-stride loop. Each thread loads a `float4`, applies `gelu_f` to the four components, and stores a `float4`. This gives 16-byte vectorized accesses that saturate DRAM.
+   - Handle the remainder when `numel % 4 != 0` with a scalar tail. Here `numel = 67108864` is divisible by 4, but the tail keeps the code general. The tail can be a second loop in the same kernel that runs over the last `n % 4` elements with scalar `float` accesses.
+   - Define the host wrapper `torch::Tensor gelu_cuda(torch::Tensor x)`. It should:
+     - `TORCH_CHECK` that the input is CUDA, FP32, and contiguous.
+     - Allocate `out = torch::empty_like(x)`.
+     - Use 256 threads per block and `blocks = min(ceil(n4 / 256), some cap such as 4096)`.
+     - Launch on `at::cuda::getCurrentCUDAStream()`, which requires `#include <ATen/cuda/CUDAContext.h>`.
+
+3. **Write the C++ declaration (`cpp_sources`).** Use `torch::Tensor gelu_cuda(torch::Tensor x);`.
+
+4. **Build the extension at import time.** Call `load_inline(name="gelu_ext", cpp_sources=..., cuda_sources=..., functions=["gelu_cuda"], extra_cuda_cflags=["-O3"])` at module level, not inside `forward`. Do not use `--use_fast_math`, because it can change the `tanhf` accuracy and erode the numerical match to the reference.
+
+5. **Rewrite `ModelNew.forward`.** Replace the PyTorch expression with `return _gelu_ext.gelu_cuda(x)`. Keep the `ModelNew` class as the only exported class. Do not add a fallback to the original PyTorch path.
+
+## Expected outcome
+
+- Only one kernel launch per forward call, with a single read and a single write of 268 MB each.
+- Predicted runtime about 0.40–0.45 ms, roughly 1.0–1.15× T_SOL, down from 3.55 ms. That is about an 8× speedup.
+- Results should match the reference within FP32 tolerance. The only numerical difference is the `v*v*v` form versus `pow`, and `tanhf` versus the library `tanh`, both of which are at the ULP level.
+
+## Pitfalls to avoid
+
+- Do not compute with `float4` on non-contiguous or misaligned tensors. The `.is_contiguous()` check in the wrapper and the use of `empty_like` (which gives aligned storage) cover this.
+- Keep the constant `sqrt(2/pi)` as a precomputed float literal so the reference formula is reproduced exactly.
+- Do not launch the kernel with an unbounded grid. The grid-stride loop handles any size within the cap.

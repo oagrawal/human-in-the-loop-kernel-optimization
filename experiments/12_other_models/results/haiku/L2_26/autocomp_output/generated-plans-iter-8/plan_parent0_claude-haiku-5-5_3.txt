@@ -1,0 +1,50 @@
+## Plan: Tensor-core implicit GEMM for the transposed conv, with the epilogue fused into its store stage
+
+**Chosen optimization: #8, Tensor Core GEMMs (wmma TF32).** The epilogue is folded into the GEMM's store stage because that is where the accumulators live. It is not a separate optimization.
+
+### Why this target
+
+- **The epilogue is already bandwidth-saturated.** `nhwc_to_nchw_epi_v4_kernel` runs at 89% of DRAM peak. It moves about 3.2 GB (read conv, read add, write out, each about 1.07 GB), which is roughly 2.3 ms at 1381 GB/s. Further vectorization or tuning cannot help. The only way to remove its cost is to stop round-tripping the conv output through DRAM.
+- **The cuDNN dgrad is far from its compute roof.** It takes 4.78 ms, but the 58 GFLOP of work needs only about 0.45 ms at TF32 peak (129 TFLOP/s). The kernel uses 227 registers, reaches 12% occupancy, and drives the tensor pipe at 23%. cuDNN's kernel choice cannot be tuned from this code, so a custom kernel is needed.
+
+### Key decomposition
+
+Each output index is `o = 2i - 1 + k`, with stride 2, padding 1, and kernel size 3. This splits the output into 8 parity phases `p = (pd, ph, pw)`, each a 16³ sub-lattice per sample:
+
+- Even output (p=0) uses only tap k=1, with input index i = o/2.
+- Odd output (p=1) uses taps k∈{0,2}, with input index i = (o+1-k)/2.
+
+Each phase is a small GEMM with M = output voxels, N = 64 output channels, and K = (taps in phase) × 32 input channels. Taps total 27, so the work matches the original 58 GFLOP.
+
+### Implementation steps
+
+1. **Weight repacking (in `forward`).** Permute `conv_transpose.weight` from `[Cin, Cout, 3, 3, 3]` to `[kd, kh, kw, Cin, Cout]` with `.contiguous()`. This is a tiny copy (about 221 KB) and makes the B-fragment loads contiguous along Cout. It also removes the need for cuDNN's internal `convertTensor` kernel.
+
+2. **Block tiling.** One block handles one sample `n` and one output tile of 4×4×8 voxels (all 8 phases, all 64 channels). That gives 256 tiles per sample and 32768 blocks total. Block size is 128 threads (4 warps). Each warp owns 16 output channels, so `warp w` covers `co ∈ [16w, 16w+16)`.
+
+3. **Input staging.** Load the halo input region (3×3×5 voxels × 32 channels, NDHWC, so channels are contiguous) into shared memory, about 5.8 KB. The input reads hit L2 for the halo overlap, so DRAM sees `x` roughly once.
+
+4. **Per-phase WMMA loop.** For each of the 8 phases:
+   - Loop over the phase's valid taps and over `Cin` in steps of 8.
+   - Use `wmma::fragment` with `m16n16k8` and `precision::tf32`. The A fragment is 16 phase-voxels × 8 channels from the halo tile. The B fragment is 8 channels × 16 output channels from the repacked weights, staged in smem with double buffering per tap (about 8 KB each).
+   - Accumulate in fp32 fragments. TF32 matches the precision cuDNN already uses for this convolution, so the numerics stay within tolerance.
+
+5. **Fused epilogue in the store stage.** Store each phase's accumulators to a shared-memory tile of 128 voxels × 64 channels (32 KB), then map each output row of 8 contiguous `ow` values to two `float4` accesses. Each thread then:
+   - Loads `add` as `float4` (NCDHW, so `ow` is contiguous).
+   - Reads `bias[co]`.
+   - Computes `t = conv + bias + add` and `out = t * t * clamp(t+3, 0, 6) / 6`.
+   - Writes `out` as `float4` (NCDHW, 32-byte sector aligned).
+
+   The NDHWC conv intermediate is never written to DRAM, so both its write and its read disappear.
+
+6. **Launch and checks.** Use `load_inline` with `-O3 --use_fast_math`. Keep the existing `TORCH_CHECK`s for CUDA, float32, 5-D shapes, `C % 64 == 0` (or `C % 8 == 0` with padding), `S` divisible by 8, and 16-byte alignment. Keep `x.contiguous(memory_format=torch.channels_last_3d)` in `forward`, since the kernel reads NDHWC input. Do not add any fallback path to the original cuDNN code.
+
+### Expected traffic and time
+
+- Reads: `x` about 0.54 GB, plus `add` 1.07 GB. Writes: `out` 1.07 GB. Total about 2.68 GB, which is about 1.95 ms at 1381 GB/s.
+- Compute: about 0.45 ms at TF32 peak, overlapped with memory traffic.
+- Realistic kernel time: about 2.3 ms.
+
+Removed work: the 4.78 ms cuDNN dgrad, the 2.33 ms epilogue, and the 0.11 ms `convertTensor`. The 0.13 ms channels-last input copy stays.
+
+Prediction: dgrad + nhwc_to_nchw_epi_v4_kernel: 7.11 ms -> 2.3 ms; total 7.35 ms -> 2.4 ms; because the conv output round-trips through DRAM (2 × 1.07 GB) and the cuDNN dgrad runs at 12% occupancy with only 23% tensor-pipe use instead of using TF32 tensor cores at full rate

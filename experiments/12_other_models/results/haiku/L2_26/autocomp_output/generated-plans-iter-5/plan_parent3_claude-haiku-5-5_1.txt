@@ -1,0 +1,38 @@
+## Diagnosis
+
+The profile shows three costs that matter here:
+
+- **`epi_transpose_v4_kernel`: 2.28 ms (41%).** It runs at 89% of DRAM peak, so it is bandwidth-bound. Its traffic is about 3.2 GB: it reads the 1.07 GB conv output (NDHWC), reads the 1.07 GB `add` tensor, and writes the 1.07 GB NCDHW output. Its ideal time at 1381 GB/s is about 2.3 ms, so the kernel is already near its roofline. The only way to make it faster is to reduce DRAM bytes.
+- **The conv output makes a full DRAM round trip.** cuDNN writes all 1.07 GB of NDHWC output to DRAM, and the epilogue then reads it back from DRAM. The conv output is the only one of the epilogue's inputs that was just produced, so it is the only one that could plausibly still be in L2.
+- **The two stages run serially.** The cuDNN dgrad (2.85 ms) and the epilogue (2.28 ms) run one after the other on a single stream, so the epilogue never overlaps with conv work.
+
+## Selected optimization: #12, Double buffering
+
+Split the batch into chunks and pipeline them across two CUDA streams. While the conv runs chunk *k+1* on stream A, the epilogue runs chunk *k* on stream B. Each conv output chunk is small enough that the epilogue can read it from L2 instead of DRAM.
+
+Chunk size: with `CHUNK_N = 4`, a conv output chunk is 4 × 64 × 32³ × 4 B ≈ 33.5 MB, which fits within the A100's 40 MB L2. Tune between 2 and 8 if needed. Each chunk is per-sample independent, so the result is numerically identical.
+
+## Concrete changes
+
+1. **Keep the kernel body unchanged.** `epi_transpose_v4_kernel` already takes its batch count from `gridDim.z`, so it works on any chunk. Only the host wrapper changes. Change the wrapper signature to `fused_epilogue_cl(conv, add, bias, out)` and have it write into a caller-provided `out`. The `out` argument is needed because each chunk writes to a slice of the full output.
+
+2. **Do the layout conversion once, before chunking.** Keep `x = x.contiguous(memory_format=torch.channels_last_3d)` on the full input. Slicing a channels_last_3d tensor along dim 0 preserves its strides, so each chunk stays valid.
+
+3. **Allocate the output once.** Create `out = torch.empty_like(add_input)` (NCDHW, contiguous) at the start of `forward`.
+
+4. **Pipeline the chunks in `forward`.**
+   - Create a side stream `epi_stream` in `__init__` (`torch.cuda.Stream()`).
+   - For each chunk `k` with range `[n0, n1)`:
+     - On the current (conv) stream: `y_k = conv_transpose(x[n0:n1])`, then record `ev_conv[k]`.
+     - On `epi_stream`: `wait_event(ev_conv[k])`, then call the wrapper with `y_k`, `add[n0:n1]`, `bias`, and `out[n0:n1]`. Then call `y_k.record_stream(epi_stream)` so the caching allocator does not recycle `y_k` early. Record `ev_epi[k]`.
+     - Before reusing buffers, the conv stream must not overwrite memory the epilogue is still reading. Because allocation goes through the caching allocator, `record_stream` plus event ordering is sufficient.
+   - At the end: `torch.cuda.current_stream().wait_stream(epi_stream)` so the caller's stream sees the completed `out`.
+
+5. **Scope limits.** Do not change the cuDNN call, the kernel's arithmetic, or the bias and hardswish math. Do not add a fallback path to the original single-shot code.
+
+## Expected effect
+
+- Conv reads of the chunk output (about 1.07 GB total) now hit L2 instead of DRAM, reducing the epilogue's DRAM traffic from about 3.2 GB to about 2.15 GB. Its runtime should drop to about 1.6 ms.
+- Overlapping the conv and epilogue streams hides part of the epilogue time, but both stages are DRAM-heavy, so the overlap gain is modest. The main gain is the L2 reuse.
+
+Prediction: epi_transpose_v4_kernel: 2.28 ms -> 1.6 ms; total 5.55 ms -> 4.9 ms; because the conv output's DRAM round trip (about 1.07 GB of the epilogue's ~3.2 GB traffic) is replaced by L2 hits within each batch chunk.
