@@ -9,12 +9,15 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 ENVS=${KB_ENVS:-$REPO/envs}
 IMAGE=nvidia/cuda:13.3.1-devel-ubuntu24.04@sha256:4ff859525f99de5782aa73607ce24219b07dddd48d12b97c1c301d7e1cfb0a87
 GPUS=$1; shift
-mkdir -p "$ENVS/home" "$ENVS/tmp"
+# One temp dir per container: nvcc names its temp files by process id, and fresh containers reuse the same ids, so
+# containers sharing one TMPDIR overwrite each other's files mid-compile (experiment 13's coding test).
+TMP="$ENVS/tmp/${KB_NAME:-pid$$}"
+mkdir -p "$ENVS/home" "$TMP"
 PASS=()
 for v in $(compgen -e | grep -E '^(KERNELBENCH_|AUTOCOMP_|KB_|WANDB_MODE$|OPENAI_API_KEY$)'); do PASS+=(-e "$v"); done
 exec docker run --rm ${KB_NAME:+--name "$KB_NAME"} --gpus "\"device=$GPUS\"" --ipc=host --network host --log-driver none \
   -u "$(id -u):$(id -g)" -v "$REPO:$REPO" -w "$REPO/KernelBench" \
-  -e HOME="$ENVS/home" -e TMPDIR="$ENVS/tmp" -e PATH="$ENVS/kb/bin:/usr/local/cuda/bin:/usr/bin:/bin" -e CUDA_HOME=/usr/local/cuda \
+  -e HOME="$ENVS/home" -e TMPDIR="$TMP" -e PATH="$ENVS/kb/bin:/usr/local/cuda/bin:/usr/bin:/bin" -e CUDA_HOME=/usr/local/cuda \
   -e TORCH_EXTENSIONS_DIR="$ENVS/tmp/torch_ext" -e TORCHINDUCTOR_CACHE_DIR="$ENVS/tmp/inductor_cache" \
   -e HOSTED_VLLM_API_BASE=http://127.0.0.1:8000/v1 -e HOSTED_VLLM_API_KEY=EMPTY \
   "${PASS[@]}" \
