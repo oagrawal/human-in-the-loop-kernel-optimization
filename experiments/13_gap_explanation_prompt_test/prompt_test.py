@@ -38,7 +38,17 @@ def load(path):
 
 
 def label(name):
-    return "the cuDNN convolution" if CONV.search(name) else kc._short(name)
+    """A reader-friendly name: what a library kernel does, else the kernel's own name."""
+    short = kc._short(name)
+    if CONV.search(name):
+        return f"the cuDNN convolution ({short})"
+    if re.search(r"gemm|sgemm", name, re.I):
+        return f"a library matrix multiply ({short})"
+    if re.search(r"softmax_warp|at::native.*softmax", name):
+        return "PyTorch's softmax kernel"
+    if re.search(r"\bat::.*elementwise_kernel", name):
+        return "a PyTorch elementwise kernel"
+    return short
 
 
 def gb(x):
@@ -49,38 +59,58 @@ def kernels(meas, top=3):
     return sorted(kc._ncu_rows(meas), key=lambda r: -(r.get("ms") or 0))[:top]
 
 
-def raw_block(meas, min_bytes, inter_bytes):
+def raw_block(meas, min_bytes, inter_name, inter_bytes):
     total = sum(r.get("dram_bytes") or 0 for r in kc._ncu_rows(meas))
     L = ["Nsight Compute counters of this program (one forward call):"]
     L += [f"- {kc._short(r['name'])}: {r['ms']:.2f} ms, DRAM {r['dram_pct']:.0f}% of peak, SM {r['sm_pct']:.0f}% of peak, "
-          f"DRAM traffic {gb(r['dram_bytes'])}" for r in kernels(meas)]
+          f"Tensor Cores {r['tensor_pct']:.0f}% of peak, DRAM traffic {gb(r['dram_bytes'])}" for r in kernels(meas)]
     L.append(f"- whole program: DRAM traffic {gb(total)}")
-    L.append(f"Tensor sizes: the convolution's output is {gb(inter_bytes)}; minimum DRAM traffic {gb(min_bytes)}.")
+    L.append(f"Tensor sizes: {inter_name} is {gb(inter_bytes)}; minimum DRAM traffic {gb(min_bytes)}.")
     return "\n".join(L)
 
 
-def explained_block(meas, min_bytes, inter_bytes, t_sol, total_ms):
+def _times(x, unit):
+    """'2x' if x is within 15% of a whole multiple (1-4) of unit, else None."""
+    n = round(x / unit) if unit else 0
+    return f"{n}x" if 1 <= n <= 4 and abs(x - n * unit) <= 0.15 * n * unit else None
+
+
+def explained_block(meas, min_bytes, inter_name, inter_bytes, t_sol, total_ms):
+    """Why the current program is slow, from the same numbers raw_block shows: what limits each of its 3 slowest
+    kernels, and where the DRAM traffic above the minimum goes. Every sentence is a threshold rule on a counter."""
     total = sum(r.get("dram_bytes") or 0 for r in kc._ncu_rows(meas))
     L = [f"Why this program takes {total_ms / t_sol:.1f}x the speed-of-light time (checked against Nsight Compute):"]
-    for r in kernels(meas, 2):
-        d, s = r["dram_pct"], r["sm_pct"]
+    for r in kernels(meas):
+        d, s, t = r["dram_pct"], r["sm_pct"], r["tensor_pct"]
         if max(d, s) >= kc.BOUND_PCT and d >= s:
-            why = f"memory-bound (DRAM at {d:.0f}% of peak): it can only get faster by moving fewer bytes"
+            why = f"memory-bound (DRAM at {d:.0f}% of peak), so it can only get faster by moving fewer bytes"
+            n = _times(r["dram_bytes"], inter_bytes)
+            if n:
+                why += f"; it moves {gb(r['dram_bytes'])}, {n} the size of {inter_name}"
         elif max(d, s) >= kc.BOUND_PCT:
-            why = f"compute-bound (SM at {s:.0f}% of peak): it can only get faster by doing less or cheaper math"
+            why = f"compute-bound (SM at {s:.0f}% of peak), so it can only get faster by doing less or cheaper math"
+            why += (f"; Tensor Cores are idle ({t:.0f}%): the math runs on the plain FP32 units" if t < 5 else
+                    f"; it already uses Tensor Cores ({t:.0f}% of peak)")
         else:
             why = f"neither memory ({d:.0f}%) nor compute ({s:.0f}%) is near peak"
-        name = f"{label(r['name'])} ({kc._short(r['name'])})" if CONV.search(r["name"]) else kc._short(r["name"])
-        L.append(f"- {name} takes {r['ms']:.2f} ms: {why}.")
-    extra = total - min_bytes
+            if t < 5 and s > d:
+                why += f"; Tensor Cores are idle ({t:.0f}%)"
+        L.append(f"- {label(r['name'])} takes {r['ms']:.2f} ms: {why}.")
     L.append(f"- The program moves {gb(total)} through DRAM; the minimum is {gb(min_bytes)} (inputs, weights and the "
-             f"output, each once). The extra {gb(extra)} is mostly the convolution's output ({gb(inter_bytes)}): one "
-             f"kernel writes it to DRAM and the next reads it back ({gb(2 * inter_bytes)}).")
+             f"output, each once). The extra {gb(total - min_bytes)} is intermediate results written by one kernel "
+             f"and read back by another, or data read more than once.")
     return "\n".join(L)
 
 
-def bases(run, n):
+def bases(runs, n):
     """The last n plan prompts of rounds 6-8, one per distinct kernel being improved, with that kernel's measurements."""
+    out = []
+    for run in runs:
+        out += _bases(Path(run), n)
+    return out
+
+
+def _bases(run, n):
     meas = {r["step"]: r["child_meas"] | {"total_ms": r["child_ms"]} for r in load(run / "claims.jsonl") if r.get("correct")}
     out, seen = [], set()
     for g in reversed(load(run / "generations.jsonl")):
@@ -90,7 +120,7 @@ def bases(run, n):
         m, ph = re.search(r"You are improving kernel (\S+),", text), re.search(r"phase (\d+) out of", text)
         if m and ph and int(ph.group(1)) >= 6 and m.group(1) not in seen and m.group(1) in meas:
             seen.add(m.group(1))
-            out.append((m.group(1), text, meas[m.group(1)]))
+            out.append((f"{run.parent.name}:{m.group(1)}", text, meas[m.group(1)]))
         if len(out) == n:
             break
     return out
@@ -118,14 +148,49 @@ def ask(client, prompt, settings):
     return {"plan": r.output_text, "in": u.input_tokens, "out": u.output_tokens}
 
 
+# ---- L3 #43 (attention): the move that attacks each kernel's bottleneck, fixed before the run (README)
+#   most GPU time in compute-side kernels (SM above DRAM) with idle Tensor Cores: use Tensor Cores (TF32)
+#   otherwise, with separate softmax / elementwise passes over the attention matrix: fuse the attention
+FUSE_ATT = re.compile(r"flash|online softmax|never (materializ|writ)|without (materializ|writ)[^.]{0,40}(attention|score|"
+                      r"probabilit)|fused (causal )?attention|fuse[^.]{0,80}(mask|softmax|scal)[^.]{0,80}(softmax|matmul|"
+                      r"gemm|kernel|@|bmm|p ?v)|fmha|scaled_dot_product_attention|single kernel[^.]{0,60}(attention|softmax)",
+                      re.I)
+PROJ = re.compile(r"sgemm|linear|projection|c_attn|c_proj|qkv|gemm|matmul|matrix multipl|attention", re.I)
+
+
+def target_of(meas):
+    rows = kc._ncu_rows(meas)
+    total = sum(r.get("ms") or 0 for r in rows)
+    fp32 = sum(r["ms"] for r in rows if (r.get("tensor_pct") or 0) < 5 and (r.get("sm_pct") or 0) > (r.get("dram_pct") or 0))
+    if total and fp32 >= 0.5 * total:
+        return "tensor_cores"
+    return "fuse_attention" if any(re.search(r"softmax", r["name"], re.I) for r in rows) else None
+
+
+def moves(plan):
+    """The L3 #43 moves a plan makes: fuse_attention (text) and tensor_cores (its prediction claims Tensor Core code or
+    use, on a matrix multiply / projection)."""
+    head, obj = (plan or "").split("```")[0], kc.parse(plan) or {}
+    out = set()
+    if FUSE_ATT.search(head):
+        out.add("fuse_attention")
+    tc = any(isinstance(c, dict) and c.get("change") == "tensor_core_code" for c in obj.get("source") or []) or any(
+        isinstance(c, dict) and c.get("mechanism") == "tensor_cores_up" for c in obj.get("hardware") or [])
+    if tc and PROJ.search(json.dumps(obj) + head):
+        out.add("tensor_cores")
+    return out
+
+
 def run_test(a):
     settings = {"model": a.model, "max_output_tokens": 60000, "reasoning": {"effort": a.effort}}
     sol = json.load(open(a.sol))["problems"][a.problem]
     out = Path(a.out or Path(__file__).parent / f"runs/{a.problem}/{a.model}_{a.effort}"); out.mkdir(parents=True, exist_ok=True)
-    jobs = []
-    for step, text, meas in bases(Path(a.run), a.kernels):
-        blocks = {"control": "", "raw": raw_block(meas, sol["bytes"], a.bytes_intermediate),
-                  "explained": explained_block(meas, sol["bytes"], a.bytes_intermediate, sol["t_sol_ms"], meas["total_ms"])}
+    jobs, target = [], {}
+    for step, text, meas in bases(a.run, a.kernels):
+        blocks = {"control": "", "raw": raw_block(meas, sol["bytes"], a.intermediate, a.bytes_intermediate),
+                  "explained": explained_block(meas, sol["bytes"], a.intermediate, a.bytes_intermediate, sol["t_sol_ms"],
+                                               meas["total_ms"])}
+        target[step] = target_of(meas)
         i = text.find(MARK)
         for v in VARIANTS:
             prompt = text if not blocks[v] else text[:i] + "\n" + blocks[v] + "\n" + text[i:]
@@ -146,7 +211,7 @@ def run_test(a):
                 r = fu.result()
             except Exception as e:  # noqa: BLE001
                 r = {"error": repr(e)}
-            f.write(json.dumps({"kernel": st, "variant": v, "sample": s} | r) + "\n"); f.flush()
+            f.write(json.dumps({"kernel": st, "variant": v, "sample": s, "target": target[st]} | r) + "\n"); f.flush()
     summarize(out)
 
 
@@ -155,6 +220,8 @@ PRICE = {"gpt-6-luna": (0.10, 0.50), "gpt-6.1-terra": (1.00, 5.00), "gpt-6.2-sol
 
 def summarize(out):
     rows = [r for r in load(Path(out) / "plans.jsonl") if "plan" in r]
+    if any(r.get("target") for r in rows):
+        return summarize_targets(out, rows)
     pin, pout = PRICE.get(Path(out).name.rsplit("_", 1)[0], (0, 0))
     cost = sum(r["in"] * pin + r["out"] * pout for r in rows) / 1e6
     print(f"{len(rows)} plans, ~${cost:.2f} (uncached price)\n")
@@ -166,9 +233,23 @@ def summarize(out):
                                                      for k in ("conv", "elementwise", "none")) + " |")
 
 
+def summarize_targets(out, rows):
+    pin, pout = PRICE.get(Path(out).name.rsplit("_", 1)[0], (0, 0))
+    print(f"{len(rows)} plans, ~${sum(r['in'] * pin + r['out'] * pout for r in rows) / 1e6:.2f} (uncached price)\n")
+    print("| Kernel type (right move) | Version | Plans | Right move | Other move | Neither |\n|---|---|---|---|---|---|")
+    for tgt in ("fuse_attention", "tensor_cores"):
+        other = "tensor_cores" if tgt == "fuse_attention" else "fuse_attention"
+        for v in VARIANTS:
+            m = [moves(r["plan"]) for r in rows if r["target"] == tgt and r["variant"] == v]
+            if m:
+                n = len(m)
+                right, oth = sum(tgt in x for x in m), sum(other in x and tgt not in x for x in m)
+                print(f"| {tgt} | `{v}` | {n} | {right} ({100 * right / n:.0f}%) | {oth} | {n - right - oth} |")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--run", default=str(REPO / "experiments/12_time_attributed_record/runs/control/L2_26_seed12"))
+    p.add_argument("--run", nargs="+", default=[str(REPO / "experiments/12_time_attributed_record/runs/control/L2_26_seed12")])
     p.add_argument("--sol", default=str(REPO / "experiments/11_explainable_record/results/sol_mew2.json"))
     p.add_argument("--problem", default="L2_26")
     p.add_argument("--out")
@@ -178,6 +259,7 @@ if __name__ == "__main__":
     p.add_argument("--kernels", type=int, default=5)
     p.add_argument("--samples", type=int, default=8)
     p.add_argument("--bytes-intermediate", type=float, default=128 * 64 * 32 ** 3 * 4)  # L2 #26's conv output, fp32
+    p.add_argument("--intermediate", default="the convolution's output")
     p.add_argument("--summarize")
     a = p.parse_args()
     summarize(a.summarize) if a.summarize else run_test(a)
