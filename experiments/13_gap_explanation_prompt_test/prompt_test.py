@@ -129,6 +129,21 @@ def classify(plan):
     return "elementwise" if named else "none"
 
 
+# ---- L2 #26: plans that fuse the add / activation into the transposed convolution (its output never written), read
+# from the plan's text before its JSON; built while hand-checking samples (README), so it reports the reported numbers.
+FUSE_26 = re.compile(r"(fuse|merge|fold|combine)[^.]{0,60}(transposed?[- ]convolution|transpose[- ]conv|convolution|"
+                     r"conv(transpose)?3d|deconv)[^.]{0,60}(with|and|into)[^.]{0,30}(post|epilogue|activation|residual|bias|"
+                     r"pointwise|elementwise)|(fuse|move|apply)[^.]{0,40}post[^.]{0,40}(into|in) (the )?(transposed[- ])?"
+                     r"(convolution|conv)|(replace|eliminate)[^.]{0,60}(cudnn|convolution)[^.]{0,120}(one|single)[^.]{0,20}"
+                     r"(custom|tiled|cuda|tensor core|kernel)|never (materializ|writ)|(avoid|stop|eliminate)[^.]{0,40}"
+                     r"(materializ|convolution intermediate|round trip)|accumulator epilogue|epilogue of (the )?(transposed )?conv",
+                     re.I)
+
+
+def fuses_26(plan):
+    return bool(FUSE_26.search((plan or "").split("```")[0]))
+
+
 def ask(client, prompt, settings):
     r = client.responses.create(input=[{"role": "user", "content": prompt}], **settings)
     u = r.usage
@@ -138,10 +153,14 @@ def ask(client, prompt, settings):
 # ---- L3 #43 (attention): the move that attacks each kernel's bottleneck, fixed before the run (README)
 #   most GPU time in compute-side kernels (SM above DRAM) with idle Tensor Cores: use Tensor Cores (TF32)
 #   otherwise, with separate softmax / elementwise passes over the attention matrix: fuse the attention
+# The second half of FUSE_ATT was added after reading plans (README): the first half missed common wordings
+# ("scaled-dot-product", "fuse the complete causal attention", "merge scaling, masking and softmax").
 FUSE_ATT = re.compile(r"flash|online softmax|never (materializ|writ)|without (materializ|writ)[^.]{0,40}(attention|score|"
                       r"probabilit)|fused (causal )?attention|fuse[^.]{0,80}(mask|softmax|scal)[^.]{0,80}(softmax|matmul|"
-                      r"gemm|kernel|@|bmm|p ?v)|fmha|scaled_dot_product_attention|single kernel[^.]{0,60}(attention|softmax)",
-                      re.I)
+                      r"gemm|kernel|@|bmm|p ?v)|fmha|scaled_dot_product_attention|single kernel[^.]{0,60}(attention|softmax)"
+                      r"|scaled[-_ ]dot[-_ ]product|fuse[sd]?[^.]{0,40}(complete |whole |full |entire )?(causal )?attention|"
+                      r"(one|single) (custom )?(fused )?(cuda )?(streaming )?(causal[- ])?attention kernel|streaming (causal )?"
+                      r"attention|(merge|fuse|combine)[^.]{0,60}(scal|mask)[^.]{0,80}softmax", re.I)
 PROJ = re.compile(r"sgemm|linear|projection|c_attn|c_proj|qkv|gemm|matmul|matrix multipl|attention", re.I)
 
 
@@ -199,7 +218,7 @@ def run_test(a):
         blocks = {"control": "", "raw": raw_block(meas, sol["bytes"], tensors),
                   "explained": explained_block(meas, sol["bytes"], tensors, sol["t_sol_ms"], meas["total_ms"])}
         target[step] = "cut_traffic" if a.problem == "L2_25" else target_of(meas)
-        for v in VARIANTS:
+        for v in a.variants:
             prompt = text if not blocks[v] else text[:i] + "\n" + blocks[v] + "\n" + text[i:]
             jobs += [(step, v, s, blocks[v], prompt) for s in range(a.samples)]
     with open(out / "blocks.md", "w") as f:  # what was added, for reading
@@ -234,12 +253,14 @@ def summarize(out):
     pin, pout = PRICE.get(Path(out).name.rsplit("_", 1)[0], (0, 0))
     cost = sum(r["in"] * pin + r["out"] * pout for r in rows) / 1e6
     print(f"{len(rows)} plans, ~${cost:.2f} (uncached price)\n")
-    print("| Version | Plans | Target the convolution | Only the elementwise kernel | No prediction |\n|---|---|---|---|---|")
+    print("| Version | Plans | Fuse into the convolution | Target the convolution (any) | Only the elementwise kernel |"
+          " No prediction |\n|---|---|---|---|---|---|")
     for v in VARIANTS:
-        c = [classify(r["plan"]) for r in rows if r["variant"] == v]
-        n = len(c) or 1
-        print(f"| `{v}` | {len(c)} | " + " | ".join(f"{c.count(k)} ({100 * c.count(k) / n:.0f}%)"
-                                                     for k in ("conv", "elementwise", "none")) + " |")
+        x = [r["plan"] for r in rows if r["variant"] == v]
+        if x:
+            c, n = [classify(p) for p in x], len(x)
+            print(f"| `{v}` | {n} | {sum(map(fuses_26, x))} ({100 * sum(map(fuses_26, x)) / n:.0f}%) | "
+                  + " | ".join(f"{c.count(k)} ({100 * c.count(k) / n:.0f}%)" for k in ("conv", "elementwise", "none")) + " |")
 
 
 def summarize_targets(out, rows):
@@ -263,7 +284,9 @@ def summarize_25(out, rows):
           "\n|---|---|---|---|---|---|")
     for v in VARIANTS:
         m = [moves_25(r["plan"]) for r in rows if r["variant"] == v]
-        n = len(m) or 1
+        if not m:
+            continue
+        n = len(m)
         k = sum(bool(x) for x in m)
         print(f"| `{v}` | {len(m)} | {k} ({100 * k / n:.0f}%) | {sum('layout' in x for x in m)} | {sum('fuse' in x for x in m)} "
               f"| {len(m) - k} |")
@@ -285,6 +308,7 @@ if __name__ == "__main__":
     p.add_argument("--tensor", action="append", default=[], help="NAME=BYTES, repeatable (replaces --intermediate)")
     p.add_argument("--summarize")
     p.add_argument("--top", type=int, default=3)
+    p.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
     a = p.parse_args()
     TOP = a.top
     summarize(a.summarize) if a.summarize else run_test(a)

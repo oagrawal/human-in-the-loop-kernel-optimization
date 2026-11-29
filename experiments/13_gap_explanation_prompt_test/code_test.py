@@ -8,6 +8,7 @@ swapped), asks each coder for code, and runs every kernel, plus each base kernel
 
 usage (mew2, from this folder, with envs/autocomp's python and ~/.openai_env sourced):
   python code_test.py gen --coder gpt-6-luna:high --coder gpt-6.2-sol:low [--plans 8] [--samples 2]
+         [--plans-file <prompt test plans.jsonl>] [--out <dir>]     (the same two options for eval and summary)
   python code_test.py eval          (one kernel per GPU, 4 at a time)
   python code_test.py summary
 """
@@ -156,5 +157,8 @@ if __name__ == "__main__":
     p.add_argument("--coder", action="append", default=[], help="MODEL:EFFORT, repeatable")
     p.add_argument("--plans", type=int, default=8)
     p.add_argument("--samples", type=int, default=2)
+    p.add_argument("--plans-file", default=str(PLANS))
+    p.add_argument("--out", default=str(OUT))
     a = p.parse_args()
+    PLANS, OUT = Path(a.plans_file), Path(a.out)
     {"gen": gen, "eval": evaluate, "summary": summary}[a.step](a)

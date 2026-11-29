@@ -16,7 +16,7 @@ We want the opposite:
 
 The core is technical (automating kernel optimization); the design is built for human-in-the-loop use. Injecting expertise is the foundation, not the novelty (AutoComp, KernelSkill, KLineage, KernelPro do this). Keeping traces is also done (KOPE, CAKE, Conjugate Compilation), but for the *agent's* benefit. Our focus is the trace as something a *human* learns from and acts on.
 
-## Where we are (2026-11-29)
+## Where we are (2026-11-29, later)
 
 **Short version.** Search + a strong model + profile feedback gives real speedups under strict anti-cheat checks (L2 #25: up to 7.16x eager with GPT-6.2 Sol; about 3x with the 20x cheaper GPT-6 Luna). LLM explanations of *why* a kernel got faster are often wrong, and we now check them automatically: explanations written from measurements are right much more often at the hardware level (70% vs 42%, experiment 10). Feeding checked explanations back into the search did not make it find faster kernels (experiments 10-12); hardware numbers in the agent's record made it chase counters that did not cost time, and tying each explanation to time reduced that only partly.
 
@@ -79,6 +79,10 @@ Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which t
 - **No harm, no gain in speed:** every arm and seed 3.88-3.97 ms.
 - **Less misdirection, not reliably:** "right but useless" (prediction came true, no faster) 17% on seed 12 (control 18%, raw 60%), but 46% on seed 11 (control 26%, explainable 55%). Wasted steps slightly above control on both seeds.
 - Raw counters misled the most on both seeds.
+
+**13. Done (prompt-level, no search): explaining the current kernel** ([experiments/13](experiments/13_gap_explanation_prompt_test/)). Real late-round prompts in three versions (nothing / the current kernel's Nsight numbers / the same numbers as reasons). Plans that attack the measured bottleneck, Luna: L2 #26 1 / 11 / **31** of 40, L2 #25 16 / 24 / **51** of 96; Sol and Terra read raw numbers about as well on L2 #26; on L3 #43 Luna is at the ceiling and the explanation brings Sol back to fusion (1 -> 10 of 24). Coding test (L2 #25): neither Luna nor Sol wrote a fused convolution faster than the existing kernel in one attempt (4 / 6 of 16 correct). Found and fixed: parallel containers shared one TMPDIR and corrupted each other's compiles (`scripts/kb.sh`).
+
+**14. Built, smoke-tested: the current-kernel explanation in the search** ([experiments/14](experiments/14_current_kernel_explanation/)). L2 #25, Luna: control / raw numbers / explanation / explanation + Sol as coder. Wave 1 pending.
 
 **Separate TACC ablation branches (Ayuj; kept off `main`, readable after `git fetch origin` via `git show origin/<branch>:<path>`):**
 - **`origin/ablations-other-harnesses`** *(cross-harness + published paper comparison on `L1 #40`, `L2 #21`, `L3 #8`, plus `exp05`–`09` re-evals)*: `experiments/11_harness_comparison/{README.md,results/summary.md}` and `docs/ablations_11_12_13_analysis.md`.
