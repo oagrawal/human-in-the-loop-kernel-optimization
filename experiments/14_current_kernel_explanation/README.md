@@ -7,8 +7,8 @@ the minimum). For GPT-6 Luna that doubled how often plans picked the move that a
 compared with the same numbers given raw (L2 #26: 28% -> 78%; L2 #25: 25% -> 53%). This experiment asks whether
 better plans become faster kernels.
 
-**Status (2026-11-29):** built; smoke test passed; wave 1 (one seed, four arms) next, after a planner / coder check
-(experiment 13).
+**Status (2026-11-29):** wave 1 done (one seed, four arms). The explanation changed what the agent tried but did not
+beat the raw numbers; the hand-read plans show why (Results).
 
 ## Design
 
@@ -66,4 +66,37 @@ each call's logged cost at that model's price.
 
 ## Results
 
-(pending)
+Wave 1, seed 14, 2026-11-29 (~4.5 h, $5.02; every best kernel passed the final check). Times: own-process timing check
+(eager 19.4-19.7 ms, `torch.compile` 9.0-9.1 ms). Full table: `results/summary.md`; raw logs in `runs/` (not committed).
+
+| Arm | Best kernel | vs eager / compile | Fusion tried / correct | Tensor Core plans tried / faster | Cost |
+|---|---|---|---|---|---|
+| `control` | 7.89 ms | 2.49x / 1.16x | 2 / 2 | 32 / 0 | $0.54 |
+| `current_raw` | 7.02 ms | 2.76x / 1.28x | 13 / 5 | 37 / 3 | $0.58 |
+| `current_explained` | 7.49 ms | 2.62x / 1.21x | 1 / 0 | 48 / 8 | $0.56 |
+| `current_explained_solcode` | **6.55 ms** | 2.98x / 1.38x | 9 / 3 | 36 / 0 | $3.29 |
+
+(Fusion / Tensor Core counts read during the run, rounds 3-7, `/tmp/chain.py`-style rule: `prompt_test.moves_25`.)
+
+- One seed: gaps under ~10% are noise. `current_explained` vs `current_raw` (7.49 vs 7.02 ms) and vs `control` (7.89 ms)
+  are within that. No fused kernel beat its parent in any arm; the gains came from layout, Tensor Cores and tuning
+  the min / tanh kernel.
+- The explanation changed behavior, the opposite way to the prompt tests: 1 fusion attempt (raw: 13), 48 of 80
+  optimize plans on Tensor Cores.
+- `current_explained_solcode` is the fastest, but there is no raw + Sol-coder arm, so this is mostly Sol coding better.
+
+**Why the explanation pointed the wrong way** (hand-read prompts and plans, rounds 4-8):
+1. It never said the one decisive fact: the min / tanh kernel's 2.15 GB is the convolution's output, which exists
+   only between the two kernels. The generalized wording ("intermediate results ... or data read more than once")
+   dropped L2 #26's explicit sentence.
+2. The biggest kernel, the convolution, got "neither memory nor compute is near peak": no direction, so plans
+   filled in their own (FP16 convolution, 5 of the round-6 plans read).
+3. "Tensor Cores are idle" was printed for the compute-bound min / tanh kernel, where Tensor Cores cannot help;
+   round 7's plans then micro-tuned that kernel (fast tanh, float4 loads).
+4. Bugs: `cudnn::nchwToNhwcKernel` (a layout conversion) was labelled "the cuDNN convolution"; a 0.00 ms kernel got
+   a line.
+5. The beam kept FP32-convolution parents through round 5, so "Tensor Cores are idle" was true and repeated.
+
+Lesson: every failure came from a hand-written rule, not from the measurements. Next design: model-written
+explanations checked against the counters (experiment 10's explainer), added on top of the raw numbers rather than
+replacing them, ranked by measured time.
