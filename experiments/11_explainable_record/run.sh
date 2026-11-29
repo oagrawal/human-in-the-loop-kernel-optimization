@@ -2,11 +2,13 @@
 # Experiment 11: does a checked explanation of earlier steps help the agent find faster kernels?
 # The same search on two problems, three arms each, differing only in AUTOCOMP_RECORD (control | raw | explainable):
 # what each entry of the shared record of tried steps says. Everything else is fixed (see README).
+# Experiment 12 reuses this script unchanged for a fourth arm (attributed) and a second seed.
 # Runs on mew2 (Docker, 4x A100 80GB), one run per GPU (6 runs: 4 at once, then 2). No vLLM.
 # Needs ~/.openai_env (export OPENAI_API_KEY=..., chmod 600; never in the repo).
 # usage: run.sh [<level>:<problem>:<arm> ...]     default: all six runs
 #   ITERS / BEAM / PLANS override the search size (only for a smoke test; the experiment uses 8 / 4 / 4)
 #   BUDGET_USD (default 3) per run: a watcher sums the logged cost of every LLM call and stops that run's search.
+#   SEED (default 11), PREFIX (container names, default autocomp11), OUT: set by experiment 12's run.sh
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 OUT=${OUT:-$HERE/runs}; mkdir -p "$OUT"
@@ -18,7 +20,7 @@ export AUTOCOMP_MODELS=openai::gpt-6-luna AUTOCOMP_REASONING_EFFORT=high AUTOCOM
 export AUTOCOMP_MAX_TOKENS=60000 AUTOCOMP_LLM_TIMEOUT=1800
 export AUTOCOMP_PRICE_IN=0.10 AUTOCOMP_PRICE_CACHED=0.01 AUTOCOMP_PRICE_OUT=0.50   # gpt-6-luna, USD per 1M tokens
 export AUTOCOMP_ITERS=${ITERS:-8} AUTOCOMP_TRANSLATE_ITERS=2 AUTOCOMP_TRANSLATE_SCORE=0
-export AUTOCOMP_BEAM=${BEAM:-4} AUTOCOMP_PLANS=${PLANS:-4} AUTOCOMP_SEED=11
+export AUTOCOMP_BEAM=${BEAM:-4} AUTOCOMP_PLANS=${PLANS:-4} AUTOCOMP_SEED=${SEED:-11}
 export AUTOCOMP_KB_PROMPT=1 KB_GPU_ARCH=Ampere
 export KERNELBENCH_REL_ERR=1e-3 KB_TIMING_METHOD=cuda_event_sync KB_MEASURE_REFERENCE=0
 export AUTOCOMP_MENU_V2=1 AUTOCOMP_MENU_V3=1 AUTOCOMP_SKIP_EMPTY_PLANS=1
@@ -39,7 +41,7 @@ export KB_PYTHON=$REPO/envs/kb/bin/python KB_EVAL_TIMEOUT=600 WANDB_MODE=disable
 
 run_one() {  # <level> <problem> <arm> <gpu>: search, final check, timing check, trace
   local LEVEL=$1 PROBLEM=$2 ARM=$3 GPU=$4
-  local R=$OUT/$ARM/L${LEVEL}_$PROBLEM NAME=autocomp11_L${LEVEL}_${PROBLEM}_$ARM
+  local R=$OUT/$ARM/L${LEVEL}_$PROBLEM NAME=${PREFIX:-autocomp11}_L${LEVEL}_${PROBLEM}_$ARM
   [ -e "$R/autocomp_output" ] && { echo "$R already has a run; move it away"; return 1; }
   mkdir -p "$R"; echo "$GPU" > "$R/gpu"
   # ---- the independent variable
@@ -82,7 +84,7 @@ for g in 0 1 2 3; do
   ( for i in "${!RUNS[@]}"; do
       [ $((i % 4)) -eq $g ] || continue
       IFS=: read -r L P A <<< "${RUNS[$i]}"
-      case $A in control|raw|explainable) ;; *) echo "unknown arm $A"; exit 1 ;; esac
+      case $A in control|raw|explainable|attributed) ;; *) echo "unknown arm $A"; exit 1 ;; esac
       run_one "$L" "$P" "$A" "$g"
     done ) &
 done

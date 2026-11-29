@@ -348,7 +348,11 @@ NOTES_HEADER = ("Notes from earlier steps on this kernel and its ancestors. Each
 #   raw          the whole program's Nsight Compute counters, parent -> child, uninterpreted
 #   explainable  the same counters as a checked explanation: each predicted claim with its verdict and evidence,
 #                and the counters that moved past the checker's thresholds
-RECORD_ARMS = ("control", "raw", "explainable")
+#   attributed   (experiment 12) a checked explanation built around time: where the GPU time changed (per kernel),
+#                what limits the slowest kernel now (DRAM / SM throughput as % of peak), and each predicted claim with
+#                its verdict, evidence and the time of the kernel it names. No "moved" list: in experiment 11 it made
+#                the counter that changed most (bank conflicts, ~2% of the time) look like the problem.
+RECORD_ARMS = ("control", "raw", "explainable", "attributed")
 RECORD_MAX = 20  # entries per prompt: the steps that led to this kernel, steps tried from it, then the most recent
 COUNTERS = [v[0] for v in HARDWARE.values() if v[0]]
 FAILED = "failed (build error, wrong output or rejected)"
@@ -362,7 +366,15 @@ RECORD_HEADER = {
                    "(parent step) | what the plan said it would change | what it predicted | latency before -> after | "
                    "each predicted claim checked against measurements (✓ verified, ✗ refuted, ? unverifiable) | the "
                    "hardware counters that changed past fixed thresholds (what actually moved).",
+    "attributed": "Record of steps tried so far in this search (all branches, failures included). Each entry: step "
+                  "(parent step) | what the plan said it would change | what it predicted | latency before -> after | "
+                  "where the GPU time changed (per kernel, before -> after) | what limits the slowest kernel now "
+                  "(Nsight Compute DRAM / SM throughput, % of peak) | each predicted claim checked against measurements "
+                  "(✓ verified, ✗ refuted, ? unverifiable), with the time of the kernel it names.",
 }
+TIME_MIN = 0.05   # ms: smaller per-kernel time changes are not listed
+BOUND_PCT = 60.0  # a kernel at >= 60% of peak DRAM or SM throughput is limited by that resource
+SAME_TIME = 0.02  # a kernel within 2% of its old time is "no faster"
 
 
 def moved(parent, child) -> list:
@@ -378,6 +390,48 @@ def moved(parent, child) -> list:
     if nb and na and nb != na:
         out.append(f"kernels per call {nb} -> {na}")
     return out
+
+
+def _short(name, n=40):
+    name = re.sub(r"^void\s+|\(.*$", "", name or "")
+    return name if len(name) <= n else name[:n - 3] + "..."
+
+
+def time_changes(parent, child, top=3) -> list:
+    """The kernels whose GPU time changed most (torch.profiler, ms per call), e.g. 'fused_add_hswish 2.63 -> 2.35 ms'."""
+    def by_name(m):  # grouped by short name: a kernel whose signature changed is the same kernel
+        out = {}
+        for k, ms in (m.get("kernels") or {}).items():
+            out[_short(k)] = out.get(_short(k), 0.0) + ms
+        return out
+    pk, ck = by_name(parent), by_name(child)
+    rows = [(k, pk.get(k), ck.get(k)) for k in set(pk) | set(ck)]
+    rows = sorted((r for r in rows if abs((r[2] or 0) - (r[1] or 0)) >= TIME_MIN), key=lambda r: -abs((r[2] or 0) - (r[1] or 0)))
+    return [f"{k} {'new' if b is None else _fmt(b)} -> {'gone' if a is None else _fmt(a)} ms" for k, b, a in rows[:top]]
+
+
+def limit(meas):
+    """What limits the slowest kernel (by Nsight Compute time): memory, compute, or neither near peak."""
+    rows = [r for r in _ncu_rows(meas) if r.get("dram_pct") is not None and r.get("sm_pct") is not None]
+    if not rows:
+        return None
+    k = max(rows, key=lambda r: r.get("ms") or 0)
+    d, s = k["dram_pct"], k["sm_pct"]
+    kind = ("memory-bound" if d >= s else "compute-bound") if max(d, s) >= BOUND_PCT else "neither memory nor compute near peak"
+    return f"{_short(k['name'])} {_fmt(k.get('ms'))} ms, DRAM {d:.0f}% / SM {s:.0f}% of peak: {kind}"
+
+
+def _time_effect(c, parent, child):
+    """For a hardware claim: the named kernel's (or the whole program's) time, and whether it got faster."""
+    name = c.get("kernel") or ""
+    b, a = (_kernel_ms(parent, name), _kernel_ms(child, name)) if name else (None, None)
+    what = "kernel"
+    if b is None or a is None:
+        b, a, what = parent.get("total_ms"), child.get("total_ms"), "total"
+    if b is None or a is None:
+        return ""
+    verdict = "faster" if a < b * (1 - SAME_TIME) else "slower" if a > b * (1 + SAME_TIME) else "no faster"
+    return f"; {what} {_fmt(b)} -> {_fmt(a)} ms: {verdict}"
 
 
 def record_entry(arm, step, parent_step, parent_ms, child_ms, pred_obj, prediction=None, parent=None, child=None):
@@ -401,6 +455,14 @@ def record_entry(arm, step, parent_step, parent_ms, child_ms, pred_obj, predicti
             parts.append("checked: " + "; ".join(f"{_MARK[c['verdict']]} {_claim_text(c)} ({c['evidence']})"
                                                  for c in prediction))
         parts.append("moved: " + (", ".join(moved(parent or {}, child or {})) or "nothing past the thresholds"))
+    elif arm == "attributed":
+        parent, child = (parent or {}) | {"total_ms": parent_ms}, (child or {}) | {"total_ms": child_ms}
+        parts.append("time: " + (", ".join(time_changes(parent, child)) or f"no kernel changed by {TIME_MIN} ms or more"))
+        parts.append("limit now: " + (limit(child) or "no counters"))
+        if prediction:
+            parts.append("checked: " + "; ".join(
+                f"{_MARK[c['verdict']]} {_claim_text(c)} ({c['evidence']}"
+                f"{_time_effect(c, parent, child) if c['level'] == 'hardware' else ''})" for c in prediction))
     return " | ".join(parts)
 
 

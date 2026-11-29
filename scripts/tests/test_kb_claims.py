@@ -137,3 +137,24 @@ def test_record_text_puts_lineage_first_and_caps():
     assert len(lines) == kc.RECORD_MAX and "- e2" in lines and "- e3" in lines and "- child-of-here" in lines
     assert text.startswith("You are improving kernel 3.0, reached by steps 0 -> 2.0 -> 3.0.")
     assert lines.index("- e2") < lines.index("- e3")   # search order kept
+
+
+# ---------------------------------------------------------------- experiment 12: the time-attributed record
+
+
+def test_attributed_entry_ties_claims_to_time_and_has_no_moved_list():
+    e = entries()["attributed"]
+    common = "5.3 (from 4.1) | tried: fused ['elementwise_kernel', 'fused_min_tanh'] | predicted: dram_bytes_down; total_ms [19.1, 3.0] | 19.1 -> 2.76 ms"
+    assert e.startswith(common + " | time: implicit_convolve_sgemm<float, float,... 13.9 -> gone ms")
+    assert "limit now: <unnamed>::screen_and_refine<0> 2.6 ms, DRAM 10% / SM 45% of peak: neither" in e
+    assert "dram_bytes (whole program) 8.300e+09 -> 6.001e+08; total 19.1 -> 2.76 ms: faster)" in e
+    assert "moved:" not in e
+
+
+def test_attributed_says_no_faster_and_names_the_bound():
+    child = PARENT | {"ncu": [row(CONV, 13.9, dram_pct=85, sm_pct=40, bank_conflicts=0)] + PARENT["ncu"][1:]}
+    parent = PARENT | {"ncu": [row(CONV, 13.9, dram_pct=85, sm_pct=40, bank_conflicts=1e7)] + PARENT["ncu"][1:]}
+    pred = {"hardware": [{"mechanism": "bank_conflicts_down", "kernel": "implicit_convolve_sgemm"}]}
+    e = kc.record_entry("attributed", "6.1", "5.3", 19.1, 19.1, pred, kc.check_all(pred, parent, child), parent, child)
+    assert "time: no kernel changed" in e and "DRAM 85% / SM 40% of peak: memory-bound" in e
+    assert "✓ bank_conflicts_down" in e and "kernel 13.9 -> 13.9 ms: no faster" in e

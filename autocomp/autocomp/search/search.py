@@ -305,7 +305,7 @@ CLAIMS_LOG = os.environ.get("AUTOCOMP_CLAIMS_LOG")
 # what was tried, the prediction and the latency; "raw" adds the counters before -> after, "explainable" the same
 # counters as checked claims + what moved). Replaces experiment 10's lineage notes in the prompt.
 RECORD = os.environ.get("AUTOCOMP_RECORD")
-assert RECORD in (None, "control", "raw", "explainable"), f"AUTOCOMP_RECORD={RECORD!r}"
+assert RECORD in (None, "control", "raw", "explainable", "attributed"), f"AUTOCOMP_RECORD={RECORD!r}"  # attributed: exp 12
 
 
 class SearchStrategy:
