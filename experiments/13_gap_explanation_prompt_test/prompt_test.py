@@ -29,7 +29,7 @@ sys.path.insert(0, str(REPO / "autocomp/autocomp/backend/kernelbench"))
 import kb_claims as kc  # noqa: E402
 
 VARIANTS = ("control", "raw", "explained")
-CONV = re.compile(r"xmma|cudnn|dgrad|implicit_gemm|conv", re.I)
+CONV = kc._CONV
 MARK = "\nYou are improving kernel "
 
 
@@ -37,78 +37,16 @@ def load(path):
     return [json.loads(l) for l in open(path) if l.strip()]
 
 
-def label(name):
-    """A reader-friendly name: what a library kernel does, else the kernel's own name."""
-    short = kc._short(name)
-    if re.search(r"convertTensor", name):
-        return "a cuDNN layout conversion (convertTensor)"
-    if re.search(r"direct_copy", name):
-        return "a PyTorch copy (direct_copy, e.g. a layout change)"
-    if CONV.search(name):
-        return f"the cuDNN convolution ({short})"
-    if re.search(r"gemm|sgemm", name, re.I):
-        return f"a library matrix multiply ({short})"
-    if re.search(r"softmax_warp|at::native.*softmax", name):
-        return "PyTorch's softmax kernel"
-    if re.search(r"\bat::.*elementwise_kernel", name):
-        return "a PyTorch elementwise kernel"
-    return short
-
-
-def gb(x):
-    return f"{x / 1e9:.2f} GB"
-
-
-TOP = 3  # kernels shown in both blocks (--top)
-
-
-def kernels(meas, top=None):
-    top = top or TOP
-    return sorted(kc._ncu_rows(meas), key=lambda r: -(r.get("ms") or 0))[:top]
+TOP = 3  # kernels shown in both blocks (--top); the search uses kb_claims.CURRENT_TOP
+label = kc._label
 
 
 def raw_block(meas, min_bytes, tensors):
-    total = sum(r.get("dram_bytes") or 0 for r in kc._ncu_rows(meas))
-    L = ["Nsight Compute counters of this program (one forward call):"]
-    L += [f"- {kc._short(r['name'])}: {r['ms']:.2f} ms, DRAM {r['dram_pct']:.0f}% of peak, SM {r['sm_pct']:.0f}% of peak, "
-          f"Tensor Cores {r['tensor_pct']:.0f}% of peak, DRAM traffic {gb(r['dram_bytes'])}" for r in kernels(meas)]
-    L.append(f"- whole program: DRAM traffic {gb(total)}")
-    L.append("Tensor sizes: " + ", ".join(f"{n} is {gb(b)}" for n, b in tensors) + f"; minimum DRAM traffic {gb(min_bytes)}.")
-    return "\n".join(L)
-
-
-def _times(x, unit):
-    """'2x' if x is within 15% of a whole multiple (1-4) of unit, else None."""
-    n = round(x / unit) if unit else 0
-    return f"{n}x" if 1 <= n <= 4 and abs(x - n * unit) <= 0.15 * n * unit else None
+    return kc.current_raw(meas, min_bytes, tensors, TOP)
 
 
 def explained_block(meas, min_bytes, tensors, t_sol, total_ms):
-    """Why the current program is slow, from the same numbers raw_block shows: what limits each of its 3 slowest
-    kernels, and where the DRAM traffic above the minimum goes. Every sentence is a threshold rule on a counter."""
-    total = sum(r.get("dram_bytes") or 0 for r in kc._ncu_rows(meas))
-    L = [f"Why this program takes {total_ms / t_sol:.1f}x the speed-of-light time (checked against Nsight Compute):"]
-    for r in kernels(meas):
-        d, s, t = r["dram_pct"], r["sm_pct"], r["tensor_pct"]
-        if max(d, s) >= kc.BOUND_PCT and d >= s:
-            why = f"memory-bound (DRAM at {d:.0f}% of peak), so it can only get faster by moving fewer bytes"
-            hits = [(n, name) for name, b in tensors if (n := _times(r["dram_bytes"], b))]
-            hit = min(hits, key=lambda h: int(h[0][:-1])) if hits else None  # the closest match: fewest multiples
-            if hit:
-                why += f"; it moves {gb(r['dram_bytes'])}, {hit[0]} the size of {hit[1]}"
-        elif max(d, s) >= kc.BOUND_PCT:
-            why = f"compute-bound (SM at {s:.0f}% of peak), so it can only get faster by doing less or cheaper math"
-            why += (f"; Tensor Cores are idle ({t:.0f}%): the math runs on the plain FP32 units" if t < 5 else
-                    f"; it already uses Tensor Cores ({t:.0f}% of peak)")
-        else:
-            why = f"neither memory ({d:.0f}%) nor compute ({s:.0f}%) is near peak"
-            if t < 5 and s > d:
-                why += f"; Tensor Cores are idle ({t:.0f}%)"
-        L.append(f"- {label(r['name'])} takes {r['ms']:.2f} ms: {why}.")
-    L.append(f"- The program moves {gb(total)} through DRAM; the minimum is {gb(min_bytes)} (inputs, weights and the "
-             f"output, each once). The extra {gb(total - min_bytes)} is intermediate results written by one kernel "
-             f"and read back by another, or data read more than once.")
-    return "\n".join(L)
+    return kc.current_explained(meas, min_bytes, tensors, t_sol, total_ms, TOP)
 
 
 def bases(runs, n):
@@ -141,7 +79,8 @@ def strip_legacy(text):
 
 def _bases(run, n):
     meas = {r["step"]: r["child_meas"] | {"total_ms": r["child_ms"]} for r in load(run / "claims.jsonl") if r.get("correct")}
-    if not any(MARK.strip() in json.dumps(g.get("prompt")) for g in load(run / "generations.jsonl")[-5:]):
+    if not any(g.get("phase") == "plan_generation" and MARK.strip() in json.dumps(g.get("prompt"))
+               for g in load(run / "generations.jsonl")):  # experiment 10's prompts have no record
         return _bases_legacy(run, n, meas)
     out, seen = [], set()
     for g in reversed(load(run / "generations.jsonl")):

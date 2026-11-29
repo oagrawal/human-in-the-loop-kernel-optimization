@@ -158,3 +158,26 @@ def test_attributed_says_no_faster_and_names_the_bound():
     e = kc.record_entry("attributed", "6.1", "5.3", 19.1, 19.1, pred, kc.check_all(pred, parent, child), parent, child)
     assert "time: no kernel changed" in e and "DRAM 85% / SM 40% of peak: memory-bound" in e
     assert "✓ bank_conflicts_down" in e and "kernel 13.9 -> 13.9 ms: no faster" in e
+
+
+# ---------------------------------------------------------------- experiments 13-14: the current-kernel block
+TENSORS = [["the conv2d output", 2.1e9], ["the input x", 0.54e9]]
+SOL = {"bytes": 0.57e9, "t_sol_ms": 0.56}
+CUR = {"kernels": {CONV: 3.35, POST: 1.46},
+       "ncu": [row(CONV, 3.35, dram_pct=41, sm_pct=59, tensor_pct=59, dram_bytes=2.6e9),
+               row(POST, 1.46, dram_pct=88, sm_pct=31, tensor_pct=0, dram_bytes=2.15e9),
+               row(ADD, 0.85, dram_pct=64, sm_pct=37, tensor_pct=3, dram_bytes=1.06e9)]}
+
+
+def test_current_raw_and_explained_show_the_same_kernels():
+    raw, expl = kc.current_text("raw", CUR, SOL, TENSORS, 6.5), kc.current_text("explained", CUR, SOL, TENSORS, 6.5)
+    assert "1.46 ms, DRAM 88% of peak, SM 31% of peak, Tensor Cores 0% of peak, DRAM traffic 2.15 GB" in raw
+    assert "the conv2d output is 2.10 GB" in raw and "bound" not in raw and "Why" not in raw
+    assert "memory-bound (DRAM at 88% of peak)" in expl and "1x the size of the conv2d output" in expl
+    assert "2x the size of the input x" in expl  # 1.06 GB: the closest match (fewest multiples)
+    assert "takes 11.6x the speed-of-light time" in expl and "the minimum is 0.57 GB" in expl
+
+
+def test_current_text_needs_counters_and_facts():
+    assert kc.current_text("explained", {"kernels": {}}, SOL, TENSORS, 6.5) == ""
+    assert kc.current_text("raw", CUR, None, TENSORS, 6.5) == ""

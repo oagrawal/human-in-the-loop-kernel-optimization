@@ -478,3 +478,90 @@ def record_text(arm, record, path) -> str:
     chosen = sorted(sorted(range(len(record)), key=lambda i: (rank[i], -i))[:RECORD_MAX])
     return (f"You are improving kernel {here}, reached by steps {' -> '.join(path)}.\n" + RECORD_HEADER[arm] + "\n"
             + "".join(f"- {record[i]['text']}\n" for i in chosen))
+
+# ---------------------------------------------------------------- the current kernel (experiments 13-14)
+# AUTOCOMP_CURRENT=raw|explained adds one block about the kernel being improved to its plan prompt, from its own
+# Nsight Compute measurement: raw lists the numbers (per-kernel time, DRAM / SM / Tensor Core % of peak, DRAM bytes,
+# total bytes, tensor sizes); explained turns the same numbers into reasons (what limits each kernel, which tensor
+# its traffic matches, how much traffic is above the minimum). Every sentence is a threshold rule on a counter.
+CURRENT_ARMS = ("raw", "explained")
+CURRENT_TOP = 4          # kernels shown, slowest first
+TIMES_TOL = 0.15         # "2x the size of X": within 15% of a whole multiple (1-4)
+_CONV = re.compile(r"xmma|cudnn|dgrad|implicit_gemm|conv", re.I)
+
+
+def _label(name):
+    """A reader-friendly name: what a library kernel does, else the kernel's own (short) name."""
+    short = _short(name)
+    if re.search(r"convertTensor", name):
+        return "a cuDNN layout conversion (convertTensor)"
+    if re.search(r"direct_copy", name):
+        return "a PyTorch copy (direct_copy, e.g. a layout change)"
+    if _CONV.search(name):
+        return f"the cuDNN convolution ({short})"
+    if re.search(r"gemm|sgemm", name, re.I):
+        return f"a library matrix multiply ({short})"
+    if re.search(r"softmax_warp|at::native.*softmax", name):
+        return "PyTorch's softmax kernel"
+    if re.search(r"\bat::.*elementwise_kernel", name):
+        return "a PyTorch elementwise kernel"
+    return short
+
+
+def _gb(x):
+    return f"{x / 1e9:.2f} GB"
+
+
+def _slowest(meas, top):
+    return sorted(_ncu_rows(meas), key=lambda r: -(r.get("ms") or 0))[:top]
+
+
+def _times(x, unit):
+    """'2x' if x is within TIMES_TOL of a whole multiple (1-4) of unit, else None."""
+    n = round(x / unit) if unit else 0
+    return f"{n}x" if 1 <= n <= 4 and abs(x - n * unit) <= TIMES_TOL * n * unit else None
+
+
+def current_raw(meas, min_bytes, tensors, top=CURRENT_TOP):
+    total = sum(r.get("dram_bytes") or 0 for r in _ncu_rows(meas))
+    L = ["Nsight Compute counters of this program (one forward call):"]
+    L += [f"- {_short(r['name'])}: {r['ms']:.2f} ms, DRAM {r['dram_pct']:.0f}% of peak, SM {r['sm_pct']:.0f}% of peak, "
+          f"Tensor Cores {r['tensor_pct']:.0f}% of peak, DRAM traffic {_gb(r['dram_bytes'])}" for r in _slowest(meas, top)]
+    L.append(f"- whole program: DRAM traffic {_gb(total)}")
+    L.append("Tensor sizes: " + ", ".join(f"{n} is {_gb(b)}" for n, b in tensors) + f"; minimum DRAM traffic {_gb(min_bytes)}.")
+    return "\n".join(L)
+
+
+def current_explained(meas, min_bytes, tensors, t_sol, total_ms, top=CURRENT_TOP):
+    total = sum(r.get("dram_bytes") or 0 for r in _ncu_rows(meas))
+    L = [f"Why this program takes {total_ms / t_sol:.1f}x the speed-of-light time (checked against Nsight Compute):"]
+    for r in _slowest(meas, top):
+        d, s, t = r["dram_pct"], r["sm_pct"], r["tensor_pct"]
+        if max(d, s) >= BOUND_PCT and d >= s:
+            why = f"memory-bound (DRAM at {d:.0f}% of peak), so it can only get faster by moving fewer bytes"
+            hits = [(n, name) for name, b in tensors if (n := _times(r["dram_bytes"], b))]
+            if hits:
+                n, name = min(hits, key=lambda h: int(h[0][:-1]))  # the closest match: fewest multiples
+                why += f"; it moves {_gb(r['dram_bytes'])}, {n} the size of {name}"
+        elif max(d, s) >= BOUND_PCT:
+            why = f"compute-bound (SM at {s:.0f}% of peak), so it can only get faster by doing less or cheaper math"
+            why += (f"; Tensor Cores are idle ({t:.0f}%): the math runs on the plain FP32 units" if t < 5 else
+                    f"; it already uses Tensor Cores ({t:.0f}% of peak)")
+        else:
+            why = f"neither memory ({d:.0f}%) nor compute ({s:.0f}%) is near peak"
+            if t < 5 and s > d:
+                why += f"; Tensor Cores are idle ({t:.0f}%)"
+        L.append(f"- {_label(r['name'])} takes {r['ms']:.2f} ms: {why}.")
+    L.append(f"- The program moves {_gb(total)} through DRAM; the minimum is {_gb(min_bytes)} (inputs, weights and the "
+             f"output, each once). The extra {_gb(total - min_bytes)} is intermediate results written by one kernel "
+             f"and read back by another, or data read more than once.")
+    return "\n".join(L)
+
+
+def current_text(arm, meas, sol_entry, tensors, total_ms):
+    """The block for AUTOCOMP_CURRENT=arm, or "" without counters or speed-of-light facts."""
+    if not meas or not _ncu_rows(meas) or not sol_entry:
+        return ""
+    if arm == "raw":
+        return current_raw(meas, sol_entry["bytes"], tensors)
+    return current_explained(meas, sol_entry["bytes"], tensors, sol_entry["t_sol_ms"], total_ms)

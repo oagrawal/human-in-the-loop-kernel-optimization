@@ -2,14 +2,15 @@
 # Experiment 11: does a checked explanation of earlier steps help the agent find faster kernels?
 # The same search on two problems, three arms each, differing only in AUTOCOMP_RECORD (control | raw | explainable):
 # what each entry of the shared record of tried steps says. Everything else is fixed (see README).
-# Experiment 12 reuses this script unchanged for a fourth arm (attributed) and a second seed.
+# Experiment 12 reuses this script for a fourth arm (attributed) and a second seed; experiment 14 for its arms
+# current_raw | current_explained | current_explained_history (AUTOCOMP_CURRENT, plus AUTOCOMP_RECORD; see run_one).
 # Runs on mew2 (Docker, 4x A100 80GB), one run per GPU (6 runs: 4 at once, then 2). No vLLM.
 # Needs ~/.openai_env (export OPENAI_API_KEY=..., chmod 600; never in the repo).
 # usage: run.sh [<level>:<problem>:<arm>[:<seed>] ...]     default: all six runs (seed 11)
 #   a run with its own seed goes to runs/<arm>/L<level>_<problem>_seed<seed>/ (experiment 12)
 #   ITERS / BEAM / PLANS override the search size (only for a smoke test; the experiment uses 8 / 4 / 4)
 #   BUDGET_USD (default 3) per run: a watcher sums the logged cost of every LLM call and stops that run's search.
-#   PREFIX (container names, default autocomp11), OUT: set by experiment 12's run.sh
+#   PREFIX (container names, default autocomp11), OUT, SOL_FILE, AUTOCOMP_TENSORS: set by experiments 12 and 14
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 OUT=${OUT:-$HERE/runs}; mkdir -p "$OUT"
@@ -31,7 +32,7 @@ export AUTOCOMP_CLAIMS=1 AUTOCOMP_PLAN_PREDICTION=0 AUTOCOMP_EXPLAINER=none
 # sees hardware counters only where the record puts them (raw / explainable arms)
 export AUTOCOMP_PROMPT_NCU=0
 # Speed-of-light file for this machine's GPU type and these problems, measured once on an idle GPU (AGENTS.md)
-SOL=$HERE/results/sol_mew2.json
+SOL=${SOL_FILE:-$HERE/results/sol_mew2.json}
 if [ ! -s "$SOL" ]; then
   mkdir -p "$HERE/results"
   "$REPO/scripts/kb.sh" 0 "$REPO/envs/kb/bin/python" "$REPO/scripts/sol_bound.py" --out "$SOL" \
@@ -45,8 +46,14 @@ run_one() {  # <level> <problem> <arm> <gpu> [<seed>]: search, final check, timi
   local R=$OUT/$ARM/L${LEVEL}_$PROBLEM${SEED:+_seed$SEED} NAME=${PREFIX:-autocomp11}_L${LEVEL}_${PROBLEM}_$ARM${SEED:+_$SEED}
   [ -e "$R/autocomp_output" ] && { echo "$R already has a run; move it away"; return 1; }
   mkdir -p "$R"; echo "$GPU" > "$R/gpu"
-  # ---- the independent variable
-  AUTOCOMP_SEED=${SEED:-11} AUTOCOMP_RECORD=$ARM AUTOCOMP_CLAIMS_LOG=$R/claims.jsonl AUTOCOMP_EVAL_LOG=$R/eval_log.jsonl \
+  # ---- the independent variable: what the record's entries say (AUTOCOMP_RECORD) and the current-kernel block
+  local REC=$ARM CUR=
+  case $ARM in
+    current_raw) REC=control CUR=raw ;;
+    current_explained) REC=control CUR=explained ;;
+    current_explained_history) REC=attributed CUR=explained ;;
+  esac
+  AUTOCOMP_SEED=${SEED:-11} AUTOCOMP_RECORD=$REC AUTOCOMP_CURRENT=$CUR AUTOCOMP_CLAIMS_LOG=$R/claims.jsonl AUTOCOMP_EVAL_LOG=$R/eval_log.jsonl \
   KB_BUILD_DIR=$R/build AUTOCOMP_OUTPUT_DIR=$R/autocomp_output AUTOCOMP_EVAL_DIR=$R/eval_outputs \
   AUTOCOMP_RUN_TAG=$ARM AUTOCOMP_GEN_LOG=$R/generations.jsonl KB_NAME=$NAME \
     "$REPO/scripts/kb.sh" "$GPU" bash -c "cd ../autocomp && ../envs/autocomp/bin/python -m autocomp.search.run_search $LEVEL $PROBLEM" \
@@ -85,7 +92,8 @@ for g in 0 1 2 3; do
   ( for i in "${!RUNS[@]}"; do
       [ $((i % 4)) -eq $g ] || continue
       IFS=: read -r L P A S <<< "${RUNS[$i]}"
-      case $A in control|raw|explainable|attributed) ;; *) echo "unknown arm $A"; exit 1 ;; esac
+      case $A in control|raw|explainable|attributed|current_raw|current_explained|current_explained_history) ;;
+        *) echo "unknown arm $A"; exit 1 ;; esac
       run_one "$L" "$P" "$A" "$g" "$S"
     done ) &
 done

@@ -626,6 +626,8 @@ class SearchStrategy:
         parents = list({id(c.parent): c.parent for c in ok}.values())
         measured = self.eval_backend.measure(self.prob, [c.code for c in parents + ok])
         meas = {id(c): m | {"total_ms": c.score, "code": c.code} for c, m in zip(parents + ok, measured)}
+        for c in parents + ok:  # LOCAL PATCH (experiment 14): kept for the kernel's own plan prompt (AUTOCOMP_CURRENT)
+            c.meas = meas[id(c)]
         explanation = {}
         if EXPLAINER in ("diff", "grounded") and ok:
             prompts = [kb_claims.explainer_prompt(EXPLAINER, meas[id(c.parent)], meas[id(c)]) for c in ok]

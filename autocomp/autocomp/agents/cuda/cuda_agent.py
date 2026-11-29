@@ -6,7 +6,7 @@ from autocomp.search.prob import Prob
 from autocomp.search.code_repo import CodeCandidate
 from autocomp.agents.llm_agent import LLMAgent
 from autocomp.agents.cuda.prompts import tensor_examples
-import os, pathlib  # LOCAL PATCH
+import json, os, pathlib  # LOCAL PATCH
 # LOCAL PATCH: AUTOCOMP_KB_PROMPT=1 adapts prompts to KernelBench's rules (code prompt starts with KernelBench's
 # one-shot preamble, copied verbatim from its prompt; no Triton menu item).
 KB_PROMPT = os.environ.get("AUTOCOMP_KB_PROMPT") == "1"
@@ -38,6 +38,12 @@ NOTES_LINEAGE, NOTES_TRIED = 4, 6  # notes per plan prompt: steps that led to th
 # LOCAL PATCH (experiment 11): AUTOCOMP_RECORD=control|raw|explainable shows the search's shared record of every step
 # tried (search.py RECORD, kb_claims.record_text) instead of the lineage notes.
 RECORD = os.environ.get("AUTOCOMP_RECORD")
+# LOCAL PATCH (experiment 14): AUTOCOMP_CURRENT=raw|explained adds one block about the kernel being improved, from its
+# own measurement (kb_claims.current_text): its Nsight Compute numbers (raw) or the same numbers as reasons (explained).
+# AUTOCOMP_TENSORS=<tensors.json> (scripts/tensor_sizes.py) gives the problem's tensor sizes it refers to.
+CURRENT = os.environ.get("AUTOCOMP_CURRENT") or None  # run.sh passes "" for the arms without the block
+assert CURRENT in (None, *kb_claims.CURRENT_ARMS), f"AUTOCOMP_CURRENT={CURRENT!r}"
+TENSORS = json.load(open(os.environ["AUTOCOMP_TENSORS"])) if os.environ.get("AUTOCOMP_TENSORS") else {}
 
 
 def _path(cand) -> list:
@@ -236,6 +242,11 @@ class CudaLLMAgent(LLMAgent):
         # Initialize the prompt with the parents info
         # prompt_text = tensor_examples.PROMPT()
         prompt_text = parents_prompt
+        if CURRENT and candidate.meas:  # LOCAL PATCH: see CURRENT
+            key = hw_facts.problem_key(prob)
+            block = kb_claims.current_text(CURRENT, candidate.meas, (HW_SOL or {}).get("problems", {}).get(key),
+                                           TENSORS.get(key, []), candidate.score)
+            prompt_text += "\n" + block + "\n" if block else ""
         if RECORD and candidate.record:  # LOCAL PATCH (experiment 11): the shared record replaces the lineage notes
             prompt_text += "\n" + kb_claims.record_text(RECORD, candidate.record, _path(candidate))
         elif CLAIMS and _notes(candidate):  # LOCAL PATCH: see CLAIMS

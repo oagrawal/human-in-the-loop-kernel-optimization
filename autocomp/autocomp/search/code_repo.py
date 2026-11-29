@@ -59,6 +59,9 @@ class CodeCandidate:
         # shared record of every step tried (one list for all candidates; search.py _check_steps)
         self.step_id = "0"
         self.record = None
+        # LOCAL PATCH (experiment 14, AUTOCOMP_CURRENT): this kernel's own measurement (profile + Nsight Compute
+        # counters; search.py _check_steps), for the current-kernel block of its plan prompt
+        self.meas = None
 
     def __repr__(self):
         repr_str = f"CodeCandidate(parent={repr(self.parent)},\nplan="
