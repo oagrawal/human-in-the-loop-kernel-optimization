@@ -9,12 +9,26 @@ cost about 0.07 ms of its 2.7 ms. The explanation said what changed most, not wh
 **Question.** If each checked explanation says where the time went and what limits the kernel, does the agent stop
 chasing counters that don't matter, and search at least as well as `control`?
 
-**Status (2026-11-28):** built; tests pass; new entries checked offline against experiment 11's logged steps; run pending.
+**Status (2026-11-28):** built; tests pass; new entries checked offline against experiment 11's logged steps; run started overnight.
 
 ## Design
 
-L2 #26 (ConvTranspose3d + Add + HardSwish, fp32; eager 9.6 ms, `torch.compile` 5.1 ms). Four arms, one run each,
-started together on mew2's 4 GPUs (one GPU per run), seed 12. `run.sh` calls experiment 11's `run.sh` unchanged.
+L2 #26 (ConvTranspose3d + Add + HardSwish, fp32; eager 9.6 ms, `torch.compile` 5.1 ms). `run.sh` calls experiment
+11's `run.sh` (same settings), four runs started together on mew2's 4 GPUs, one GPU each:
+
+| Run | Pairs with |
+|---|---|
+| `attributed`, seed 11 | experiment 11's seed-11 `control` / `raw` / `explainable` |
+| `attributed`, seed 12 | `control` and `raw`, seed 12 (tonight) |
+| `control`, seed 12 | experiment 11's `control` (seed 11): the run-to-run spread |
+| `raw`, seed 12 | experiment 11's `raw` (seed 11) |
+
+`explainable` is not rerun: experiment 11 already showed its misdirection. Result: two runs each of `control`, `raw`
+and `attributed`, one of `explainable`.
+
+**Doesn't hurt (decided before the run):** `attributed`'s best kernel, on each seed, is no slower than `control`'s
+on that seed by more than the gap between `control`'s two seeds (or 3%, whichever is larger), and its wasted steps
+are no higher than `control`'s on both seeds.
 
 **Independent variable:** `AUTOCOMP_RECORD`, what each entry of the shared record of tried steps says.
 
@@ -39,12 +53,12 @@ and a later bank-conflict step: `✓ bank_conflicts_down in fused_nhwc_to_nchw_a
 2.759e+07 -> 2.650e+05; kernel 2.03 -> 2.21 ms: slower)`.
 
 **Held constant (every arm):** the problem; the model (GPT-6 Luna, high reasoning effort); the search (2 translate +
-6 optimize rounds, beam 4, 4 plans; seed 12); menu V3; the plan prompt apart from the record's entries (the parent's
+6 optimize rounds, beam 4, 4 plans; the seed within each pair); menu V3; the plan prompt apart from the record's entries (the parent's
 code, latency and per-kernel GPU times; hardware facts; the claim template); Nsight Compute counters kept out of the
 plan prompt (`AUTOCOMP_PROMPT_NCU=0`); which record entries are shown (up to 20: lineage, the current kernel's children,
 then the most recent); failed steps' entries (identical in every arm); the checker and its thresholds; anti-hack
-checks; final timing check; profiling and Nsight Compute on every correct kernel; one A100 80GB per run, all four
-started at the same time; the code (one commit). These are experiment 11's settings, except the seed.
+checks; final timing check; profiling and Nsight Compute on every correct kernel; one A100 80GB per run; the code
+(experiment 11's search code plus the new arm's branch, which the other arms never run).
 
 **Not matched (stated up front):** `attributed` shows two things no other arm's record has: per-kernel times of
 earlier steps (every arm sees per-kernel times only for the current parent), and the slowest kernel's DRAM / SM
@@ -63,8 +77,9 @@ the interpretation. The question tonight is narrower: does it stop the misdirect
 
 ## Limits
 
-- One run per arm tonight; with experiment 11's seed-11 runs, two per arm for `control` / `raw` / `explainable`.
-  The seed fixes the menu draws only (the LLM's sampling is not seeded). A best-speed gap under ~10% is noise.
+- Two runs per arm (one for `explainable`). The seed fixes the menu draws only (the LLM's sampling is not seeded).
+- The seed-11 pair spans two days: experiment 11's runs (2026-11-27/28) and tonight's `attributed` run. Same code
+  path and settings; the API model could in principle change between days. The seed-12 trio ran together.
 - One problem. Experiment 11's misdirection was found on this problem, so a fix here may not carry to others.
 - "Memory-bound" uses a fixed rule (DRAM or SM throughput ≥ 60% of peak, whichever is higher), not a roofline model.
 
@@ -72,7 +87,8 @@ the interpretation. The question tonight is narrower: does it stop the misdirect
 
 ```bash
 experiments/12_time_attributed_record/run.sh      # on mew2: 4 runs at once, one GPU each (~7 h, ~$3)
-python experiments/11_explainable_record/analyze.py experiments/12_time_attributed_record/runs
+python experiments/11_explainable_record/analyze.py experiments/12_time_attributed_record/runs   # a table per seed
+python experiments/11_explainable_record/analyze.py experiments/11_explainable_record/runs       # seed 11, other arms
 ```
 
 ## Results
