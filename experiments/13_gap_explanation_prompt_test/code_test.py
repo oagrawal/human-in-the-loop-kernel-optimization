@@ -160,5 +160,5 @@ if __name__ == "__main__":
     p.add_argument("--plans-file", default=str(PLANS))
     p.add_argument("--out", default=str(OUT))
     a = p.parse_args()
-    PLANS, OUT = Path(a.plans_file), Path(a.out)
+    PLANS, OUT = Path(a.plans_file).resolve(), Path(a.out).resolve()  # absolute: the checker runs from KernelBench/
     {"gen": gen, "eval": evaluate, "summary": summary}[a.step](a)
