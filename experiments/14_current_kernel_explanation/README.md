@@ -71,17 +71,18 @@ Wave 1, seed 14, 2026-11-29 (~4.5 h, $5.02; every best kernel passed the final c
 
 | Arm | Best kernel | vs eager / compile | Fusion tried / correct | Tensor Core plans tried / faster | Cost |
 |---|---|---|---|---|---|
-| `control` | 7.89 ms | 2.49x / 1.16x | 2 / 2 | 32 / 0 | $0.54 |
+| `control` | 7.89 ms | 2.49x / 1.16x | 6 / 4 | 36 / 0 | $0.54 |
 | `current_raw` | 7.02 ms | 2.76x / 1.28x | 13 / 5 | 37 / 3 | $0.58 |
-| `current_explained` | 7.49 ms | 2.62x / 1.21x | 1 / 0 | 48 / 8 | $0.56 |
-| `current_explained_solcode` | **6.55 ms** | 2.98x / 1.38x | 9 / 3 | 36 / 0 | $3.29 |
+| `current_explained` | 7.49 ms | 2.62x / 1.21x | 2 / 0 | 48 / 8 | $0.56 |
+| `current_explained_solcode` | **6.55 ms** | 2.98x / 1.38x | 9 / 3 | 39 / 0 | $3.29 |
 
-(Fusion / Tensor Core counts read during the run, rounds 3-7, `/tmp/chain.py`-style rule: `prompt_test.moves_25`.)
+(Over all 96 optimize steps per arm. Fusion: `prompt_test.moves_25` "fuse" (the plan's prediction fuses or removes the
+convolution kernel); Tensor Core plans: the prediction claims `tensor_cores_up`; "faster" = faster than the step's parent.)
 
 - One seed: gaps under ~10% are noise. `current_explained` vs `current_raw` (7.49 vs 7.02 ms) and vs `control` (7.89 ms)
   are within that. No fused kernel beat its parent in any arm; the gains came from layout, Tensor Cores and tuning
   the min / tanh kernel.
-- The explanation changed behavior, the opposite way to the prompt tests: 1 fusion attempt (raw: 13), 48 of 80
+- The explanation changed behavior, the opposite way to the prompt tests: 2 fusion attempts (raw: 13), 48 of 96
   optimize plans on Tensor Cores.
 - `current_explained_solcode` is the fastest, but there is no raw + Sol-coder arm, so this is mostly Sol coding better.
 
