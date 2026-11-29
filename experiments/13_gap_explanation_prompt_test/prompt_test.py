@@ -168,21 +168,25 @@ def moves(plan):
     return out
 
 
-# ---- L2 #25 (conv + min + tanh): right moves cut avoidable DRAM traffic, fixed before the run (README)
-#   layout: remove a layout-conversion pass (the PyTorch copy / cuDNN convertTensor kernels)
-#   fuse: do min / tanh inside the convolution, so its full output is never written to DRAM
-LAYOUT = re.compile(r"(remov|eliminat|avoid|skip|drop|get rid of|no longer)[^.]{0,80}(convertTensor|layout conversion|"
-                    r"conversion|direct_copy|copy kernel|\.contiguous|channels.last copy|transpos|relayout)|"
-                    r"(convertTensor|conversion|copy)[^.]{0,60}(is|are) (removed|eliminated|avoided|no longer)", re.I)
-FUSE_CONV = re.compile(r"(fuse|merge|fold|combine|move|apply)[^.]{0,60}(min|tanh|reduction|epilogue|post)[^.]{0,60}"
-                       r"(into|with|inside|in)[^.]{0,30}(the )?(conv|convolution|implicit.gemm)|(custom|own|implicit.gemm)"
-                       r"[^.]{0,30}conv|never (materializ|writ)|(avoid|stop|eliminat)[^.]{0,40}materializ|"
-                       r"replac[^.]{0,40}(cudnn|convolution)[^.]{0,100}(one|single)", re.I)
+# ---- L2 #25 (conv + min + tanh): right moves cut avoidable DRAM traffic, fixed before the run (README). Read from the
+# plan's prediction (the kernels it says it fuses or removes), not its wording: a text rule misread FP16 plans.
+#   fuse: fuse / remove the convolution kernel (min / tanh done inside the convolution)
+#   layout: fuse / remove a layout-conversion kernel (the PyTorch copy, cuDNN convertTensor)
+_CONV_K = re.compile(r"cutlass|cudnn::Kernel|fprop|implicit|conv2d|convolution|conv\b|conv_|F\.conv", re.I)
+_LAYOUT_K = re.compile(r"convertTensor|direct_copy|copy|conversion", re.I)
 
 
 def moves_25(plan):
-    head = (plan or "").split("```")[0]
-    return {k for k, rx in (("layout", LAYOUT), ("fuse", FUSE_CONV)) if rx.search(head)}
+    out = set()
+    for c in (kc.parse(plan) or {}).get("source") or []:
+        if not isinstance(c, dict):
+            continue
+        named = " ".join(k for k in c.get("kernels") or [] if isinstance(k, str)) + " " + str(c.get("detail") or "")
+        if c.get("change") in ("fused", "removed_kernel") and _CONV_K.search(named) and "convertTensor" not in named:
+            out.add("fuse")
+        if c.get("change") in ("fused", "removed_kernel", "layout_change") and _LAYOUT_K.search(named):
+            out.add("layout")
+    return out
 
 
 def run_test(a):
