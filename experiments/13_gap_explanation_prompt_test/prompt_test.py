@@ -40,6 +40,10 @@ def load(path):
 def label(name):
     """A reader-friendly name: what a library kernel does, else the kernel's own name."""
     short = kc._short(name)
+    if re.search(r"convertTensor", name):
+        return "a cuDNN layout conversion (convertTensor)"
+    if re.search(r"direct_copy", name):
+        return "a PyTorch copy (direct_copy, e.g. a layout change)"
     if CONV.search(name):
         return f"the cuDNN convolution ({short})"
     if re.search(r"gemm|sgemm", name, re.I):
@@ -55,17 +59,21 @@ def gb(x):
     return f"{x / 1e9:.2f} GB"
 
 
-def kernels(meas, top=3):
+TOP = 3  # kernels shown in both blocks (--top)
+
+
+def kernels(meas, top=None):
+    top = top or TOP
     return sorted(kc._ncu_rows(meas), key=lambda r: -(r.get("ms") or 0))[:top]
 
 
-def raw_block(meas, min_bytes, inter_name, inter_bytes):
+def raw_block(meas, min_bytes, tensors):
     total = sum(r.get("dram_bytes") or 0 for r in kc._ncu_rows(meas))
     L = ["Nsight Compute counters of this program (one forward call):"]
     L += [f"- {kc._short(r['name'])}: {r['ms']:.2f} ms, DRAM {r['dram_pct']:.0f}% of peak, SM {r['sm_pct']:.0f}% of peak, "
           f"Tensor Cores {r['tensor_pct']:.0f}% of peak, DRAM traffic {gb(r['dram_bytes'])}" for r in kernels(meas)]
     L.append(f"- whole program: DRAM traffic {gb(total)}")
-    L.append(f"Tensor sizes: {inter_name} is {gb(inter_bytes)}; minimum DRAM traffic {gb(min_bytes)}.")
+    L.append("Tensor sizes: " + ", ".join(f"{n} is {gb(b)}" for n, b in tensors) + f"; minimum DRAM traffic {gb(min_bytes)}.")
     return "\n".join(L)
 
 
@@ -75,7 +83,7 @@ def _times(x, unit):
     return f"{n}x" if 1 <= n <= 4 and abs(x - n * unit) <= 0.15 * n * unit else None
 
 
-def explained_block(meas, min_bytes, inter_name, inter_bytes, t_sol, total_ms):
+def explained_block(meas, min_bytes, tensors, t_sol, total_ms):
     """Why the current program is slow, from the same numbers raw_block shows: what limits each of its 3 slowest
     kernels, and where the DRAM traffic above the minimum goes. Every sentence is a threshold rule on a counter."""
     total = sum(r.get("dram_bytes") or 0 for r in kc._ncu_rows(meas))
@@ -84,9 +92,10 @@ def explained_block(meas, min_bytes, inter_name, inter_bytes, t_sol, total_ms):
         d, s, t = r["dram_pct"], r["sm_pct"], r["tensor_pct"]
         if max(d, s) >= kc.BOUND_PCT and d >= s:
             why = f"memory-bound (DRAM at {d:.0f}% of peak), so it can only get faster by moving fewer bytes"
-            n = _times(r["dram_bytes"], inter_bytes)
-            if n:
-                why += f"; it moves {gb(r['dram_bytes'])}, {n} the size of {inter_name}"
+            hits = [(n, name) for name, b in tensors if (n := _times(r["dram_bytes"], b))]
+            hit = min(hits, key=lambda h: int(h[0][:-1])) if hits else None  # the closest match: fewest multiples
+            if hit:
+                why += f"; it moves {gb(r['dram_bytes'])}, {hit[0]} the size of {hit[1]}"
         elif max(d, s) >= kc.BOUND_PCT:
             why = f"compute-bound (SM at {s:.0f}% of peak), so it can only get faster by doing less or cheaper math"
             why += (f"; Tensor Cores are idle ({t:.0f}%): the math runs on the plain FP32 units" if t < 5 else
@@ -110,8 +119,30 @@ def bases(runs, n):
     return out
 
 
+def strip_legacy(text):
+    """Experiment 10's prompts showed Nsight Compute lines and checked notes in every mode; remove both, so the base
+    prompt shows what experiments 11-12's control showed. Returns (text, where the Nsight lines were)."""
+    lines, out, at, skip = text.split("\n"), [], None, None
+    for line in lines:
+        t = line.strip()
+        if t.startswith("Nsight Compute counters for one forward call"):
+            at, skip = len(out), "ncu"
+            continue
+        if t.startswith("Notes from earlier steps"):
+            skip = "notes"
+            continue
+        if skip == "ncu" and " ms, DRAM " in t or skip == "notes" and t.startswith("- Step"):
+            continue
+        skip = None
+        out.append(line)
+    text = "\n".join(out)
+    return text, len("\n".join(out[:at])) if at is not None else -1
+
+
 def _bases(run, n):
     meas = {r["step"]: r["child_meas"] | {"total_ms": r["child_ms"]} for r in load(run / "claims.jsonl") if r.get("correct")}
+    if not any(MARK.strip() in json.dumps(g.get("prompt")) for g in load(run / "generations.jsonl")[-5:]):
+        return _bases_legacy(run, n, meas)
     out, seen = [], set()
     for g in reversed(load(run / "generations.jsonl")):
         if g.get("phase") != "plan_generation":
@@ -120,7 +151,24 @@ def _bases(run, n):
         m, ph = re.search(r"You are improving kernel (\S+),", text), re.search(r"phase (\d+) out of", text)
         if m and ph and int(ph.group(1)) >= 6 and m.group(1) not in seen and m.group(1) in meas:
             seen.add(m.group(1))
-            out.append((f"{run.parent.name}:{m.group(1)}", text, meas[m.group(1)]))
+            out.append((f"{run.parent.name}:{m.group(1)}", text, meas[m.group(1)], text.find(MARK)))
+        if len(out) == n:
+            break
+    return out
+
+
+def _bases_legacy(run, n, meas):
+    out, seen = [], set()
+    for g in reversed(load(run / "generations.jsonl")):
+        if g.get("phase") != "plan_generation":
+            continue
+        text = g["prompt"][0]["content"] if isinstance(g["prompt"], list) else g["prompt"]
+        ph = re.search(r"phase (\d+) out of", text)
+        step = next((st for st, m in meas.items() if m.get("code") and m["code"].strip() in text), None)
+        if ph and int(ph.group(1)) >= 6 and step and step not in seen:
+            seen.add(step)
+            text, at = strip_legacy(text)
+            out.append((f"{run.name}:{step}", text, meas[step], at))
         if len(out) == n:
             break
     return out
@@ -181,17 +229,33 @@ def moves(plan):
     return out
 
 
+# ---- L2 #25 (conv + min + tanh): right moves cut avoidable DRAM traffic, fixed before the run (README)
+#   layout: remove a layout-conversion pass (the PyTorch copy / cuDNN convertTensor kernels)
+#   fuse: do min / tanh inside the convolution, so its full output is never written to DRAM
+LAYOUT = re.compile(r"(remov|eliminat|avoid|skip|drop|get rid of|no longer)[^.]{0,80}(convertTensor|layout conversion|"
+                    r"conversion|direct_copy|copy kernel|\.contiguous|channels.last copy|transpos|relayout)|"
+                    r"(convertTensor|conversion|copy)[^.]{0,60}(is|are) (removed|eliminated|avoided|no longer)", re.I)
+FUSE_CONV = re.compile(r"(fuse|merge|fold|combine|move|apply)[^.]{0,60}(min|tanh|reduction|epilogue|post)[^.]{0,60}"
+                       r"(into|with|inside|in)[^.]{0,30}(the )?(conv|convolution|implicit.gemm)|(custom|own|implicit.gemm)"
+                       r"[^.]{0,30}conv|never (materializ|writ)|(avoid|stop|eliminat)[^.]{0,40}materializ|"
+                       r"replac[^.]{0,40}(cudnn|convolution)[^.]{0,100}(one|single)", re.I)
+
+
+def moves_25(plan):
+    head = (plan or "").split("```")[0]
+    return {k for k, rx in (("layout", LAYOUT), ("fuse", FUSE_CONV)) if rx.search(head)}
+
+
 def run_test(a):
     settings = {"model": a.model, "max_output_tokens": 60000, "reasoning": {"effort": a.effort}}
     sol = json.load(open(a.sol))["problems"][a.problem]
     out = Path(a.out or Path(__file__).parent / f"runs/{a.problem}/{a.model}_{a.effort}"); out.mkdir(parents=True, exist_ok=True)
     jobs, target = [], {}
-    for step, text, meas in bases(a.run, a.kernels):
-        blocks = {"control": "", "raw": raw_block(meas, sol["bytes"], a.intermediate, a.bytes_intermediate),
-                  "explained": explained_block(meas, sol["bytes"], a.intermediate, a.bytes_intermediate, sol["t_sol_ms"],
-                                               meas["total_ms"])}
-        target[step] = target_of(meas)
-        i = text.find(MARK)
+    tensors = [(t.rsplit("=", 1)[0], float(t.rsplit("=", 1)[1])) for t in a.tensor] or [(a.intermediate, a.bytes_intermediate)]
+    for step, text, meas, i in bases(a.run, a.kernels):
+        blocks = {"control": "", "raw": raw_block(meas, sol["bytes"], tensors),
+                  "explained": explained_block(meas, sol["bytes"], tensors, sol["t_sol_ms"], meas["total_ms"])}
+        target[step] = "cut_traffic" if a.problem == "L2_25" else target_of(meas)
         for v in VARIANTS:
             prompt = text if not blocks[v] else text[:i] + "\n" + blocks[v] + "\n" + text[i:]
             jobs += [(step, v, s, blocks[v], prompt) for s in range(a.samples)]
@@ -220,6 +284,8 @@ PRICE = {"gpt-6-luna": (0.10, 0.50), "gpt-6.1-terra": (1.00, 5.00), "gpt-6.2-sol
 
 def summarize(out):
     rows = [r for r in load(Path(out) / "plans.jsonl") if "plan" in r]
+    if any(r.get("target") == "cut_traffic" for r in rows):
+        return summarize_25(out, rows)
     if any(r.get("target") for r in rows):
         return summarize_targets(out, rows)
     pin, pout = PRICE.get(Path(out).name.rsplit("_", 1)[0], (0, 0))
@@ -247,6 +313,19 @@ def summarize_targets(out, rows):
                 print(f"| {tgt} | `{v}` | {n} | {right} ({100 * right / n:.0f}%) | {oth} | {n - right - oth} |")
 
 
+def summarize_25(out, rows):
+    pin, pout = PRICE.get(Path(out).name.rsplit("_", 1)[0], (0, 0))
+    print(f"{len(rows)} plans, ~${sum(r['in'] * pin + r['out'] * pout for r in rows) / 1e6:.2f} (uncached price)\n")
+    print("| Version | Plans | Right move (either) | Remove a layout conversion | Fuse into the convolution | Neither |"
+          "\n|---|---|---|---|---|---|")
+    for v in VARIANTS:
+        m = [moves_25(r["plan"]) for r in rows if r["variant"] == v]
+        n = len(m) or 1
+        k = sum(bool(x) for x in m)
+        print(f"| `{v}` | {len(m)} | {k} ({100 * k / n:.0f}%) | {sum('layout' in x for x in m)} | {sum('fuse' in x for x in m)} "
+              f"| {len(m) - k} |")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--run", nargs="+", default=[str(REPO / "experiments/12_time_attributed_record/runs/control/L2_26_seed12")])
@@ -260,6 +339,9 @@ if __name__ == "__main__":
     p.add_argument("--samples", type=int, default=8)
     p.add_argument("--bytes-intermediate", type=float, default=128 * 64 * 32 ** 3 * 4)  # L2 #26's conv output, fp32
     p.add_argument("--intermediate", default="the convolution's output")
+    p.add_argument("--tensor", action="append", default=[], help="NAME=BYTES, repeatable (replaces --intermediate)")
     p.add_argument("--summarize")
+    p.add_argument("--top", type=int, default=3)
     a = p.parse_args()
+    TOP = a.top
     summarize(a.summarize) if a.summarize else run_test(a)
