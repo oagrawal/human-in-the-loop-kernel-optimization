@@ -138,6 +138,9 @@ def summary(a):
     gens = {r["id"]: r for r in pt.load(OUT / "gen.jsonl")}
     ev = {r["id"]: r for r in pt.load(OUT / "eval.jsonl")}
     base_ms = {k[len("base_"):].replace("_", ":", 1): r.get("ms") for k, r in ev.items() if k.startswith("base_") and r["correct"]}
+    failed = sorted(k for k, r in ev.items() if k.startswith("base_") and not r["correct"])
+    if failed:  # the base kernels passed in their own search: if one fails here, the harness is broken, not the coder
+        return print(f"INVALID: base kernels failed {failed}; fix the harness before reading any result (logs/)")
     print("Base kernels (re-timed now):", {k: v for k, v in sorted(base_ms.items())}, "\n")
     print("| Coder | Kernels | Compiled | Correct | Faster than its base | Best correct (ms) | Cost |\n|---|---|---|---|---|---|---|")
     for coder in sorted({g["coder"] for g in gens.values()}):

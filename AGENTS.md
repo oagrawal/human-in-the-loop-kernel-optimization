@@ -45,6 +45,23 @@ This is a team project and the direction is open-ended. Teammates may be explori
 - **Speed-of-light file per GPU type.** Runs using the speed-of-light floor (`KB_SOL_FILE`, `AUTOCOMP_HW_FACTS`; `scripts/sol_bound.py`) need a `sol.json` measured on that machine's GPU type: once per GPU type (all of mew2's A100 80GB share one; TACC's A100 40GB has its own), and again when adding problems. It measures the GPU's peak bandwidth and math rates, so **run it on an idle GPU**: a busy GPU gives low peaks, a too-high floor, and real kernels wrongly flagged "impossible".
 - **Research ideas** go in `docs/research_ideas.md` (idea + where it came from).
 
+## Before launching a run (each item is a mistake we made, 2026-11-28/29)
+
+- **Dry run, then one real item, then fan out.** Read what the dry run prints (the blocks, the prompts, the sizes);
+  run one job end to end before starting all of them.
+- **Never type a measured value.** Sizes, times and constants come from code or files (`scripts/tensor_sizes.py`,
+  the SOL file), not from a command line (a hand-typed input size was 16x too small).
+- **Paths into a container are absolute** (`scripts/kb.sh` runs from `KernelBench/`; a relative `--out` made every
+  kernel look empty). Run scripts from the repo, not a copy in `/tmp` (their repo-relative paths break).
+- **A known-good control in every evaluation**, e.g. the base kernels a search already passed. If the control fails,
+  the harness is broken: stop and fix it, do not read the results (`code_test.py summary` refuses to). This caught a
+  shared-TMPDIR compile collision and the relative path.
+- **Confirm a launch before reporting it:** the `git pull` on mew2 succeeded (an untracked file once blocked it, so
+  nothing ran), the process is alive, and its first output exists.
+- **Stop and relaunch in separate commands** (a `pkill -f` pattern also matches the shell running the relaunch).
+- **Read outputs by hand before trusting a classifier**, and keep the rule that produced a reported number in the
+  script, saying if it was changed after reading outputs.
+
 ## Gotchas (our server: 4x A100 80GB, shared)
 
 - KernelBench numbers depend on the baseline: we report **fp32** PyTorch eager and `torch.compile` (KernelBench's eval default). Its upstream baseline script times bf16, so we use our own `baseline_times.py`.
