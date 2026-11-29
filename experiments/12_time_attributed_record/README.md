@@ -9,7 +9,7 @@ cost about 0.07 ms of its 2.7 ms. The explanation said what changed most, not wh
 **Question.** If each checked explanation says where the time went and what limits the kernel, does the agent stop
 chasing counters that don't matter, and search at least as well as `control`?
 
-**Status (2026-11-28):** built; tests pass; new entries checked offline against experiment 11's logged steps; run started overnight.
+**Status (2026-11-28):** built; tests pass; done. **Speed: no harm, no gain (all arms 3.88-3.97 ms). Misdirection: smaller, fixed on one seed only. Wasted steps: slightly above `control`, so it fails the rule we set** (see Results).
 
 ## Design
 
@@ -93,4 +93,30 @@ python experiments/11_explainable_record/analyze.py experiments/11_explainable_r
 
 ## Results
 
-(pending)
+All four runs finished 2026-11-29 (~6 h, $2.60; no GPU loss; every best kernel passed the final check). In every
+`attributed` prompt with a record, the entries had "time:" and "limit now:" and no "moved:" or raw counters; `control`
+had neither and `raw` only "counters:". Full tables: `results/summary.md` (seed 11 rows of `control` / `raw` /
+`explainable`: `../11_explainable_record/results/summary.md`). Raw logs are not committed (`runs/`, on mew2 and locally).
+
+| L2 #26 | `control` | `raw` | `explainable` | `attributed` |
+|---|---|---|---|---|
+| Best kernel, seed 11 / 12 (ms) | 3.95 / 3.97 | 3.90 / 3.94 | 3.91 / - | **3.88 / 3.89** |
+| Wasted steps, seed 11 / 12 | **38% / 38%** | 51% / 61% | 58% / - | 50% / 41% |
+| Right but useless, seed 11 / 12 | 26% / 18% | 43% / 60% | 55% / - | 46% / **17%** |
+| Bank-conflict plans (faster), seed 11 / 12 | 3 (2) / 2 (2) | 8 (2) / 9 (0) | 21 (2) / - | 17 (6) / 6 (3) |
+| Prediction accuracy, seed 11 / 12 | 76% / 73% | 74% / 57% | 73% / - | 67% / 59% |
+| Plan prompt / cost per run | 4.0-4.4K / $0.55 | 6.6K / $0.62 | 7.2K / $0.66 | 6.9-7.4K / $0.70 |
+
+Seed 11 for `control` / `raw` / `explainable` is experiment 11's run; everything else ran together on 2026-11-29.
+
+**Against the rule set before the run:**
+- **Speed: passes.** `attributed` is faster than `control` on both seeds, by ~2% (3.88 vs 3.95, 3.89 vs 3.97). That
+  is below the 3% threshold (control's own two seeds differ by 0.5%), so it is no gain either.
+- **Wasted steps: fails.** 50% vs 38% (seed 11), 41% vs 38% (seed 12, 3 steps).
+
+**What we learned:**
+- Hardware numbers in the record (raw or explained) make the agent chase them. `raw` is the worst on "right but
+  useless" (43%, 60%), versus 18-26% for `control`.
+- Tying each claim to time cut the misdirection: to `control`'s level on seed 12 (17%), part way on seed 11 (46%,
+  vs 55% for `explainable`).
+- No record content changed where the search ended (3.88-3.97 ms, ~2.45x eager, ~1.3x `torch.compile`) on this problem.

@@ -16,9 +16,9 @@ We want the opposite:
 
 The core is technical (automating kernel optimization); the design is built for human-in-the-loop use. Injecting expertise is the foundation, not the novelty (AutoComp, KernelSkill, KLineage, KernelPro do this). Keeping traces is also done (KOPE, CAKE, Conjugate Compilation), but for the *agent's* benefit. Our focus is the trace as something a *human* learns from and acts on.
 
-## Where we are (2026-11-27)
+## Where we are (2026-11-29)
 
-**Short version.** Search + a strong model + profile feedback gives real speedups under strict anti-cheat checks (L2 #25: up to 7.16x eager with GPT-6.2 Sol; about 3x with the 20x cheaper GPT-6 Luna). LLM explanations of *why* a kernel got faster are often wrong, and we now check them automatically: explanations written from measurements are right much more often at the hardware level (70% vs 42%, experiment 10). Feeding the checked explanations back into the search did not make it find faster kernels.
+**Short version.** Search + a strong model + profile feedback gives real speedups under strict anti-cheat checks (L2 #25: up to 7.16x eager with GPT-6.2 Sol; about 3x with the 20x cheaper GPT-6 Luna). LLM explanations of *why* a kernel got faster are often wrong, and we now check them automatically: explanations written from measurements are right much more often at the hardware level (70% vs 42%, experiment 10). Feeding checked explanations back into the search did not make it find faster kernels (experiments 10-12); hardware numbers in the agent's record made it chase counters that did not cost time, and tying each explanation to time reduced that only partly.
 
 **1. Done: a one-shot baseline** ([experiments/01](experiments/01_kernelbench_qwen36_oneshot/)). Qwen3.6-35B-A3B writes one CUDA kernel per KernelBench problem (250 problems, A100, fp32), no search, no menu:
 
@@ -71,6 +71,15 @@ Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which t
 - **The search didn't benefit:** same recipe and speed in all modes (2.8-3.0x eager); prediction accuracy rises over rounds in all modes, including without explanations.
 - Limits: one problem, one run per mode; the amount check is too loose; "verified" is not causal.
 
+**11. Done: do checked explanations help the agent?** ([experiments/11](experiments/11_explainable_record/), mew2). A shared record of every step tried, three arms differing only in what each entry says: `control` (what was tried, prediction, latency), `raw` (+ Nsight Compute counters before -> after), `explainable` (+ the same counters as checked claims ✓/✗ and what moved). Counters kept out of the plan prompt otherwise. L2 #26 and L3 #43, one run each.
+- **No help:** L2 #26 best kernels within 1.3% (3.90-3.95 ms, ~2.45x eager). `explainable` wasted the most steps (58% vs control 38%). L3 #43: ~90% of kernels failed correctness in every arm (TF32 vs the 1e-3 bound), so its ranking is luck.
+- **It misled the agent:** the "moved" list headlined bank conflicts (a 9x jump, ~2% of the kernel's time); 21 plans chased them (control: 3), only 2 got faster.
+
+**12. Done: explanations tied to time** ([experiments/12](experiments/12_time_attributed_record/), mew2). New arm `attributed`: where the GPU time changed, what limits the slowest kernel (DRAM / SM % of peak), each checked claim with its kernel's time; no "moved" list. L2 #26, two seeds.
+- **No harm, no gain in speed:** every arm and seed 3.88-3.97 ms.
+- **Less misdirection, not reliably:** "right but useless" (prediction came true, no faster) 17% on seed 12 (control 18%, raw 60%), but 46% on seed 11 (control 26%, explainable 55%). Wasted steps slightly above control on both seeds.
+- Raw counters misled the most on both seeds.
+
 **Separate TACC ablation branches (Ayuj; kept off `main`, readable after `git fetch origin` via `git show origin/<branch>:<path>`):**
 - **`origin/ablations-other-harnesses`** *(cross-harness + published paper comparison on `L1 #40`, `L2 #21`, `L3 #8`, plus `exp05`–`09` re-evals)*: `experiments/11_harness_comparison/{README.md,results/summary.md}` and `docs/ablations_11_12_13_analysis.md`.
 - **`origin/ablations-other-models`** *(`claude-haiku-5-5` & `gemini-3.1-flash-lite` vs `gpt-6-luna`)*: `experiments/12_other_models/{README.md,RESULTS_EXPLAINED.md,results/summary.md}`.
@@ -84,7 +93,7 @@ Main failure: AutoComp's menu leads the model to plain-PyTorch rewrites, which t
 - **Correctness checks matter.** In a pilot, the fastest kernel was wrong, and KernelBench-style tolerance passed a softmax kernel with all-zero rows. Never trust speed without correctness.
 
 **What is left** (open; details in each experiment's README and `docs/research_ideas.md`):
-- **Explainability (main thread):** repeat experiment 10's paired comparison (Analysis A) on L2 #26 and L1 #88; tighten the amount check and re-score (no rerun); hand-read ~20 checked hardware claims to confirm the checker agrees with a human; ablations to test cause, not just agreement.
+- **Explainability (main thread):** why `attributed` still chased bank conflicts on seed 11 (transcripts in experiment 12's `runs/`); whether any record helps on a problem where the agent is far from speed of light; repeat experiment 10's paired comparison (Analysis A) on L2 #26 and L1 #88; tighten the amount check and re-score (no rerun); hand-read ~20 checked hardware claims to confirm the checker agrees with a human; ablations to test cause, not just agreement.
 - **Search:** make the planner use the checked notes (failed siblings' notes, picking steps by verified mechanism); planner memory; MCTS or diversity-preserving selection instead of beam search.
 - **Model vs feedback:** separate the model from the profile feedback (experiment 05 changed both).
 - **Communicating it:** a visual view of the search tree with checked claims per step (AutoComp's trace visualizer); write-up.

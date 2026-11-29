@@ -9,7 +9,7 @@ counters raw?
 ([arXiv 2606.26453](https://arxiv.org/abs/2606.26453): interpreted profiler feedback beats raw counters), here with
 the information matched between arms and the explanation checked against the agent's own claims.
 
-**Status (2026-11-27):** built; tests pass; smoke test and full run pending.
+**Status (2026-11-28):** done. **No: the explanations did not help the agent, and the `explainable` record misled it** (see Results). Experiment 12 tests a fix.
 
 ## Design
 
@@ -85,4 +85,40 @@ python experiments/11_explainable_record/analyze.py experiments/11_explainable_r
 
 ## Results
 
-(pending)
+All six runs finished ($3.40; no GPU loss; every best kernel passed the final check). Full tables (incl. per-mechanism
+counts): `results/summary.md`; best kernels and timing checks: `results/<arm>/<problem>/`. Raw logs are not committed
+(`runs/`, on mew2 and locally).
+
+**L2 #26 (the fair comparison: most kernels correct).**
+
+| | `control` | `raw` | `explainable` |
+|---|---|---|---|
+| Best kernel (ms) / vs eager / vs `torch.compile` | 3.95 / 2.43x / 1.29x | 3.90 / 2.46x / 1.31x | 3.91 / 2.45x / 1.30x |
+| Wasted steps (failed or slower than parent) | **38%** | 51% | 58% |
+| Retries of refuted ideas | 33% | 42% | 35% |
+| Right but useless (verified hardware prediction, no faster) | **26%** | 43% | 55% |
+| Prediction accuracy | 76% | 74% | 73% |
+| Plans citing the record | 1 / 96 | 0 / 96 | 0 / 96 |
+| Plans predicting fewer bank conflicts (of those, faster) | 3 (2) | 8 (2) | **21 (2)** |
+| Plan prompt / cost | 4.0K / $0.54 | 6.6K / $0.61 | 7.2K / $0.66 |
+
+- The best kernels are within 1.3% (noise).
+- With counters in the record, the agent wastes more steps, not fewer.
+
+**L3 #43** (MinGPT attention): ~90% of kernels failed correctness in every arm. Fast attention needs TF32, which
+fails the 1e-3 relative-error bound; the ×3 anti-hack input variant also catches some. Best: control 13.04 ms (2.37x),
+raw 20.23 ms, explainable 27.14 ms, but control found its only good kernel in round 4 and nothing correct in rounds
+5-8. This ranking is luck, not the record.
+
+**Why the explanations misled (from the transcripts).**
+- The agent reads the record as a list of numbers, not as history: its reasoning mentions earlier steps in ≤ 8 of
+  112 plans in any arm.
+- At step 4.0 (shared-memory tile added), the `explainable` entry's "moved" list headlined `bank_conflicts up
+  1.150e+06 -> 1.007e+07`, the biggest relative change. The next plan says "the measured bank conflicts increased
+  substantially", and 21 later plans target bank conflicts.
+- The kernel was memory-bound (DRAM 64-88% of peak). 10M conflicts cost about 0.07 ms of its 2.7 ms (estimate:
+  10M / 108 SMs / 1.4 GHz). Cutting them earned a ✓, so the agent kept going.
+- The explanation said what changed most and whether the prediction came true, not what cost time.
+
+**Takeaway:** checked explanations help a human (experiment 10) but, given as a record of earlier steps, did not help
+this agent; an explanation framed around the counter that moved most steered it toward something that did not matter.
