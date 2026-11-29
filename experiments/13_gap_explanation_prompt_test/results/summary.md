@@ -74,3 +74,19 @@ Base kernels (re-timed now): {'grounded:7.0': 6.88, 'grounded:7.1': 6.75, 'groun
 |---|---|---|---|---|---|---|
 | gpt-6-luna | 16 | 8 | 4 | 0 | 7.15 | $0.08 |
 | gpt-6.2-sol | 16 | 12 | 6 | 0 | 6.95 | $0.47 |
+
+## Prompt test: L2_25/gpt-6.2-sol_low (explained only)
+
+24 plans, ~$0.48 (uncached price)
+
+| Version | Plans | Right move (either) | Remove a layout conversion | Fuse into the convolution | Neither |
+|---|---|---|---|---|---|
+| `explained` | 24 | 18 (75%) | 13 | 17 | 6 |
+
+## Planner / coder swap: Sol's explained plans, coded by Luna
+
+Base kernels (re-timed now): {'grounded:7.0': 6.92, 'grounded:7.1': 6.79, 'grounded:7.2': 6.86, 'none:6.2': 6.81, 'none:6.3': 6.87} 
+
+| Coder | Kernels | Compiled | Correct | Faster than its base | Best correct (ms) | Cost |
+|---|---|---|---|---|---|---|
+| gpt-6-luna | 16 | 7 | 2 | 0 | 14.8 | $0.07 |

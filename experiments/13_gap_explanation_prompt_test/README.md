@@ -6,7 +6,7 @@ memory-bound elementwise kernel at 84-88% of DRAM peak), and 0 of 672 plans trie
 (fusing it into the convolution). These tests ask, cheaply and without a search: if the prompt explains why the
 current kernel is slow, do plans pick the move that attacks its bottleneck, and can a model then write that kernel?
 
-**Status (2026-11-29):** prompt tests on three problems and one coding test done; a planner / coder swap check is next.
+**Status (2026-11-29):** prompt tests on three problems, a coding test and a planner / coder swap check done.
 
 ## Method
 
@@ -38,6 +38,7 @@ anti-hack, 1e-3 relative error, timing). One attempt per plan and sample: no sea
 | L3 #43 MinGPT attention | 3 kernels from experiment 11 `control`, 3 from `raw` | per kernel: fuse the attention (memory-bound passes over the attention matrix) or use Tensor Cores (FP32 math, Tensor Cores idle) | Luna high, Sol low | 8 | `c0a9c73c` | $0.39 / $3.15 |
 | L2 #25 Conv2d + min + tanh + tanh | 6 kernels, experiment 10 `none` / `grounded` (Nsight lines and notes stripped) | fuse min / tanh into the convolution, or remove a layout conversion | Luna high | 16 | `8a373fb1` | $1.13 |
 | Coding test, L2 #25 | Luna's `explained` plans that fuse into the convolution (8 plans) | (does the kernel compile, pass, beat its base) | Luna high, Sol low as coders | 2 per plan | gen `f13b7ede`, eval after `a4a09dd9` | $0.08 / $0.47 |
+| Planner / coder swap, L2 #25 | Sol (low) writes `explained` plans for 6 kernels (4 each); Luna codes 8 of its fusion plans | same as the coding test | Sol plans, Luna codes | 4 plans per kernel, 2 codes per plan | `e96de9c7`, eval after `721901bb` | $0.48 / $0.07 |
 
 **Scoring rules and their history** (all in `prompt_test.py`; every number below comes from it):
 - L2 #26: `fuses_26`, a text rule on the plan before its JSON, built while hand-checking samples (the first rule,
@@ -89,6 +90,20 @@ Plans that make the right move (full tables: `results/summary.md`):
   reuse, so kernels compiled at the same moment overwrote each other (their errors pointed at each other's source).
   `scripts/kb.sh` now gives each container its own TMPDIR (`a4a09dd9`). The searches of experiments 10-12 and 14's
   smoke test were checked: none of their build errors point at another run's files (each search keeps one container).
+
+**Planner / coder swap** (does a stronger planner make the weaker coder succeed?). Sol's `explained` plans make the
+right move 18 / 24 times (75%; Luna's 53%). Luna coding 8 of Sol's fusion plans (2 each):
+
+| Plans from -> code by | Compiled | Correct | Faster than its base | Best correct |
+|---|---|---|---|---|
+| Luna -> Luna | 8 / 16 | 4 / 16 | 0 | 7.15 ms |
+| Sol -> Luna | 7 / 16 | 2 / 16 | 0 | 14.8 ms |
+| Luna -> Sol | 12 / 16 | 6 / 16 | 0 | 6.95 ms |
+
+Luna fails the same way whoever plans: the nonexistent `__float_to_tf32` (8 of 16) and WMMA fragment misuse (2). On
+this kernel the coder is the bottleneck, so experiment 14 tests the cheap planner + strong coder order. The first
+evaluation of this check was invalid (kept in `runs/L2_25_code_solplans/bad_relative_path/`): a relative `--out`
+made every kernel, base kernels included, look empty to the checker (fixed in `721901bb`).
 
 ## Limits
 
