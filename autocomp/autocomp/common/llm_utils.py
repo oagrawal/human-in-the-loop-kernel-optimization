@@ -518,6 +518,13 @@ def _apply_vllm_env_overrides(kwargs: dict) -> None:
 #   AUTOCOMP_REASONING_EFFORT overrides AutoComp's per-call effort, AUTOCOMP_REASONING_SUMMARY=1 asks for reasoning
 #   summaries (logged as "reasoning"; OpenAI never returns the raw chain), AUTOCOMP_PRICE_IN / _CACHED / _OUT: USD per
 #   1M tokens, for the logged cost estimate.
+def phase_env(name: str):
+    """LOCAL PATCH (experiment 14): AUTOCOMP_CODE_<name> overrides AUTOCOMP_<name> for code-generation calls, so the
+    planner and the coder can differ (AUTOCOMP_CODE_MODELS, run_search.py); empty values count as unset."""
+    code = os.environ.get(f"AUTOCOMP_CODE_{name}") if llm_phase.get("unknown") == "code_generation" else None
+    return code or os.environ.get(f"AUTOCOMP_{name}") or None
+
+
 def _apply_openai_env_overrides(kwargs: dict) -> None:
     env = os.environ
     if "AUTOCOMP_MAX_TOKENS" in env:
@@ -549,7 +556,7 @@ def _log_openai_call(kwargs: dict, t0: float, resp=None, error=None) -> None:
         reasoning_tokens = getattr(getattr(u, "output_tokens_details", None), "reasoning_tokens", None)
         summary = "\n\n".join(s.text for o in resp.output if o.type == "reasoning" for s in (o.summary or []))
         content = "".join(p.text for o in resp.output if o.type == "message" for p in o.content if p.type == "output_text")
-        price = [float(os.environ.get(k, 0)) for k in ("AUTOCOMP_PRICE_IN", "AUTOCOMP_PRICE_CACHED", "AUTOCOMP_PRICE_OUT")]
+        price = [float(phase_env(k) or 0) for k in ("PRICE_IN", "PRICE_CACHED", "PRICE_OUT")]
         rec |= {
             "finish_reason": "stop" if resp.status == "completed" else
                              f"{resp.status}:{getattr(resp.incomplete_details, 'reason', None)}",
@@ -1056,7 +1063,7 @@ class LLMClient:
             return [["dummy response"] * num_samples for _ in prompts_lst]
         messages_lst = [[{"role": "user", "content": p}] for p in prompts_lst]
         reasoning = None
-        reasoning_effort = os.environ.get("AUTOCOMP_REASONING_EFFORT", reasoning_effort)  # LOCAL PATCH
+        reasoning_effort = phase_env("REASONING_EFFORT") or reasoning_effort  # LOCAL PATCH (see phase_env)
         if is_openai_reasoning_model(self.model) and reasoning_effort is not None:
             reasoning = {"effort": reasoning_effort}
             temperature = None

@@ -59,7 +59,8 @@ def main():
     # Format: "provider::model" (openai, anthropic, together, aws, gcp, vllm)
     # LOCAL PATCH; upstream: 4 AWS-hosted models (Claude Opus, GLM-5, MiniMax, Kimi). AUTOCOMP_MODELS: comma-separated
     models = os.environ.get("AUTOCOMP_MODELS", "vllm::default").split(",")
-    code_models = None  # None = same as planning models
+    # LOCAL PATCH (experiment 14): AUTOCOMP_CODE_MODELS: comma-separated coding models (None = the planning models)
+    code_models = os.environ["AUTOCOMP_CODE_MODELS"].split(",") if os.environ.get("AUTOCOMP_CODE_MODELS") else None
 
     # ------------------------------------------------------------------
     # Search

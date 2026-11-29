@@ -9,7 +9,8 @@
 # usage: run.sh [<level>:<problem>:<arm>[:<seed>] ...]     default: all six runs (seed 11)
 #   a run with its own seed goes to runs/<arm>/L<level>_<problem>_seed<seed>/ (experiment 12)
 #   ITERS / BEAM / PLANS override the search size (only for a smoke test; the experiment uses 8 / 4 / 4)
-#   BUDGET_USD (default 3) per run: a watcher sums the logged cost of every LLM call and stops that run's search.
+#   BUDGET_USD (default 3) per run: a watcher sums the logged cost of every LLM call and stops that run's search
+#   (BUDGET_SOL_USD, default 6, for the arm whose coder is GPT-6.2 Sol).
 #   PREFIX (container names, default autocomp11), OUT, SOL_FILE, AUTOCOMP_TENSORS: set by experiments 12 and 14
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
@@ -47,13 +48,18 @@ run_one() {  # <level> <problem> <arm> <gpu> [<seed>]: search, final check, timi
   [ -e "$R/autocomp_output" ] && { echo "$R already has a run; move it away"; return 1; }
   mkdir -p "$R"; echo "$GPU" > "$R/gpu"
   # ---- the independent variable: what the record's entries say (AUTOCOMP_RECORD) and the current-kernel block
-  local REC=$ARM CUR=
+  local REC=$ARM CUR= CODE_MODELS= BUDGET=${BUDGET_USD:-3}
   case $ARM in
     current_raw) REC=control CUR=raw ;;
     current_explained) REC=control CUR=explained ;;
     current_explained_history) REC=attributed CUR=explained ;;
+    current_explained_solcode) REC=control CUR=explained CODE_MODELS=openai::gpt-6.2-sol BUDGET=${BUDGET_SOL_USD:-6} ;;
   esac
-  AUTOCOMP_SEED=${SEED:-11} AUTOCOMP_RECORD=$REC AUTOCOMP_CURRENT=$CUR AUTOCOMP_CLAIMS_LOG=$R/claims.jsonl AUTOCOMP_EVAL_LOG=$R/eval_log.jsonl \
+  # a separate coding model (GPT-6.2 Sol, low effort; its prices for the cost log and the budget guard)
+  local CODE_ENV=(AUTOCOMP_CODE_MODELS=$CODE_MODELS)
+  [ -n "$CODE_MODELS" ] && CODE_ENV+=(AUTOCOMP_CODE_REASONING_EFFORT=low AUTOCOMP_CODE_PRICE_IN=2.00
+                                      AUTOCOMP_CODE_PRICE_CACHED=0.10 AUTOCOMP_CODE_PRICE_OUT=10.00)
+  env "${CODE_ENV[@]}" AUTOCOMP_SEED=${SEED:-11} AUTOCOMP_RECORD=$REC AUTOCOMP_CURRENT=$CUR AUTOCOMP_CLAIMS_LOG=$R/claims.jsonl AUTOCOMP_EVAL_LOG=$R/eval_log.jsonl \
   KB_BUILD_DIR=$R/build AUTOCOMP_OUTPUT_DIR=$R/autocomp_output AUTOCOMP_EVAL_DIR=$R/eval_outputs \
   AUTOCOMP_RUN_TAG=$ARM AUTOCOMP_GEN_LOG=$R/generations.jsonl KB_NAME=$NAME \
     "$REPO/scripts/kb.sh" "$GPU" bash -c "cd ../autocomp && ../envs/autocomp/bin/python -m autocomp.search.run_search $LEVEL $PROBLEM" \
@@ -62,7 +68,7 @@ run_one() {  # <level> <problem> <arm> <gpu> [<seed>]: search, final check, timi
   ( while sleep 60; do   # budget guard for this run
       C=$(python3 -c "import sys,json; print(round(sum(json.loads(l).get('cost_usd') or 0 for l in open(sys.argv[1]) if l.strip()),3))" "$R/generations.jsonl" 2>/dev/null || echo 0)
       echo "$(date '+%F %T') spent \$$C" > "$R/spend.txt"
-      if python3 -c "import sys; sys.exit(0 if $C > ${BUDGET_USD:-3} else 1)"; then
+      if python3 -c "import sys; sys.exit(0 if $C > $BUDGET else 1)"; then
         echo "$(date '+%F %T') BUDGET STOP at \$$C" | tee -a "$R/spend.txt"; docker stop "$NAME" >/dev/null; break
       fi
     done ) &
@@ -92,7 +98,7 @@ for g in 0 1 2 3; do
   ( for i in "${!RUNS[@]}"; do
       [ $((i % 4)) -eq $g ] || continue
       IFS=: read -r L P A S <<< "${RUNS[$i]}"
-      case $A in control|raw|explainable|attributed|current_raw|current_explained|current_explained_history) ;;
+      case $A in control|raw|explainable|attributed|current_raw|current_explained|current_explained_history|current_explained_solcode) ;;
         *) echo "unknown arm $A"; exit 1 ;; esac
       run_one "$L" "$P" "$A" "$g" "$S"
     done ) &

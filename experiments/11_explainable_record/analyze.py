@@ -26,7 +26,8 @@ import statistics
 import sys
 from pathlib import Path
 
-ARMS = ("control", "raw", "explainable", "attributed", "current_raw", "current_explained", "current_explained_history")
+ARMS = ("control", "raw", "explainable", "attributed", "current_raw", "current_explained", "current_explained_history",
+        "current_explained_solcode")
 TRANSLATE_ITERS = 2
 
 
