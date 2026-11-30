@@ -8,7 +8,7 @@ cause traced to a rule). Here the explanation is the one a human wants (how did 
 each step do), written by the model from each step's code change and measurements, and *added* to everything the raw
 arm sees.
 
-**Status (2026-11-30):** gate done (below); smoke test running; then the run.
+**Status (2026-11-30):** done; results below.
 
 ## Design
 
@@ -62,6 +62,21 @@ By the rule above the gate fails, but **the rule's "right move" was wrong for th
 - No plan in any version cites the record (0 / 36 each); no explanation suggests a next step (0 / 54).
 The gate measured a shift in what is proposed, not whether it is better; the search decides that.
 
-## Results
+## Results (2026-11-30, $2.88 for the four runs)
 
-(pending)
+All four best kernels pass the final correctness, anti-hack and own-process timing checks. Best kernel (own-process
+timing, median of 100):
+
+| Arm | Best kernel | vs `current_raw` | By the rule |
+|---|---|---|---|
+| `current_raw` | 6.68 ms | | |
+| `path_unchecked` | 6.56 ms | -1.8% | does not hurt |
+| `path_checked` | 6.76 ms | +1.2% | does not hurt |
+| `tree_checked` | 6.57 ms | -1.6% | does not hurt |
+
+No explained arm helps (none is more than 5% faster); none hurts. Run-to-run spread: experiment 14's `current_raw`
+(same seed, same settings) ended at 7.02 ms, 5% slower than this rerun, so every gap above is inside the noise.
+Unlike experiment 14's hand-written rules, the explanations did not cut fusion or other moves (fewer_launches planned:
+11 / 15 / 18 / 9). `tree_checked` led early (7.56 ms after round 1) and wasted the fewest steps (60% vs 76-85%), but
+retried refuted ideas most (41%). `path_unchecked` vs `path_checked` (does fidelity matter to the agent?): no
+difference at this size. Full table: `results/summary.md`.
