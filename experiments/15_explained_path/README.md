@@ -80,3 +80,9 @@ Unlike experiment 14's hand-written rules, the explanations did not cut fusion o
 11 / 15 / 18 / 9). `tree_checked` led early (7.56 ms after round 1) and wasted the fewest steps (60% vs 76-85%), but
 retried refuted ideas most (41%). `path_unchecked` vs `path_checked` (does fidelity matter to the agent?): no
 difference at this size. Full table: `results/summary.md`.
+
+**Vs PyTorch, same cuDNN setting** (`results/timing_bench.txt`; experiment 08's `timing_check.py`, one process per
+configuration, one idle A100, median of 100). The kernels turn on cuDNN's autotuner (`cudnn.benchmark=True`), and the
+summary's "vs eager" divides by eager with it off (19.55 ms), which overstates the speedup. With it on: eager 11.39 ms,
+`torch.compile` 9.14 ms (9.09 ms off: no change). The four best kernels (6.59-6.73 ms) are 1.69-1.73x faster than
+eager and 1.36-1.39x faster than `torch.compile`.
