@@ -3,7 +3,8 @@
 # The same search on two problems, three arms each, differing only in AUTOCOMP_RECORD (control | raw | explainable):
 # what each entry of the shared record of tried steps says. Everything else is fixed (see README).
 # Experiment 12 reuses this script for a fourth arm (attributed) and a second seed; experiment 14 for its arms
-# current_raw | current_explained | current_explained_history (AUTOCOMP_CURRENT, plus AUTOCOMP_RECORD; see run_one).
+# current_raw | current_explained | current_explained_history (AUTOCOMP_CURRENT, plus AUTOCOMP_RECORD; see run_one);
+# experiment 15 for path_unchecked | path_checked | tree_checked (+ AUTOCOMP_EXPLAINER=grounded).
 # Runs on mew2 (Docker, 4x A100 80GB), one run per GPU (6 runs: 4 at once, then 2). No vLLM.
 # Needs ~/.openai_env (export OPENAI_API_KEY=..., chmod 600; never in the repo).
 # usage: run.sh [<level>:<problem>:<arm>[:<seed>] ...]     default: all six runs (seed 11)
@@ -48,18 +49,19 @@ run_one() {  # <level> <problem> <arm> <gpu> [<seed>]: search, final check, timi
   [ -e "$R/autocomp_output" ] && { echo "$R already has a run; move it away"; return 1; }
   mkdir -p "$R"; echo "$GPU" > "$R/gpu"
   # ---- the independent variable: what the record's entries say (AUTOCOMP_RECORD) and the current-kernel block
-  local REC=$ARM CUR= CODE_MODELS= BUDGET=${BUDGET_USD:-3}
+  local REC=$ARM CUR= CODE_MODELS= BUDGET=${BUDGET_USD:-3} EXPL=none
   case $ARM in
     current_raw) REC=control CUR=raw ;;
     current_explained) REC=control CUR=explained ;;
     current_explained_history) REC=attributed CUR=explained ;;
     current_explained_solcode) REC=control CUR=explained CODE_MODELS=openai::gpt-6.2-sol BUDGET=${BUDGET_SOL_USD:-6} ;;
+    path_unchecked|path_checked|tree_checked) CUR=raw EXPL=grounded ;;   # experiment 15: raw numbers + explained steps
   esac
   # a separate coding model (GPT-6.2 Sol, low effort; its prices for the cost log and the budget guard)
   local CODE_ENV=(AUTOCOMP_CODE_MODELS=$CODE_MODELS)
   [ -n "$CODE_MODELS" ] && CODE_ENV+=(AUTOCOMP_CODE_REASONING_EFFORT=low AUTOCOMP_CODE_PRICE_IN=2.00
                                       AUTOCOMP_CODE_PRICE_CACHED=0.10 AUTOCOMP_CODE_PRICE_OUT=10.00)
-  env "${CODE_ENV[@]}" AUTOCOMP_SEED=${SEED:-11} AUTOCOMP_RECORD=$REC AUTOCOMP_CURRENT=$CUR AUTOCOMP_CLAIMS_LOG=$R/claims.jsonl AUTOCOMP_EVAL_LOG=$R/eval_log.jsonl \
+  env "${CODE_ENV[@]}" AUTOCOMP_SEED=${SEED:-11} AUTOCOMP_RECORD=$REC AUTOCOMP_CURRENT=$CUR AUTOCOMP_EXPLAINER=$EXPL AUTOCOMP_CLAIMS_LOG=$R/claims.jsonl AUTOCOMP_EVAL_LOG=$R/eval_log.jsonl \
   KB_BUILD_DIR=$R/build AUTOCOMP_OUTPUT_DIR=$R/autocomp_output AUTOCOMP_EVAL_DIR=$R/eval_outputs \
   AUTOCOMP_RUN_TAG=$ARM AUTOCOMP_GEN_LOG=$R/generations.jsonl KB_NAME=$NAME \
     "$REPO/scripts/kb.sh" "$GPU" bash -c "cd ../autocomp && ../envs/autocomp/bin/python -m autocomp.search.run_search $LEVEL $PROBLEM" \
@@ -98,7 +100,7 @@ for g in 0 1 2 3; do
   ( for i in "${!RUNS[@]}"; do
       [ $((i % 4)) -eq $g ] || continue
       IFS=: read -r L P A S <<< "${RUNS[$i]}"
-      case $A in control|raw|explainable|attributed|current_raw|current_explained|current_explained_history|current_explained_solcode) ;;
+      case $A in control|raw|explainable|attributed|current_raw|current_explained|current_explained_history|current_explained_solcode|path_unchecked|path_checked|tree_checked) ;;
         *) echo "unknown arm $A"; exit 1 ;; esac
       run_one "$L" "$P" "$A" "$g" "$S"
     done ) &

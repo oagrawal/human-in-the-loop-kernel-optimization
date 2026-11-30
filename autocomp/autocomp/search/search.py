@@ -305,7 +305,8 @@ CLAIMS_LOG = os.environ.get("AUTOCOMP_CLAIMS_LOG")
 # what was tried, the prediction and the latency; "raw" adds the counters before -> after, "explainable" the same
 # counters as checked claims + what moved). Replaces experiment 10's lineage notes in the prompt.
 RECORD = os.environ.get("AUTOCOMP_RECORD")
-assert RECORD in (None, "control", "raw", "explainable", "attributed"), f"AUTOCOMP_RECORD={RECORD!r}"  # attributed: exp 12
+assert RECORD in (None, "control", "raw", "explainable", "attributed", "path_unchecked", "path_checked",
+                  "tree_checked"), f"AUTOCOMP_RECORD={RECORD!r}"  # attributed: exp 12; path_* / tree_*: exp 15
 
 
 class SearchStrategy:
@@ -663,9 +664,16 @@ class SearchStrategy:
             rec["note"] = note
             if RECORD:  # LOCAL PATCH (experiment 11)
                 parent_step = c.parent.step_id if c.parent is not None else "0"
-                entry = kb_claims.record_entry(RECORD, step, parent_step, rec["parent_ms"], rec["child_ms"], pred_obj,
-                                               rec.get("prediction"), rec.get("parent_meas"), rec.get("child_meas"))
-                self.record.append({"step": step, "parent": parent_step, "text": entry})
+                explained = RECORD in kb_claims.EXPLAINED_ARMS  # exp 15: control's entry + the explainer's claims
+                entry = kb_claims.record_entry("control" if explained else RECORD, step, parent_step, rec["parent_ms"],
+                                               rec["child_ms"], pred_obj, rec.get("prediction"), rec.get("parent_meas"),
+                                               rec.get("child_meas"))
+                item = {"step": step, "parent": parent_step, "text": entry}
+                if explained and rec.get("explanation") is not None:
+                    summary = (rec.get("explanation_obj") or {}).get("summary")
+                    item |= {"expl_checked": kb_claims.explanation_part(True, rec["explanation"], summary),
+                             "expl_unchecked": kb_claims.explanation_part(False, rec["explanation"], summary)}
+                self.record.append(item)
                 rec |= {"record_arm": RECORD, "parent_step": parent_step, "record_entry": entry}
             if CLAIMS_LOG:
                 with open(CLAIMS_LOG, "a") as f:

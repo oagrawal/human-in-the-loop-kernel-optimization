@@ -1,0 +1,45 @@
+# Experiment 15: Do explanations of what each step did help the agent, on top of the raw numbers?
+
+**Why.** The project's goal is one explanation that serves the human and the agent. Experiment 10 showed that
+model-written explanations checked against hardware counters are faithful (70% vs 42% of "why" claims verified). In
+experiment 14 the agent did *not* get those: its "explanation" was a block of hand-written rules about the current
+kernel, which replaced the raw numbers and pointed it the wrong way (2 fusion attempts vs 13 with raw numbers; every
+cause traced to a rule). Here the explanation is the one a human wants (how did we get to this kernel, and what did
+each step do), written by the model from each step's code change and measurements, and *added* to everything the raw
+arm sees.
+
+**Status (2026-11-29):** built; tests pass; gate (`record_test.py`) next, then a smoke test, then the run.
+
+## Design
+
+**Independent variable:** what the record of tried steps adds (`AUTOCOMP_RECORD`, mapped in experiment 11's
+`run.sh`; the explainer is experiment 10's `AUTOCOMP_EXPLAINER=grounded`, one call per correct step):
+
+| Arm | Every arm shows | Plus |
+|---|---|---|
+| `current_raw` | the current kernel's Nsight numbers; the record (what each step tried, predicted, latency) | nothing |
+| `path_unchecked` | same | on the steps of the path to the current kernel: the explainer's summary and claims, as written |
+| `path_checked` | same | on the same steps: only the claims the checker verified, with evidence; the summary only if no claim was refuted |
+| `tree_checked` | same | checked explanations on every correct step shown, including branches off the path |
+
+**Held constant:** problem (L2 #25), model (GPT-6 Luna, high effort) for plans, code and explanations, search size
+(2 translate + 6 optimize rounds, beam 4, 4 plans), seed 14, menu, the record's selection of steps (the same entries
+in every arm: `kb_claims.record_text`), the raw numbers, checker, anti-hack and timing checks, one A100 per run.
+
+**Dependent variables:** best kernel (own-process timing check); fusion / layout / FP16 attempts; wasted steps; the
+explanations' verification rate. **Rule fixed before the run:** an explained arm "does not hurt" if its best kernel is
+within 5% of `current_raw` or faster, and "helps" if it is more than 5% faster (one seed: smaller gaps are noise).
+`current_raw` reruns experiment 14's arm with the same seed, so the two give a rough run-to-run spread.
+
+**Q2 -> Q3 link:** `path_unchecked` vs `path_checked` asks whether fidelity matters to the agent, not only the human.
+
+## Gate (before any search)
+
+`record_test.py`: experiment 14 `current_raw`'s real late-round prompts (6 kernels), the explainer run offline on that
+run's 54 correct steps, and each prompt's record rebuilt in the four versions (the control version must reproduce
+the logged block exactly). Luna plans 6 per kernel and version. Go on only if the explained versions do not plan
+worse than control: fewer right moves (fusion or layout) or more FP16 proposals.
+
+## Results
+
+(pending)

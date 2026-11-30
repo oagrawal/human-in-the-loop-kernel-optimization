@@ -181,3 +181,28 @@ def test_current_raw_and_explained_show_the_same_kernels():
 def test_current_text_needs_counters_and_facts():
     assert kc.current_text("explained", {"kernels": {}}, SOL, TENSORS, 6.5) == ""
     assert kc.current_text("raw", CUR, None, TENSORS, 6.5) == ""
+
+
+# ---------------------------------------------------------------- experiment 15: the explained path
+EXPL = [{"level": "source", "key": "fused", "kernels": ["fused_min_tanh"], "verdict": "verified", "evidence": "1/1 gone"},
+        {"level": "hardware", "key": "dram_bytes_down", "kernel": "", "verdict": "refuted", "evidence": "dram 1 -> 1"}]
+
+
+def test_explanation_part_checked_keeps_only_verified_and_drops_a_refuted_summary():
+    assert kc.explanation_part(True, EXPL, "Fusing saves traffic.") == \
+        "explained: verified: fused ['fused_min_tanh'] (1/1 gone)"
+    assert kc.explanation_part(False, EXPL, "Fusing saves traffic.") == \
+        "explained: Fusing saves traffic. | claims: fused ['fused_min_tanh']; dram_bytes_down"
+    assert kc.explanation_part(True, [], None) == "explained: verified: none"
+
+
+def test_explained_arms_add_text_only_where_the_arm_says():
+    rec = [{"step": "1.0", "parent": "0", "text": "e1", "expl_checked": "C1", "expl_unchecked": "U1"},
+           {"step": "2.0", "parent": "1.0", "text": "e2", "expl_checked": "C2", "expl_unchecked": "U2"},
+           {"step": "2.1", "parent": "1.0", "text": "e3", "expl_checked": "C3", "expl_unchecked": "U3"}]
+    path = ["0", "1.0", "2.0"]
+    lines = lambda arm: [l for l in kc.record_text(arm, rec, path).splitlines() if l.startswith("- ")]
+    assert lines("control") == ["- e1", "- e2", "- e3"]
+    assert lines("path_unchecked") == ["- e1 | U1", "- e2 | U2", "- e3"]
+    assert lines("path_checked") == ["- e1 | C1", "- e2 | C2", "- e3"]
+    assert lines("tree_checked") == ["- e1 | C1", "- e2 | C2", "- e3 | C3"]

@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 
 ARMS = ("control", "raw", "explainable", "attributed", "current_raw", "current_explained", "current_explained_history",
-        "current_explained_solcode")
+        "current_explained_solcode", "path_unchecked", "path_checked", "tree_checked")
 TRANSLATE_ITERS = 2
 
 

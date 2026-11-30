@@ -352,7 +352,14 @@ NOTES_HEADER = ("Notes from earlier steps on this kernel and its ancestors. Each
 #                what limits the slowest kernel now (DRAM / SM throughput as % of peak), and each predicted claim with
 #                its verdict, evidence and the time of the kernel it names. No "moved" list: in experiment 11 it made
 #                the counter that changed most (bank conflicts, ~2% of the time) look like the problem.
-RECORD_ARMS = ("control", "raw", "explainable", "attributed")
+#   path_unchecked / path_checked / tree_checked (experiment 15): control's entries, plus a model-written explanation
+#                of what the step did (AUTOCOMP_EXPLAINER=grounded: from its code change and measurements), on the steps
+#                of the path to the current kernel (path_*) or on every correct step shown (tree_checked). Unchecked:
+#                the explainer's summary and claims as written. Checked: only the claims the checker verified, with
+#                their evidence, and the summary only when no claim was refuted. Same entries as control: the
+#                explanation is added text, never a replacement.
+EXPLAINED_ARMS = ("path_unchecked", "path_checked", "tree_checked")
+RECORD_ARMS = ("control", "raw", "explainable", "attributed", *EXPLAINED_ARMS)
 RECORD_MAX = 20  # entries per prompt: the steps that led to this kernel, steps tried from it, then the most recent
 COUNTERS = [v[0] for v in HARDWARE.values() if v[0]]
 FAILED = "failed (build error, wrong output or rejected)"
@@ -372,6 +379,15 @@ RECORD_HEADER = {
                   "(Nsight Compute DRAM / SM throughput, % of peak) | each predicted claim checked against measurements "
                   "(✓ verified, ✗ refuted, ? unverifiable), with the time of the kernel it names.",
 }
+_EXPLAINED_NOTE = {
+    "path_unchecked": " Entries on the path to this kernel also explain what the step did (written from its code change "
+                      "and measurements; not checked).",
+    "path_checked": " Entries on the path to this kernel also explain what the step did (written from its code change "
+                    "and measurements): only claims verified against the measurements, with their evidence.",
+    "tree_checked": " Each correct entry also explains what the step did (written from its code change and "
+                    "measurements): only claims verified against the measurements, with their evidence.",
+}
+RECORD_HEADER |= {arm: RECORD_HEADER["control"] + note for arm, note in _EXPLAINED_NOTE.items()}
 TIME_MIN = 0.05   # ms: smaller per-kernel time changes are not listed
 BOUND_PCT = 60.0  # a kernel at >= 60% of peak DRAM or SM throughput is limited by that resource
 SAME_TIME = 0.02  # a kernel within 2% of its old time is "no faster"
@@ -466,6 +482,29 @@ def record_entry(arm, step, parent_step, parent_ms, child_ms, pred_obj, predicti
     return " | ".join(parts)
 
 
+def explanation_part(checked: bool, explanation, summary=None) -> str:
+    """What a step's entry adds in the explained arms. explanation = check_all() of the explainer's claims."""
+    explanation = explanation or []
+    if not checked:
+        claims = "; ".join(_claim_text(c) for c in explanation)
+        parts = [p for p in (summary, claims and f"claims: {claims}") if p]
+    else:
+        verified = [c for c in explanation if c["verdict"] == "verified"]
+        refuted = any(c["verdict"] == "refuted" for c in explanation)
+        parts = [summary] if summary and not refuted else []
+        parts.append("verified: " + ("; ".join(f"{_claim_text(c)} ({c['evidence']})" for c in verified) or "none"))
+    return "explained: " + " | ".join(parts) if parts else ""
+
+
+def _shown(arm, r, path):
+    """An entry's text in this arm: control's, plus its explanation where the arm adds one."""
+    if arm in EXPLAINED_ARMS and (arm == "tree_checked" or r["step"] in path):
+        extra = r.get("expl_unchecked" if arm == "path_unchecked" else "expl_checked")
+        if extra:
+            return r["text"] + " | " + extra
+    return r["text"]
+
+
 def record_text(arm, record, path) -> str:
     """The record block for a plan prompt. record: [{"step", "parent", "text"}] in search order; path: step ids from
     the start to the kernel being improved (its last element). Same selection in every arm."""
@@ -477,7 +516,7 @@ def record_text(arm, record, path) -> str:
         rank[i] = 0 if r["step"] in path else 1 if r["parent"] == here else 2
     chosen = sorted(sorted(range(len(record)), key=lambda i: (rank[i], -i))[:RECORD_MAX])
     return (f"You are improving kernel {here}, reached by steps {' -> '.join(path)}.\n" + RECORD_HEADER[arm] + "\n"
-            + "".join(f"- {record[i]['text']}\n" for i in chosen))
+            + "".join(f"- {_shown(arm, record[i], path)}\n" for i in chosen))
 
 # ---------------------------------------------------------------- the current kernel (experiments 13-14)
 # AUTOCOMP_CURRENT=raw|explained adds one block about the kernel being improved to its plan prompt, from its own
