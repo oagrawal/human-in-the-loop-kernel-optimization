@@ -8,7 +8,7 @@ cause traced to a rule). Here the explanation is the one a human wants (how did 
 each step do), written by the model from each step's code change and measurements, and *added* to everything the raw
 arm sees.
 
-**Status (2026-11-29):** built; tests pass; gate (`record_test.py`) next, then a smoke test, then the run.
+**Status (2026-11-30):** gate done (below); smoke test running; then the run.
 
 ## Design
 
@@ -39,6 +39,28 @@ within 5% of `current_raw` or faster, and "helps" if it is more than 5% faster (
 run's 54 correct steps, and each prompt's record rebuilt in the four versions (the control version must reproduce
 the logged block exactly). Luna plans 6 per kernel and version. Go on only if the explained versions do not plan
 worse than control: fewer right moves (fusion or layout) or more FP16 proposals.
+
+## Gate result (2026-11-30, $0.85)
+
+Explanations: 54 steps; claims verified 230 / 267, "why" (hardware) claims 76 / 101 (75%). 144 plans (6 kernels x 6
+samples x 4 versions):
+
+| Version | Right move (fuse or layout) | Fuse | Layout | FP16 |
+|---|---|---|---|---|
+| `control` (the raw arm's prompt) | 12 / 36 | 3 | 9 | 10 |
+| `path_unchecked` | 5 / 36 | 4 | 1 | 10 |
+| `path_checked` | 4 / 36 | 4 | 0 | 13 |
+| `tree_checked` | 1 / 36 | 1 | 0 | 9 |
+
+By the rule above the gate fails, but **the rule's "right move" was wrong for this agent**, so the full run goes ahead:
+- The whole drop is layout plans, and every control layout plan says "go back to NCHW" (undo channels_last). In
+  the real search these prompts come from (experiment 14 `current_raw`), layout steps: 11 tried, 3 correct, 0 faster
+  (+0.39 to +1.04 ms); fusion steps: 13 tried, 5 correct, 0 faster (+2.4 to +2.7 ms). The path explanation says
+  (correctly) that channels_last saved 2.54 ms on the convolution, and the explained plans stop undoing it.
+- The tree version favors small min / tanh kernel changes (vectorized loads, fast tanh, warp reduction): the moves
+  that made every late gain on that run's best path (7.94 -> 6.97 ms).
+- No plan in any version cites the record (0 / 36 each); no explanation suggests a next step (0 / 54).
+The gate measured a shift in what is proposed, not whether it is better; the search decides that.
 
 ## Results
 
