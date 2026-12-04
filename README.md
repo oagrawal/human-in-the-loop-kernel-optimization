@@ -4,8 +4,7 @@ LLM agents can search their way to GPU kernels that beat PyTorch, but the person
 *why* it is faster. This project makes every step of an agentic kernel search explain itself, and checks each
 explanation against the hardware.
 
-**Paper:** [Explainable Agentic GPU Kernel Generation](paper/main.pdf) ·
-**Talk, slide by slide:** [blog post](https://omagrawal.tech/blog/HumanInTheLoopKernels.html)
+**Paper:** [Explainable Agentic GPU Kernel Generation](paper/main.pdf)
 
 <p align="center"><code>PLAN (LLM) → CODE (LLM) → EVALUATE → <b>EXPLAIN (LLM)</b> → <b>CHECK (deterministic)</b></code></p>
 
