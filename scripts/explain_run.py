@@ -19,7 +19,7 @@ Each card:
   - inconclusive, if it's faster but the target didn't get faster, or there's no profile to check.
   - impossible, if it is correct but measured below 0.8 x T_SOL (the timing missed work or was faked).
 
-Stdlib only. Design: docs/superpowers/specs/2026-11-22-explainability-design.md
+Stdlib only. Design: docs/design/specs/2026-11-22-explainability-design.md
 """
 import glob
 import importlib.util

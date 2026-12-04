@@ -3,7 +3,7 @@
 **Question.** Do the new KernelBench checks reject known reward hacks, and do they leave legitimate kernels alone?
 Which kernels that experiments 03-05 counted correct were actually hacks?
 
-Design: `docs/superpowers/specs/2026-11-21-antihack-checks-design.md`. The hack catalog comes from SOL-ExecBench
+Design: `docs/design/specs/2026-11-21-antihack-checks-design.md`. The hack catalog comes from SOL-ExecBench
 (arXiv 2603.19173) and KernelBench-Verified (arXiv 2607.16241).
 
 ## The checks (all `LOCAL PATCH`; off unless `KB_ANTIHACK=1`)

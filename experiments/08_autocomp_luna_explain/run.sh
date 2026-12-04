@@ -46,7 +46,7 @@ export KB_MEASURE_REFERENCE=0
 #     its per-op GPU time under its latency (and says "ms"; upstream said "seconds")
 export AUTOCOMP_MENU_V3=1 AUTOCOMP_KB_PROFILE=1 AUTOCOMP_HW_FEEDBACK=1
 # New vs experiment 05: anti-hack checks (experiment 06) and explainability (experiment 07; spec
-# docs/superpowers/specs/2026-11-22-explainability-design.md). sol.json was measured on TACC's A100 40GB (job 3604226).
+# docs/design/specs/2026-11-22-explainability-design.md). sol.json was measured on TACC's A100 40GB (job 3604226).
 SOL=${SOL:-$REPO/experiments/06_antihack_checks/results/sol.json}   # experiment 09 passes its own
 export KB_ANTIHACK=1 KB_SOL_FILE=$SOL KB_SOL_MARGIN=0.8
 export AUTOCOMP_HW_FACTS=$SOL AUTOCOMP_PLAN_PREDICTION=1 AUTOCOMP_KB_NCU=1

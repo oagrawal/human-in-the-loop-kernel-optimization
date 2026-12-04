@@ -7,7 +7,7 @@
 - **Evidence:** latency against the parent; latency as a multiple of T_SOL; the largest per-kernel GPU-time changes from the saved `torch.profiler` profiles.
 - **Verdict:** confirmed, refuted, inconclusive, failed or impossible. The rules are in the script's docstring.
 
-Cards on the best kernel's path come first. The design is in `docs/superpowers/specs/2026-11-22-explainability-design.md`.
+Cards on the best kernel's path come first. The design is in `docs/design/specs/2026-11-22-explainability-design.md`.
 
 No GPU or LLM is used. `run.sh` reads the committed traces and profiles, and takes about 1 s.
 

@@ -1,6 +1,5 @@
 # Anti-Reward-Hacking Checks Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Under `KB_ANTIHACK=1`, KernelBench's eval rejects kernels that win by exploiting the harness, with a named outcome per check, while legitimate kernels keep passing.
 
@@ -8,7 +7,7 @@
 
 **Tech Stack:** Python 3.10, PyTorch 2.14.1 (cu130), pytest; runs inside the pinned CUDA 13.3 container via `scripts/kb.sh` / `tacc/kb.sh` on TACC Lonestar6 (A100 40GB).
 
-**Spec:** `docs/superpowers/specs/2026-11-21-antihack-checks-design.md`
+**Spec:** `docs/design/specs/2026-11-21-antihack-checks-design.md`
 
 ## Global Constraints
 
